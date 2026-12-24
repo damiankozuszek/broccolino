@@ -13,6 +13,21 @@ const REPLACED: i64 = 1;
 const DELETED: i64 = 2;
 const MOVED: i64 = 3;
 
+/// Układ bazy, zapisany w `user_version`. Zwiększaj przy każdej zmianie tabel.
+const SCHEMA: i64 = 1;
+
+/// Kopia bazy sprzed zmiany układu: `meta.db.uklad0` i tak dalej. Samej zmiany nie da się cofnąć.
+fn backup(c: &Connection, p: &Path, version: i64) -> Result<()> {
+    let to = p.with_extension(format!("db.uklad{version}"));
+    let tmp = p.with_extension("db.kopia");
+    let _ = std::fs::remove_file(&tmp);
+    c.execute("VACUUM INTO ?", [tmp.to_str().context("ścieżka spoza Unicode")?])?;
+    std::fs::File::options().write(true).open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, &to)?;
+    println!("zmiana układu bazy; kopia poprzedniej: {}", to.display());
+    Ok(())
+}
+
 pub struct Committed {
     pub before: u64,
     pub after: u64,
@@ -25,6 +40,13 @@ const PAGE_BYTES: usize = 32 << 20;
 impl Meta {
     pub fn open(p: &Path) -> Result<Meta> {
         let c = Connection::open(p)?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA {
+            bail!("dane pochodzą z nowszej wersji serwera (układ {version}, ten program zna {SCHEMA})");
+        }
+        if version < SCHEMA && c.prepare("SELECT 1 FROM sqlite_master")?.exists([])? {
+            backup(&c, p, version)?;
+        }
         c.pragma_update(None, "journal_mode", "WAL")?;
         c.pragma_update(None, "synchronous", "FULL")?;
         c.set_prepared_statement_cache_capacity(32);
@@ -41,7 +63,7 @@ impl Meta {
                 device TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(lib, rev)) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS history_path ON history(lib, path);",
         )?;
-        if c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+        if version < 1 {
             // until: kiedy wersja przestała być aktualna, how: dlaczego, src: rewizja sprzed zmiany nazwy
             c.execute_batch(
                 "BEGIN;
@@ -430,6 +452,13 @@ mod tests {
         let until: Vec<bool> = m.versions(lib, "a").unwrap().iter().map(|v| v.until.is_some()).collect();
         assert_eq!(until, [true, true]);
         assert!(m.versions(lib, "b").unwrap()[0].until.is_none());
+        drop(m);
+        // Kopia sprzed zmiany jest kompletna i sama daje się otworzyć.
+        let copy = d.path().join("m.db.uklad0");
+        assert_eq!(Meta::open(&copy).unwrap().trash(lib).unwrap().len(), 1);
+        // Starszy program nie rusza nowszych danych.
+        Connection::open(&p).unwrap().pragma_update(None, "user_version", SCHEMA + 1).unwrap();
+        assert!(Meta::open(&p).is_err());
     }
 
     #[test]

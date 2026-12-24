@@ -1,14 +1,17 @@
-use clap::Parser;
 use broccolino::server::{Keep, Server};
+use clap::Parser;
+use anyhow::{Context, Result};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
 /// Serwer Broccolino
 #[derive(Parser)]
+#[command(version = broccolino::VERSION)]
 struct Args {
     /// Katalog danych serwera
-    #[arg(long)]
-    data: PathBuf,
+    #[arg(long, required_unless_present = "check")]
+    data: Option<PathBuf>,
     #[arg(long, default_value = "0.0.0.0:7420")]
     listen: String,
     /// Ile dni trzymać usunięte pliki w koszu
@@ -20,17 +23,25 @@ struct Args {
     /// Odzyskaj miejsce od razu po starcie (normalnie raz na dobę)
     #[arg(long)]
     clean_now: bool,
+    /// Tylko sprawdź, czy serwer na tym komputerze przyjmuje połączenia
+    #[arg(long)]
+    check: bool,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<()> {
     let a = Args::parse();
+    let Some(data) = a.data.filter(|_| !a.check) else {
+        let port = a.listen.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).context("brak numeru portu")?;
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3))?;
+        return Ok(());
+    };
     let days = |d: u32| Duration::from_secs(d as u64 * 86400);
     let keep = Keep { deleted: days(a.keep_deleted), versions: days(a.keep_versions), ..Default::default() };
-    let s = Server::bind(&a.data, &a.listen, keep)?;
+    let s = Server::bind(&data, &a.listen, keep)?;
     if a.clean_now {
         s.clean_now();
     }
-    println!("Serwer działa na {}", s.addr());
-    println!("Klucz dostępu dla klientów: {}", a.data.join("key.txt").display());
+    println!("Broccolino {} działa na {}", broccolino::VERSION, s.addr());
+    println!("Klucz dostępu dla klientów: {}", data.join("key.txt").display());
     s.run()
 }

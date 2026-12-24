@@ -173,8 +173,11 @@ impl Shared {
 
     fn greet(&self, r: Req) -> Result<(Resp, Session)> {
         let Req::Hello { proto, library, device, since } = r else { bail!("oczekiwano Hello") };
-        if proto != PROTO {
-            bail!("niezgodna wersja protokołu: klient {proto}, serwer {PROTO}");
+        if proto < MIN_PROTO {
+            bail!("ten klient jest za stary dla serwera; zaktualizuj Broccolino na tym urządzeniu");
+        }
+        if proto > PROTO {
+            bail!("ten klient jest nowszy niż serwer; zaktualizuj najpierw serwer");
         }
         if library.is_empty() || library.len() > 200 {
             bail!("nieprawidłowa nazwa biblioteki");

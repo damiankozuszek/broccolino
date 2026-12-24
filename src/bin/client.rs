@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 /// Klient Broccolino
 #[derive(Parser)]
+#[command(version = broccolino::VERSION)]
 struct Args {
     #[command(subcommand)]
     cmd: Cmd,

@@ -16,6 +16,45 @@ broc watch C:\Pliki
 `key.txt` powstaje w katalogu danych serwera przy pierwszym starcie; skopiuj go na urządzenia. Kto ma klucz, ma pełny dostęp.
 `broc sync FOLDER` synchronizuje raz. Binaria trafiają do katalogu z `.cargo/config.toml`.
 
+## Serwer w Dockerze (Ubuntu)
+
+Jednorazowo na serwerze:
+
+```bash
+sudo apt update && sudo apt install -y docker.io docker-compose-v2
+```
+
+Potem z komputera z Windows, w folderze projektu. To samo polecenie instaluje i aktualizuje:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\deploy.ps1 uzytkownik@serwer
+```
+
+Dodatki do polecenia:
+
+| Opcja | Działanie |
+|---|---|
+| `-Data /mnt/dysk/broccolino` | miejsce danych, tylko przy pierwszej instalacji (domyślnie `~/broccolino/data`) |
+| `-Rollback` | powrót do poprzedniej wersji |
+| `-Status` | stan i ostatnie komunikaty |
+| `-Test` | testy na Linuksie w osobnym kontenerze; działającego serwera nie rusza |
+| `-Port 2222` | inny port SSH |
+
+- Skrypt wysyła **ostatni commit** i buduje obraz na serwerze. Pierwsze budowanie jest najdłuższe, następne korzystają z gotowych zależności.
+- Stary serwer działa przez całe budowanie. Gdy nowy nie wstanie, skrypt włącza poprzedni.
+- Ustawienia są w `~/broccolino/.env`. Po zmianie: `bash ~/broccolino/src/deploy/server.sh restart`.
+- Klucz dostępu trafia do `broccolino-key.txt` w Twoim folderze użytkownika. Zrób jego kopię w bezpiecznym miejscu.
+- **Zapora:** porty otwarte przez Dockera omijają `ufw`. Żeby serwer był dostępny tylko w jednej sieci,
+  ustaw w `.env` np. `BROC_LISTEN=192.168.1.10:7420`.
+- **Zmiana miejsca danych:** `docker stop broccolino`, przenieś katalog, popraw `BROC_DATA`, potem `restart` jak wyżej.
+
+### Kolejność aktualizacji
+
+Najpierw serwer, potem urządzenia. Nowszy serwer obsługuje klientów od wersji protokołu `MIN_PROTO`; zbyt stary klient
+dostaje czytelny komunikat. Przed zmianą układu bazy serwer zapisuje jej kopię `meta.db.ukladN`. Starsza wersja programu
+nie uruchomi się na nowszej bazie, więc `-Rollback` nie zadziała po aktualizacji, która zmieniła układ. Przywrócenie
+kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczność.
+
 ## Wersje i kosz
 
 ```powershell

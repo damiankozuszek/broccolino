@@ -1,7 +1,12 @@
 //! Typy wspólne dla klienta i serwera oraz komunikaty protokołu.
 use serde::{Deserialize, Serialize};
 
+/// Zwiększaj przy każdej zmianie komunikatów. Serwer aktualizuje się pierwszy i nadal
+/// obsługuje klientów od `MIN_PROTO`, więc nowe warianty `Req` i `Resp` dopisuj wyłącznie
+/// na końcu, a istniejących nie zmieniaj. Klient nie może dostać wariantu, którego nie zna.
+/// Gdy zgodności nie da się zachować, podnieś też `MIN_PROTO`.
 pub const PROTO: u32 = 3;
+pub const MIN_PROTO: u32 = 3;
 
 /// Pliki do tego rozmiaru podróżują razem z listą zmian lub commitem, bez osobnej rundy.
 pub const INLINE_FILE: u64 = 64 << 10;
@@ -127,4 +132,23 @@ pub fn valid_path(p: &str) -> bool {
         && !p.contains(['\\', '\0'])
         && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
         && !p.split('/').next().unwrap().eq_ignore_ascii_case(META_DIR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Zainstalowani klienci znają dokładnie ten układ bajtów.
+    #[test]
+    fn wire_format_is_stable() {
+        let req = |r: Req| postcard::to_stdvec(&r).unwrap();
+        let hello = Req::Hello { proto: 3, library: "ab".into(), device: "c".into(), since: Some(300) };
+        assert_eq!(req(hello), [0, 3, 2, b'a', b'b', 1, b'c', 1, 0xac, 2]);
+        let content = Content { kind: Kind::Dir, size: 1, mtime: -1, chunks: vec![] };
+        assert_eq!(req(Req::Commit(vec![Op { path: "p".into(), base: 5, content: Some(content) }])), [4, 1, 1, b'p', 5, 1, 1, 1, 1, 0]);
+        assert_eq!(req(Req::EmptyTrash), [10]);
+        let resp = |r: Resp| postcard::to_stdvec(&r).unwrap()[0];
+        assert_eq!([resp(Resp::Rev(1)), resp(Resp::Missing), resp(Resp::Count(1)), resp(Resp::Err("".into()))], RESP);
+    }
+    const RESP: [u8; 4] = [5, 6, 8, 9];
 }
