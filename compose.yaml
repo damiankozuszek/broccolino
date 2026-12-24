@@ -1,0 +1,17 @@
+services:
+  broccolino:
+    image: ghcr.io/damiankozuszek/broccolino:0.1
+    container_name: broccolino
+    restart: unless-stopped
+    init: true
+    ports:
+      - "7420:7420"
+    volumes:
+      - ./data:/data
+    # Ile dni trzymać usunięte pliki i poprzednie wersje
+    command: ["--keep-deleted", "30", "--keep-versions", "30"]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      options: {max-size: 10m, max-file: "3"}

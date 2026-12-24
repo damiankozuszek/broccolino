@@ -1,4 +1,4 @@
-# Serwer Broccolino. Zwykłe instrukcje, bez dodatków BuildKit, żeby działał każdy Docker z Ubuntu.
+# Serwer Broccolino
 FROM rust:1.100-slim-trixie AS build
 WORKDIR /build
 ENV CARGO_TARGET_DIR=/build/target
@@ -14,14 +14,9 @@ RUN find src -name '*.rs' -exec touch {} + \
  && BROC_BUILD="$VERSION" cargo build --release --locked --bins
 
 FROM debian:trixie-slim AS server
-LABEL app=broccolino
+LABEL org.opencontainers.image.source=https://github.com/damiankozuszek/broccolino
 COPY --from=build /build/target/release/broc-server /build/target/release/broc /usr/local/bin/
 EXPOSE 7420
-ENTRYPOINT ["broc-server"]
-CMD ["--data", "/data"]
-
-# Tylko na żądanie: deploy.ps1 -Test
-FROM build AS test
-COPY tests tests
-COPY examples examples
-CMD ["cargo", "test", "--release", "--locked"]
+VOLUME /data
+HEALTHCHECK --interval=5s --timeout=5s --start-period=120s CMD ["broc-server", "--check"]
+ENTRYPOINT ["broc-server", "--data", "/data"]

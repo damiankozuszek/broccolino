@@ -4,56 +4,42 @@ Silnik synchronizacji plików: serwer (`broc-server`) i klient (`broc`). Prioryt
 
 **Stan: wczesna wersja. Nie używaj jej jeszcze jako jedynej kopii ważnych plików.**
 
-## Uruchomienie
+## Instalacja serwera
 
-```powershell
-cargo build --release
-broc-server --data D:\broccolino
-broc init C:\Pliki --server 192.168.1.10:7420 --library dom --key-file key.txt
-broc watch C:\Pliki
-```
-
-`key.txt` powstaje w katalogu danych serwera przy pierwszym starcie; skopiuj go na urządzenia. Kto ma klucz, ma pełny dostęp.
-`broc sync FOLDER` synchronizuje raz. Binaria trafiają do katalogu z `.cargo/config.toml`.
-
-## Serwer w Dockerze (Ubuntu)
-
-Jednorazowo na serwerze:
+Potrzebny jest Docker z Compose. W pustym katalogu na serwerze:
 
 ```bash
-sudo apt update && sudo apt install -y docker.io docker-compose-v2
+curl -LO https://raw.githubusercontent.com/damiankozuszek/broccolino/main/compose.yaml
+docker compose up -d
+docker compose exec broccolino cat /data/key.txt
 ```
 
-Potem z komputera z Windows, w folderze projektu. To samo polecenie instaluje i aktualizuje:
+Ostatnie polecenie pokazuje klucz dostępu. Zapisz go na swoim urządzeniu w pliku, np. `key.txt`, i zrób jego kopię
+w bezpiecznym miejscu. Kto ma klucz, ma dostęp do wszystkich plików.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File deploy\deploy.ps1 uzytkownik@serwer
-```
-
-Dodatki do polecenia:
-
-| Opcja | Działanie |
-|---|---|
-| `-Data /mnt/dysk/broccolino` | miejsce danych, tylko przy pierwszej instalacji (domyślnie `~/broccolino/data`) |
-| `-Rollback` | powrót do poprzedniej wersji |
-| `-Status` | stan i ostatnie komunikaty |
-| `-Test` | testy na Linuksie w osobnym kontenerze; działającego serwera nie rusza |
-| `-Port 2222` | inny port SSH |
-
-- Skrypt wysyła **ostatni commit** i buduje obraz na serwerze. Pierwsze budowanie jest najdłuższe, następne korzystają z gotowych zależności.
-- Stary serwer działa przez całe budowanie. Gdy nowy nie wstanie, skrypt włącza poprzedni.
-- Ustawienia są w `~/broccolino/.env`. Po zmianie: `bash ~/broccolino/src/deploy/server.sh restart`.
-- Klucz dostępu trafia do `broccolino-key.txt` w Twoim folderze użytkownika. Zrób jego kopię w bezpiecznym miejscu.
-- **Zapora:** porty otwarte przez Dockera omijają `ufw`. Żeby serwer był dostępny tylko w jednej sieci,
-  ustaw w `.env` np. `BROC_LISTEN=192.168.1.10:7420`.
-- **Zmiana miejsca danych:** `docker stop broccolino`, przenieś katalog, popraw `BROC_DATA`, potem `restart` jak wyżej.
+- **Aktualizacja:** `docker compose pull && docker compose up -d`
+- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.1.0`, i ponownie `docker compose up -d`.
+- **Dane** leżą w `./data`. Inne miejsce ustawia się w `volumes`.
+- **Zapora:** porty otwarte przez Dockera omijają `ufw`. Żeby słuchać tylko w jednej sieci, wpisz w `ports`
+  np. `"192.168.1.10:7420:7420"`.
 
 ### Kolejność aktualizacji
 
 Najpierw serwer, potem urządzenia. Nowszy serwer obsługuje klientów od wersji protokołu `MIN_PROTO`; zbyt stary klient
 dostaje czytelny komunikat. Przed zmianą układu bazy serwer zapisuje jej kopię `meta.db.ukladN`. Starsza wersja programu
-nie uruchomi się na nowszej bazie, więc `-Rollback` nie zadziała po aktualizacji, która zmieniła układ. Przywrócenie
+nie uruchomi się na nowszej bazie, więc po takiej aktualizacji nie wystarczy wrócić do poprzedniego obrazu. Przywrócenie
 kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczność.
+
+## Klient
+
+Program `broc` dla Windows i Linuksa jest w [wydaniach](https://github.com/damiankozuszek/broccolino/releases).
+
+```powershell
+broc init C:\Pliki --server 192.168.1.10:7420 --library dom --key-file key.txt
+broc watch C:\Pliki
+```
+
+`broc sync FOLDER` synchronizuje raz. Bez Dockera serwer uruchamia `broc-server --data D:\broccolino`.
 
 ## Wersje i kosz
 
@@ -65,7 +51,7 @@ broc restore C:\Pliki\Umowy
 broc empty-trash C:\Pliki
 ```
 
-- Usunięte pliki i zastąpione wersje są trzymane po 30 dni. Zmiana: `broc-server --keep-deleted 90 --keep-versions 14`.
+- Usunięte pliki i zastąpione wersje są trzymane po 30 dni. Czas zmienia się w `command` w `compose.yaml`.
 - Polecenia działają obok trwającego `broc watch`. Przywrócone pliki trafiają na wszystkie urządzenia.
 - Przywrócenie starszej wersji nie kasuje obecnej: ona też zostaje w historii.
 - Zmiana nazwy lub przeniesienie nie trafia do kosza, a historia idzie za plikiem.
@@ -121,7 +107,7 @@ Zmiana samego czasu modyfikacji nie jest przesyłana.
 ```powershell
 cargo test
 cargo test chaos_many -- --ignored
-python tools/bench.py C:\Users\user\broccolino-target\release
+python tools/bench.py target\release
 ```
 
 `BROC_TRACE=1` przed `broc sync` wypisuje czas każdego etapu.
@@ -133,7 +119,7 @@ Pomiar przez symulowany internet (RTT 30 ms, 100 Mb/s; bez strat pakietów i roz
 
 ```powershell
 cargo build --release --examples --bins
-python tools/bench_wan.py C:\Users\user\broccolino-target\release C:\Users\user\broccolino-target\release\examples\netsim.exe 30 100
+python tools/bench_wan.py target\release target\release\examples\netsim.exe 30 100
 ```
 
 Testy `chaos` losowo zmieniają pliki na trzech urządzeniach i sprawdzają, że drzewa się zeszły i żadna treść nie zginęła.

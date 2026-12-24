@@ -9,7 +9,7 @@ pub mod state;
 pub mod store;
 pub mod util;
 
-/// Wersja programu, a przy budowaniu przez `deploy` także commit.
+/// Wersja programu, a przy budowaniu wydania jego znacznik.
 pub const VERSION: &str = match option_env!("BROC_BUILD") {
     Some(v) if !v.is_empty() => v,
     _ => env!("CARGO_PKG_VERSION"),
