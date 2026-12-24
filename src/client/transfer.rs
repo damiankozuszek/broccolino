@@ -4,32 +4,54 @@ use crate::chunk::{self, Piece};
 use crate::net::{Conn, Frame};
 use crate::proto::*;
 use anyhow::{bail, Context, Result};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const CONNS: usize = 4;
+const TIMEOUT: Duration = Duration::from_secs(90);
 /// Tyle danych prosimy naraz; dwa takie żądania są zawsze w drodze.
 const GET_BYTES: u64 = 4 << 20;
 
-pub fn connect(cfg: &Config) -> Result<(Conn, [u8; 16], u64)> {
+/// Zmiany z serwera wraz z treścią małych plików.
+pub struct Page {
+    pub items: Vec<Change>,
+    pub more: bool,
+    pub inline: HashMap<Hash, Vec<u8>>,
+}
+
+pub fn read_page(c: &mut Conn, r: Resp) -> Result<Page> {
+    let Resp::Changes { items, more, inline: n } = r else { bail!("nieoczekiwana odpowiedź") };
+    let mut inline = HashMap::new();
+    for _ in 0..n {
+        let Frame::Chunk(p) = c.frame()? else { bail!("brak zapowiedzianej treści pliku") };
+        inline.insert(p.hash, chunk::unpack(p)?);
+    }
+    Ok(Page { items, more, inline })
+}
+
+fn open(cfg: &Config) -> Result<TcpStream> {
     let addrs = cfg.server.to_socket_addrs().with_context(|| format!("nieznany adres {}", cfg.server))?;
     let mut err = None;
     for a in addrs {
         match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
-            Ok(s) => {
-                let mut c = Conn::client(s, &cfg.key)?;
-                c.set_read_timeout(Duration::from_secs(90))?;
-                let hello = Req::Hello { proto: PROTO, library: cfg.library.clone(), device: cfg.device.clone() };
-                let Resp::Hello { library_id, rev } = c.call(&hello)? else { bail!("nieoczekiwana odpowiedź") };
-                return Ok((c, library_id, rev));
-            }
+            Ok(s) => return Ok(s),
             Err(e) => err = Some(e),
         }
     }
     Err(err.context("adres nie wskazuje żadnego hosta")?).with_context(|| format!("brak połączenia z {}", cfg.server))
+}
+
+/// Z `since` prosi od razu o zmiany; odpowiedź trzeba potem odczytać jako pierwszą.
+pub fn connect(cfg: &Config, since: Option<u64>) -> Result<(Conn, [u8; 16], u64)> {
+    let hello = Req::Hello { proto: PROTO, library: cfg.library.clone(), device: cfg.device.clone(), since };
+    let (c, Resp::Hello { library_id, rev }) = Conn::client(|| open(cfg), &cfg.key, &hello)? else {
+        bail!("nieoczekiwana odpowiedź")
+    };
+    c.set_read_timeout(TIMEOUT)?;
+    Ok((c, library_id, rev))
 }
 
 pub struct Net {
@@ -37,24 +59,28 @@ pub struct Net {
     conns: Vec<Conn>,
     used: Instant,
     old_wire: (u64, u64),
+    /// Odpowiedź na pytanie o zmiany z powitania jest już w drodze.
+    asked: bool,
 }
 
 impl Net {
     pub fn new(cfg: Config) -> Net {
-        Net { cfg, conns: vec![], used: Instant::now(), old_wire: (0, 0) }
+        Net { cfg, conns: vec![], used: Instant::now(), old_wire: (0, 0), asked: false }
     }
 
     pub fn wire(&self) -> (u64, u64) {
         self.conns.iter().fold(self.old_wire, |a, c| (a.0 + c.sent, a.1 + c.received))
     }
 
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.old_wire = self.wire();
+        self.asked = false;
         self.conns.clear();
     }
 
     /// Zapewnia świeże połączenie; zwraca dane serwera, jeśli było nawiązywane.
-    pub fn hello(&mut self) -> Result<Option<([u8; 16], u64)>> {
+    /// `since` jest potrzebne, gdy zaraz potem wołamy `changes`.
+    pub fn hello(&mut self, since: Option<u64>) -> Result<Option<([u8; 16], u64)>> {
         if self.used.elapsed() > Duration::from_secs(60) {
             self.reset();
         }
@@ -62,15 +88,16 @@ impl Net {
         if !self.conns.is_empty() {
             return Ok(None);
         }
-        let (c, id, rev) = connect(&self.cfg)?;
+        let (c, id, rev) = connect(&self.cfg, since)?;
         self.conns.push(c);
+        self.asked = since.is_some();
         Ok(Some((id, rev)))
     }
 
     /// Po każdym błędzie stan protokołu jest nieznany, więc porzucamy połączenia.
     fn guard<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.conns.is_empty() {
-            self.conns.push(connect(&self.cfg)?.0);
+            self.conns.push(connect(&self.cfg, None)?.0);
         }
         let r = f(self);
         self.used = Instant::now();
@@ -80,26 +107,71 @@ impl Net {
         r
     }
 
-    pub fn call(&mut self, r: &Req) -> Result<Resp> {
-        self.guard(|n| n.conns[0].call(r))
+    /// Wysyła bloki i zapytanie jednym rzutem, bez czekania pomiędzy.
+    pub fn call(&mut self, first: &[Packed], r: &Req) -> Result<Resp> {
+        self.guard(|n| {
+            first.iter().try_for_each(|p| n.conns[0].chunk(p))?;
+            n.conns[0].call(r)
+        })
     }
 
-    /// Uruchamia `f` równolegle na tylu połączeniach, ile uzasadnia ilość danych.
-    fn parallel(&mut self, bytes: u64, f: impl Fn(&mut Conn) -> Result<()> + Sync) -> Result<()> {
+    pub fn changes(&mut self, since: u64) -> Result<Page> {
+        self.guard(|n| {
+            let c = &mut n.conns[0];
+            let r = if std::mem::take(&mut n.asked) { c.resp()? } else { c.call(&Req::Changes { since })? };
+            read_page(c, r)
+        })
+    }
+
+    /// Podtrzymuje jedno połączenie, żeby następna zmiana nie czekała na nawiązanie nowego.
+    pub fn keep_alive(&mut self) {
+        if self.conns.is_empty() || self.used.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+        let ok = self.guard(|n| {
+            let extra: Vec<Conn> = n.conns.drain(1..).collect();
+            n.old_wire = extra.iter().fold(n.old_wire, |a, c| (a.0 + c.sent, a.1 + c.received));
+            n.conns[0].set_read_timeout(Duration::from_secs(5))?;
+            n.conns[0].call(&Req::Barrier)?;
+            n.conns[0].set_read_timeout(TIMEOUT)
+        });
+        drop(ok); // po błędzie połączenia są już porzucone
+    }
+
+    /// Uruchamia `f` równolegle na tylu połączeniach, ile uzasadnia ilość danych. Praca rusza
+    /// od razu na istniejących, a nowe dołączają po nawiązaniu. Drugi argument `f` mówi,
+    /// czy to główne połączenie, którym pójdzie następne zapytanie.
+    fn parallel(&mut self, bytes: u64, f: impl Fn(&mut Conn, bool) -> Result<()> + Sync) -> Result<()> {
         let n = (bytes.div_ceil(1 << 20) as usize).clamp(1, CONNS);
         self.guard(|net| {
             let (cfg, missing) = (&net.cfg, n.saturating_sub(net.conns.len()));
-            let new: Vec<Result<Conn>> = std::thread::scope(|s| {
-                let h: Vec<_> = (0..missing).map(|_| s.spawn(|| connect(cfg).map(|c| c.0))).collect();
-                h.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for c in new {
-                net.conns.push(c?);
-            }
-            std::thread::scope(|s| {
-                let h: Vec<_> = net.conns[..n].iter_mut().map(|c| s.spawn(|| f(c))).collect();
-                h.into_iter().try_for_each(|h| h.join().unwrap())
-            })
+            let used = n.min(net.conns.len());
+            let done = AtomicBool::new(false);
+            let new: Vec<Conn> = std::thread::scope(|s| {
+                let (f, done) = (&f, &done);
+                let extra: Vec<_> = (0..missing)
+                    .map(|_| {
+                        s.spawn(move || -> Result<Option<Conn>> {
+                            // Bez dodatkowego połączenia też się uda, tylko wolniej.
+                            let Ok((mut c, _, _)) = connect(cfg, None) else { return Ok(None) };
+                            if !done.load(Relaxed) {
+                                f(&mut c, false)?;
+                            }
+                            Ok(Some(c))
+                        })
+                    })
+                    .collect();
+                let old: Vec<_> = net.conns[..used].iter_mut().enumerate().map(|(i, c)| s.spawn(move || f(c, i == 0))).collect();
+                let r = old.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>().into_iter().collect::<Result<()>>();
+                done.store(true, Relaxed);
+                let new = extra.into_iter().map(|h| h.join().unwrap()).collect::<Result<Vec<_>>>();
+                r.and(new)
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+            net.conns.extend(new);
+            Ok(())
         })
     }
 
@@ -114,7 +186,7 @@ impl Net {
                 let _end = Close(q); // zamknij kolejkę także przy panice
                 produce(q)
             });
-            let r = self.parallel(bytes, |c| {
+            let r = self.parallel(bytes, |c, main| {
                 let r = (|| {
                     while let Some(mut job) = q.take() {
                         job.retain(|p| seen.lock().unwrap().insert(p.id.hash));
@@ -131,6 +203,9 @@ impl Net {
                             c.chunk(&chunk::pack(p.id.hash, p.bytes()))?;
                             sent.fetch_add(p.id.len as u64, Relaxed);
                         }
+                    }
+                    if main {
+                        return c.flush(); // commit pójdzie tym samym połączeniem, po tych blokach
                     }
                     match c.call(&Req::Barrier)? {
                         Resp::Done => Ok(()),
@@ -162,7 +237,7 @@ impl Net {
             jobs.push(&want[start..]);
         }
         let next = AtomicUsize::new(0);
-        self.parallel(want.iter().map(|h| h.1 as u64).sum(), |c| {
+        self.parallel(want.iter().map(|h| h.1 as u64).sum(), |c, _| {
             let mut fly: VecDeque<&[(Hash, u32)]> = VecDeque::new();
             loop {
                 while fly.len() < 2 {
@@ -223,7 +298,7 @@ impl Queue {
     }
 
     /// Zabiera tyle bloków, ile czeka: im wolniejsza sieć, tym większe paczki pytań.
-    fn take(&self) -> Option<Vec<Piece>> {
+    pub fn take(&self) -> Option<Vec<Piece>> {
         let mut g = self.changed.wait_while(self.q.lock().unwrap(), |s| s.items.is_empty() && !s.closed && !s.aborted).unwrap();
         let (mut out, mut bytes) = (Vec::new(), 0);
         while bytes < JOB_BYTES && out.len() < JOB_ITEMS && !g.aborted {
@@ -244,7 +319,7 @@ impl Queue {
     }
 }
 
-struct Close<'a>(&'a Queue);
+pub struct Close<'a>(pub &'a Queue);
 impl Drop for Close<'_> {
     fn drop(&mut self) {
         self.0.q.lock().unwrap().closed = true;

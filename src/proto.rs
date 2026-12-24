@@ -1,7 +1,11 @@
 //! Typy wspólne dla klienta i serwera oraz komunikaty protokołu.
 use serde::{Deserialize, Serialize};
 
-pub const PROTO: u32 = 1;
+pub const PROTO: u32 = 2;
+
+/// Pliki do tego rozmiaru podróżują razem z listą zmian lub commitem, bez osobnej rundy.
+pub const INLINE_FILE: u64 = 64 << 10;
+pub const INLINE_TOTAL: u64 = 256 << 10;
 pub type Hash = [u8; 32];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,7 +59,9 @@ pub enum OpResult {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Req {
-    Hello { proto: u32, library: String, device: String },
+    /// Idzie w pierwszym komunikacie uzgadniania klucza. Z `since` serwer od razu
+    /// dosyła też odpowiedź jak na `Changes`.
+    Hello { proto: u32, library: String, device: String, since: Option<u64> },
     /// Których z tych bloków serwer nie ma?
     Have(Vec<Hash>),
     /// Potwierdź przetworzenie wszystkich wysłanych dotąd bloków.
@@ -72,7 +78,8 @@ pub enum Resp {
     Have(Vec<bool>),
     Done,
     Committed { before: u64, after: u64, results: Vec<OpResult> },
-    Changes { items: Vec<Change>, more: bool },
+    /// Po tym komunikacie następuje `inline` ramek z treścią małych plików.
+    Changes { items: Vec<Change>, more: bool, inline: u32 },
     Rev(u64),
     Err(String),
 }

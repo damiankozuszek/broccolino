@@ -27,7 +27,7 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 rayon = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-snow = "0.9"
+snow = { version = "0.9", features = ["ring-resolver"] }
 zstd = "0.13"
 
 [dev-dependencies]

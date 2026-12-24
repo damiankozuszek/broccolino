@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 enum Event {
     Local(String),
     Remote(u64),
+    /// Kompletne zmiany następujące po podanej rewizji.
+    Pushed(u64, transfer::Page),
     Rescan,
 }
 
@@ -20,12 +22,22 @@ const FULL_SCAN: Duration = Duration::from_secs(600);
 fn listen(cfg: Config, tx: Sender<Event>) {
     loop {
         let r = (|| -> Result<()> {
-            let (mut c, _, _) = transfer::connect(&cfg)?;
+            let (mut c, _, _) = transfer::connect(&cfg, None)?;
             c.msg(&Req::Watch { since: 0 })?;
             c.flush()?;
+            let mut known = 0;
             loop {
-                if let Resp::Rev(r) = c.resp()? {
-                    tx.send(Event::Remote(r))?;
+                match c.resp()? {
+                    Resp::Rev(r) => {
+                        known = r;
+                        tx.send(Event::Remote(r))?;
+                    }
+                    r => {
+                        let p = transfer::read_page(&mut c, r)?;
+                        let since = known;
+                        known = p.items.last().map_or(known, |c| c.rev);
+                        tx.send(Event::Pushed(since, p))?;
+                    }
                 }
             }
         })();
@@ -95,11 +107,12 @@ impl Client {
             let wait = match (self.retry.is_empty(), self.st.deferred.is_empty()) {
                 (false, _) => Duration::from_secs(2),
                 (_, false) => Duration::from_secs(10),
-                _ => FULL_SCAN.saturating_sub(last_full.elapsed()),
+                _ => FULL_SCAN.saturating_sub(last_full.elapsed()).min(Duration::from_secs(35)),
             };
             let mut first = match rx.recv_timeout(wait) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout) => {
+                    self.net.keep_alive();
                     pull = !self.st.deferred.is_empty();
                     paths = self.retry.clone();
                     full = last_full.elapsed() >= FULL_SCAN;
@@ -116,6 +129,10 @@ impl Client {
                     }
                     Event::Remote(r) if r > self.st.cursor => (pull, now) = (true, true),
                     Event::Remote(_) => now = paths.is_empty(),
+                    Event::Pushed(since, p) => {
+                        self.pushed = Some((since, p));
+                        (pull, now) = (true, true);
+                    }
                     Event::Rescan => full = true,
                 }
                 // Na zmianę z serwera nie czekamy: jest już kompletna.

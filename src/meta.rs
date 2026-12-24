@@ -68,6 +68,13 @@ impl Meta {
         Ok((out, false))
     }
 
+    /// Czy po rewizji `since` cokolwiek zmieniło inne urządzenie?
+    pub fn foreign(&self, lib: i64, since: u64, device: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare_cached("SELECT 1 FROM history WHERE lib=? AND rev>? AND device<>? LIMIT 1")?;
+        Ok(q.exists(params![lib, since, device])?)
+    }
+
     /// Stosuje zmiany w jednej transakcji. Każda jest przyjmowana tylko wtedy,
     /// gdy klient znał aktualną wersję ścieżki; inaczej wraca `Conflict`.
     ///

@@ -4,14 +4,53 @@ use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-const PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+/// Szyfr wybiera klient pierwszym bajtem. AES ze wsparciem procesora jest ok. 2,7 raza
+/// szybszy od dotychczasowego ChaCha20; bez wsparcia szybszy jest ChaCha20.
+const PATTERNS: [&str; 2] = ["Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s", "Noise_NNpsk0_25519_AESGCM_BLAKE2s"];
+const CHACHA: u8 = 0;
+const AES: u8 = 1;
+const REFUSED: u8 = 255;
+/// Serwer odmówił AES, więc kolejne połączenia od razu używają ChaCha20.
+static NO_AES: AtomicBool = AtomicBool::new(false);
+
+fn fast_aes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq");
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return false;
+}
+
+fn noise(cipher: u8, key: &[u8; 32], initiator: bool) -> Result<snow::HandshakeState> {
+    use snow::resolvers::{DefaultResolver, FallbackResolver, RingResolver};
+    let pattern = PATTERNS.get(cipher as usize).context("nieznany szyfr")?.parse()?;
+    let fast = FallbackResolver::new(Box::new(RingResolver), Box::new(DefaultResolver));
+    let b = snow::Builder::with_resolver(pattern, Box::new(fast)).psk(0, key);
+    Ok(if initiator { b.build_initiator()? } else { b.build_responder()? })
+}
+
 const TAG: usize = 16;
 const PLAIN: usize = 65535 - TAG;
 const FLUSH: usize = 256 << 10;
 const MAX_FRAME: usize = 256 << 20;
 const CHUNK_HEAD: usize = 37;
+
+fn prepare(s: &TcpStream) -> Result<()> {
+    s.set_nodelay(true)?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    Ok(s.set_write_timeout(Some(Duration::from_secs(60)))?)
+}
+
+fn check(r: Resp) -> Result<Resp> {
+    match r {
+        Resp::Err(e) => bail!("serwer: {e}"),
+        r => Ok(r),
+    }
+}
 
 pub struct Conn {
     rd: BufReader<TcpStream>,
@@ -31,63 +70,95 @@ pub enum Frame {
     Chunk(Packed),
 }
 
-fn hs_write(s: &mut TcpStream, hs: &mut snow::HandshakeState) -> Result<()> {
-    let mut b = [0; 1024];
-    let n = hs.write_message(&[], &mut b)?;
-    let mut m = (n as u16).to_le_bytes().to_vec();
+fn hs_write(s: &mut TcpStream, first: u8, hs: &mut snow::HandshakeState, payload: &[u8]) -> Result<()> {
+    let mut b = vec![0; payload.len() + 256];
+    let n = hs.write_message(payload, &mut b)?;
+    let mut m = vec![first];
+    m.extend((n as u16).to_le_bytes());
     m.extend(&b[..n]);
     Ok(s.write_all(&m)?)
 }
 
-fn hs_read(s: &mut TcpStream, hs: &mut snow::HandshakeState) -> Result<()> {
+fn hs_read(s: &mut impl Read, hs: &mut snow::HandshakeState) -> Result<Vec<u8>> {
     let mut l = [0; 2];
     s.read_exact(&mut l)?;
     let mut m = vec![0; u16::from_le_bytes(l) as usize];
     s.read_exact(&mut m)?;
-    hs.read_message(&m, &mut [0; 1024]).context("odrzucone uwierzytelnienie (zły klucz?)")?;
-    Ok(())
+    let mut out = vec![0; m.len()];
+    let n = hs.read_message(&m, &mut out).context("odrzucone uwierzytelnienie (zły klucz?)")?;
+    out.truncate(n);
+    Ok(out)
+}
+
+fn read_u8(s: &mut impl Read) -> Result<u8> {
+    let mut b = [0];
+    s.read_exact(&mut b)?;
+    Ok(b[0])
 }
 
 impl Conn {
-    pub fn client(s: TcpStream, key: &[u8; 32]) -> Result<Conn> {
-        Self::handshake(s, key, true).context("nie udało się nawiązać szyfrowanego połączenia; sprawdź klucz")
-    }
-
-    pub fn server(s: TcpStream, key: &[u8; 32]) -> Result<Conn> {
-        Self::handshake(s, key, false)
-    }
-
-    fn handshake(mut s: TcpStream, key: &[u8; 32], initiator: bool) -> Result<Conn> {
-        s.set_nodelay(true)?;
-        s.set_read_timeout(Some(Duration::from_secs(10)))?;
-        s.set_write_timeout(Some(Duration::from_secs(60)))?;
-        let b = snow::Builder::new(PATTERN.parse()?).psk(0, key);
-        let mut hs = if initiator { b.build_initiator()? } else { b.build_responder()? };
-        if initiator {
-            hs_write(&mut s, &mut hs)?;
-            hs_read(&mut s, &mut hs)?;
-        } else {
-            hs_read(&mut s, &mut hs)?;
-            hs_write(&mut s, &mut hs)?;
+    /// Łączy się i w tej samej rundzie przekazuje `hello`; zwraca odpowiedź serwera.
+    pub fn client(connect: impl Fn() -> Result<TcpStream>, key: &[u8; 32], hello: &Req) -> Result<(Conn, Resp)> {
+        let hello = postcard::to_stdvec(hello)?;
+        loop {
+            let cipher = if fast_aes() && !NO_AES.load(Relaxed) { AES } else { CHACHA };
+            let mut s = connect()?;
+            prepare(&s)?;
+            let mut hs = noise(cipher, key, true)?;
+            let what = "nie udało się nawiązać szyfrowanego połączenia; sprawdź klucz";
+            hs_write(&mut s, cipher, &mut hs, &hello).context(what)?;
+            let mut rd = BufReader::with_capacity(FLUSH, s.try_clone()?);
+            if read_u8(&mut rd).context(what)? == REFUSED {
+                if cipher == CHACHA {
+                    bail!("serwer odrzucił połączenie");
+                }
+                NO_AES.store(true, Relaxed);
+                continue;
+            }
+            let reply = hs_read(&mut rd, &mut hs).context(what)?;
+            return Ok((Conn::new(s, rd, hs)?, check(postcard::from_bytes(&reply)?)?));
         }
+    }
+
+    /// `greet` dostaje powitanie uwierzytelnionego klienta i układa odpowiedź.
+    pub fn server<T>(s: TcpStream, key: &[u8; 32], greet: impl FnOnce(Req) -> Result<(Resp, T)>) -> Result<(Conn, T)> {
+        Self::accept(s, key, fast_aes(), greet)
+    }
+
+    fn accept<T>(mut s: TcpStream, key: &[u8; 32], aes: bool, greet: impl FnOnce(Req) -> Result<(Resp, T)>) -> Result<(Conn, T)> {
+        prepare(&s)?;
+        let mut rd = BufReader::with_capacity(FLUSH, s.try_clone()?);
+        let cipher = read_u8(&mut rd)?;
+        let mut hs = noise(cipher, key, false)?;
+        if cipher == AES && !aes {
+            // Doczytaj komunikat: zamknięcie gniazda z danymi w buforze skasowałoby odpowiedź.
+            hs_read(&mut rd, &mut hs)?;
+            s.write_all(&[REFUSED])?;
+            bail!("ten serwer nie ma sprzętowego AES, klient połączy się ponownie z ChaCha20");
+        }
+        let hello = hs_read(&mut rd, &mut hs)?;
+        let r = postcard::from_bytes(&hello).map_err(Into::into).and_then(greet);
+        let reply = match &r {
+            Ok((resp, _)) => postcard::to_stdvec(resp)?,
+            Err(e) => postcard::to_stdvec(&Resp::Err(format!("{e:#}")))?,
+        };
+        hs_write(&mut s, cipher, &mut hs, &reply)?;
+        Ok((Conn::new(s, rd, hs)?, r?.1))
+    }
+
+    fn new(s: TcpStream, rd: BufReader<TcpStream>, hs: snow::HandshakeState) -> Result<Conn> {
         Ok(Conn {
-            rd: BufReader::with_capacity(FLUSH, s.try_clone()?),
+            rd,
             wr: s,
             ts: hs.into_transport_mode()?,
             plain: Vec::with_capacity(PLAIN),
             out: Vec::with_capacity(FLUSH + 65537),
             enc: vec![0; 65535],
-            inb: vec![0; 65535],
+            inb: Vec::with_capacity(65535),
             pos: 0,
             sent: 0,
             received: 0,
-        }
-        .reset_in())
-    }
-
-    fn reset_in(mut self) -> Self {
-        self.inb.clear();
-        self
+        })
     }
 
     pub fn set_read_timeout(&self, d: Duration) -> Result<()> {
@@ -210,15 +281,42 @@ impl Conn {
     }
 
     pub fn resp(&mut self) -> Result<Resp> {
-        match self.recv()? {
-            Resp::Err(e) => bail!("serwer: {e}"),
-            r => Ok(r),
-        }
+        check(self.recv()?)
     }
 
     pub fn call(&mut self, r: &Req) -> Result<Resp> {
         self.msg(r)?;
         self.flush()?;
         self.resp()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serwer bez AES: klient sam wraca do ChaCha20, a dane przechodzą w obie strony.
+    #[test]
+    fn falls_back_to_chacha() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let greet = |r| Ok((Resp::Rev(matches!(r, Req::Barrier) as u64), ()));
+                if let Ok((mut c, _)) = Conn::accept(s.unwrap(), &[1; 32], false, greet) {
+                    let Ok(Frame::Chunk(p)) = c.frame() else { panic!() };
+                    c.chunk(&p).unwrap();
+                    c.flush().unwrap();
+                }
+            }
+        });
+        let connect = || Ok(TcpStream::connect(addr)?);
+        let (mut c, r) = Conn::client(connect, &[1; 32], &Req::Barrier).unwrap();
+        assert!(matches!(r, Resp::Rev(1)));
+        let p = Packed { hash: [3; 32], zstd: false, raw_len: 200_000, data: vec![5; 200_000] };
+        c.chunk(&p).unwrap();
+        c.flush().unwrap();
+        assert!(matches!(c.frame().unwrap(), Frame::Chunk(q) if q.data == p.data));
+        assert!(Conn::client(connect, &[2; 32], &Req::Barrier).is_err(), "zły klucz");
     }
 }

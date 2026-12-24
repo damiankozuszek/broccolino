@@ -54,20 +54,37 @@ fn tmp_name(c: &Change) -> String {
 
 impl Client {
     pub(super) fn pull(&mut self) -> Result<()> {
+        let cursor = self.st.cursor;
+        let end = |p: &Page| p.items.last().map_or(0, |c| c.rev);
+        let pushed = self.pushed.take().filter(|(since, p)| *since <= cursor && end(p) > cursor);
+        let mut page = match pushed {
+            Some((_, p)) => p,
+            None => self.net.changes(cursor)?,
+        };
+        let mut all = Vec::new();
+        loop {
+            let since = page.items.last().map_or(cursor, |c| c.rev);
+            all.extend(page.items.into_iter().filter(|c| c.rev > cursor));
+            self.inline.extend(page.inline);
+            if !page.more {
+                break;
+            }
+            page = self.net.changes(since)?;
+        }
+        // Ścieżka zmieniona między stronami występuje dwa razy; liczy się nowsza wersja.
+        let mut seen = HashSet::new();
+        all.reverse();
+        all.retain(|c| seen.insert(c.path.clone()));
+        all.reverse();
+        let r = self.apply_all(all);
+        self.inline.clear();
+        r
+    }
+
+    fn apply_all(&mut self, all: Vec<Change>) -> Result<()> {
         if !self.st.deferred.is_empty() {
             let again: Vec<Change> = self.st.deferred.values().cloned().collect();
             self.apply(again, None)?;
-        }
-        let (mut all, mut since) = (Vec::new(), self.st.cursor);
-        loop {
-            let Resp::Changes { items, more } = self.net.call(&Req::Changes { since })? else {
-                bail!("nieoczekiwana odpowiedź")
-            };
-            since = items.last().map_or(since, |c| c.rev);
-            all.extend(items);
-            if !more {
-                break;
-            }
         }
         // Przeniesienia („usuń + dodaj" tej samej treści) idą razem i na początku, inaczej
         // pliki zostałyby skasowane w jednej grupie i pobrane od nowa w następnej.
@@ -395,6 +412,13 @@ impl Client {
             .collect::<Result<_>>()?;
         want.retain(|w| !copied.contains(&w.0));
 
+        for (h, len) in &want {
+            if let Some(raw) = self.inline.get(h) {
+                deliver(&targets, &needs, h, raw)?;
+                self.stats.bytes_down += *len as u64;
+            }
+        }
+        want.retain(|w| !self.inline.contains_key(&w.0));
         util::trace("pobieranie: bloki z lokalnych plików");
         if !want.is_empty() {
             self.net.download(&want, |h, raw| deliver(&targets, &needs, &h, raw))?;

@@ -10,10 +10,10 @@ use crate::state::{Entry, State};
 use crate::util;
 use anyhow::{bail, Context, Result};
 use scan::Scope;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
-use transfer::Net;
+use transfer::{Net, Page};
 
 /// Systemy, na których `Plik` i `plik` to ten sam plik.
 const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
@@ -50,6 +50,10 @@ pub struct Client {
     /// Pliki, które właśnie się zmieniają albo są zablokowane; wracamy do nich później.
     retry: BTreeSet<String>,
     stats: Stats,
+    /// Zmiany wypchnięte przez serwer: rewizja, od której się zaczynają, i treść.
+    pushed: Option<(u64, Page)>,
+    /// Treść małych plików, która przyszła razem z listą zmian.
+    inline: HashMap<Hash, Vec<u8>>,
     _lock: File,
 }
 
@@ -62,7 +66,7 @@ pub fn init(root: &Path, cfg: &Config) -> Result<()> {
     if state_path(root).exists() {
         bail!("{} jest już połączony z serwerem", root.display());
     }
-    transfer::connect(cfg)?; // błędny adres lub klucz ma wyjść teraz
+    transfer::connect(cfg, None)?; // błędny adres lub klucz ma wyjść teraz
     std::fs::create_dir_all(root.join(META_DIR))?;
     let st = State::open(&state_path(root))?;
     st.set("server", cfg.server.as_bytes())?;
@@ -91,7 +95,7 @@ impl Client {
         };
         std::fs::create_dir_all(root.join(META_DIR).join("tmp"))?;
         let net = Net::new(cfg.clone());
-        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), stats: Stats::default(), _lock: lock })
+        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), _lock: lock })
     }
 
     /// Pełna synchronizacja w obie strony.
@@ -112,7 +116,10 @@ impl Client {
 
     fn cycle(&mut self, mut pull: bool, mut scope: Scope) -> Result<Stats> {
         self.stats = Stats::default();
-        self.check_server()?;
+        if let Err(e) = self.check_server(pull) {
+            self.net.reset();
+            return Err(e);
+        }
         for _ in 0..10 {
             if pull {
                 self.pull()?;
@@ -139,8 +146,9 @@ impl Client {
 
     /// Nie synchronizuj z serwerem, który stracił dane lub został podmieniony:
     /// jego puste metadane mogłyby zostać uznane za prawdę.
-    fn check_server(&mut self) -> Result<()> {
-        let Some((id, rev)) = self.net.hello()? else { return Ok(()) };
+    fn check_server(&mut self, pull: bool) -> Result<()> {
+        let since = (pull && self.pushed.is_none()).then_some(self.st.cursor);
+        let Some((id, rev)) = self.net.hello(since)? else { return Ok(()) };
         match self.st.get("library_id")? {
             None => self.st.set("library_id", &id)?,
             Some(old) if old != id => bail!("to nie jest ta sama biblioteka, z którą folder był połączony (serwer założony od nowa?)"),

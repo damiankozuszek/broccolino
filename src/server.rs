@@ -4,7 +4,7 @@ use crate::proto::*;
 use crate::store::Store;
 use crate::{chunk, util};
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -18,6 +18,13 @@ struct Shared {
     revs: Mutex<HashMap<i64, u64>>,
     changed: Condvar,
     _lock: File,
+}
+
+struct Session {
+    lib: i64,
+    device: String,
+    rev: u64,
+    since: Option<u64>,
 }
 
 pub struct Server {
@@ -90,8 +97,8 @@ impl Server {
 
 impl Shared {
     fn serve(&self, s: TcpStream) -> Result<()> {
-        let mut c = Conn::server(s, &self.key)?;
-        let r = self.session(&mut c);
+        let (mut c, hello) = Conn::server(s, &self.key, |r| self.greet(r))?;
+        let r = self.session(&mut c, hello);
         if let Err(e) = &r {
             if e.downcast_ref::<std::io::Error>().is_none() {
                 let _ = c.msg(&Resp::Err(format!("{e:#}"))).and_then(|_| c.flush());
@@ -100,9 +107,8 @@ impl Shared {
         r
     }
 
-    fn session(&self, c: &mut Conn) -> Result<()> {
-        let Frame::Msg(b) = c.frame()? else { bail!("oczekiwano Hello") };
-        let Req::Hello { proto, library, device } = postcard::from_bytes(&b)? else { bail!("oczekiwano Hello") };
+    fn greet(&self, r: Req) -> Result<(Resp, Session)> {
+        let Req::Hello { proto, library, device, since } = r else { bail!("oczekiwano Hello") };
         if proto != PROTO {
             bail!("niezgodna wersja protokołu: klient {proto}, serwer {PROTO}");
         }
@@ -110,8 +116,14 @@ impl Shared {
             bail!("nieprawidłowa nazwa biblioteki");
         }
         let (lib, library_id, rev) = self.meta.library(&library)?;
-        c.msg(&Resp::Hello { library_id, rev })?;
-        c.flush()?;
+        Ok((Resp::Hello { library_id, rev }, Session { lib, device, rev, since }))
+    }
+
+    fn session(&self, c: &mut Conn, s: Session) -> Result<()> {
+        if let Some(since) = s.since {
+            self.send_changes(c, self.meta.changes(s.lib, since)?)?;
+            c.flush()?;
+        }
         c.set_read_timeout(Duration::from_secs(600))?;
         loop {
             let m = match c.frame()? {
@@ -129,19 +141,33 @@ impl Shared {
                         c.chunk(&self.store.get(h)?)?;
                     }
                 }
-                Req::Changes { since } => {
-                    let (items, more) = self.meta.changes(lib, since)?;
-                    c.msg(&Resp::Changes { items, more })?;
-                }
+                Req::Changes { since } => self.send_changes(c, self.meta.changes(s.lib, since)?)?,
                 Req::Commit(ops) => {
-                    let r = self.commit(lib, &device, &ops)?;
+                    let r = self.commit(s.lib, &s.device, &ops)?;
                     c.msg(&r)?;
                 }
-                Req::Watch { since } => return self.watch(c, lib, since.max(rev)),
+                Req::Watch { since } => return self.watch(c, &s, since.max(s.rev)),
                 Req::Hello { .. } => bail!("powtórzone Hello"),
             }
             c.flush()?;
         }
+    }
+
+    /// Wysyła listę zmian razem z treścią małych plików.
+    fn send_changes(&self, c: &mut Conn, (items, more): (Vec<Change>, bool)) -> Result<()> {
+        let (mut small, mut total) = (HashSet::new(), 0);
+        for ct in items.iter().filter_map(|i| i.content.as_ref()).filter(|c| c.size <= INLINE_FILE) {
+            total += ct.size;
+            if total > INLINE_TOTAL {
+                break;
+            }
+            small.extend(ct.chunks.iter().map(|c| c.hash));
+        }
+        c.msg(&Resp::Changes { items, more, inline: small.len() as u32 })?;
+        for h in &small {
+            c.chunk(&self.store.get(h)?)?;
+        }
+        Ok(())
     }
 
     fn receive(&self, p: Packed) -> Result<()> {
@@ -176,17 +202,34 @@ impl Shared {
         Ok(Resp::Committed { before: r.before, after: r.after, results: r.results })
     }
 
-    fn watch(&self, c: &mut Conn, lib: i64, mut last: u64) -> Result<()> {
+    /// Zgłasza nowe rewizje. Niewielkie zmiany innych urządzeń wysyła od razu w całości,
+    /// więc odbiorca nie musi o nic pytać.
+    fn watch(&self, c: &mut Conn, s: &Session, mut last: u64) -> Result<()> {
+        c.msg(&Resp::Rev(last))?;
+        c.flush()?;
         loop {
-            // Co 30 s wysyłamy znak życia, żeby wykryć martwe połączenie.
-            c.msg(&Resp::Rev(last))?;
-            c.flush()?;
             let g = self.revs.lock().unwrap();
             let (g, _) = self
                 .changed
-                .wait_timeout_while(g, Duration::from_secs(30), |g| g.get(&lib).is_none_or(|r| *r <= last))
+                .wait_timeout_while(g, Duration::from_secs(30), |g| g.get(&s.lib).is_none_or(|r| *r <= last))
                 .unwrap();
-            last = g.get(&lib).copied().unwrap_or(0).max(last);
+            let rev = g.get(&s.lib).copied().unwrap_or(0).max(last);
+            drop(g);
+            let page = if rev > last && self.meta.foreign(s.lib, last, &s.device)? {
+                Some(self.meta.changes(s.lib, last)?).filter(|p| !p.1)
+            } else {
+                None
+            };
+            last = rev;
+            match page {
+                Some(p) => {
+                    last = p.0.last().map_or(last, |c| c.rev.max(last));
+                    self.send_changes(c, p)?;
+                }
+                // Własne zmiany, bardzo duża lista albo znak życia co 30 s.
+                None => c.msg(&Resp::Rev(last))?,
+            }
+            c.flush()?;
         }
     }
 }

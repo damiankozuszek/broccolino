@@ -4,7 +4,7 @@ use crate::chunk;
 use crate::state::Update;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use super::transfer::Queue;
+use super::transfer::{Close, Queue};
 
 const BATCH_BYTES: u64 = 256 << 20;
 const BATCH_FILES: usize = 5000;
@@ -26,6 +26,9 @@ struct Ready {
     locals: HashMap<String, Local>,
     up: Update,
     uploaded: u64,
+    /// Bloki małych plików; pojadą razem z commitem.
+    inline: Vec<Packed>,
+    inline_bytes: u64,
 }
 
 impl Client {
@@ -74,11 +77,26 @@ impl Client {
         }
         util::trace("wysyłanie: rozpoznanie przenosin");
         if !slow.is_empty() {
-            let bytes = slow.iter().map(|f| f.size).sum();
+            let bytes: u64 = slow.iter().map(|f| f.size).sum();
             self.stats.bytes_read += bytes;
-            let (locals, sent) = self.net.upload(bytes, |q| {
-                slow.into_par_iter().map(|f| read_local(root, f, q)).collect::<Vec<Result<Local, String>>>()
-            })?;
+            let read_all = |q: &Queue| slow.into_par_iter().map(|f| read_local(root, f, q)).collect::<Vec<Result<Local, String>>>();
+            let (locals, sent) = if out.inline_bytes + bytes <= INLINE_TOTAL {
+                // Pytanie, czy serwer już to ma, kosztowałoby więcej niż samo wysłanie.
+                let q = Queue::default();
+                let locals = read_all(&q);
+                drop(Close(&q));
+                let mut sent = 0;
+                while let Some(job) = q.take() {
+                    for p in job {
+                        sent += p.id.len as u64;
+                        out.inline.push(chunk::pack(p.id.hash, p.bytes()));
+                    }
+                }
+                out.inline_bytes += sent;
+                (locals, sent)
+            } else {
+                self.net.upload(bytes, read_all)?
+            };
             read.extend(locals);
             self.stats.bytes_up += sent;
             out.uploaded += sent;
@@ -112,11 +130,11 @@ impl Client {
     }
 
     fn commit(&mut self, r: Ready) -> Result<bool> {
-        let Ready { ops, mut locals, mut up, .. } = r;
+        let Ready { ops, mut locals, mut up, inline, .. } = r;
         let mut conflict = false;
         if !ops.is_empty() {
             let paths: Vec<(String, bool)> = ops.iter().map(|o| (o.path.clone(), o.content.is_none())).collect();
-            let Resp::Committed { before, after, results } = self.net.call(&Req::Commit(ops))? else {
+            let Resp::Committed { before, after, results } = self.net.call(&inline, &Req::Commit(ops))? else {
                 bail!("nieoczekiwana odpowiedź")
             };
             util::trace("wysyłanie: commit na serwerze");

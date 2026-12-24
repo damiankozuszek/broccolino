@@ -25,11 +25,12 @@ hc watch C:\Pliki
 | Wysyłanie | plik czytany raz; hashe i transfer idą jednocześnie przez kolejkę 32 MB | sieć nie czeka na policzenie całego pliku |
 | Przenosiny | rozpoznawane po identyfikatorze pliku, rozmiarze i czasie | folder 50 GB zmienia nazwę bez czytania treści |
 | Odbiór | nowe i przeniesione foldery wstawiane jedną operacją | przenoszenie plików pojedynczo było najwolniejszym etapem |
-| Szyfrowanie | Noise `NNpsk0` (ChaCha20-Poly1305), klucz 256 bitów | poufność i uwierzytelnienie bez certyfikatów |
+| Szyfrowanie | Noise `NNpsk0`, klucz 256 bitów; AES-GCM, a bez sprzętowego AES ChaCha20 | poufność i uwierzytelnienie bez certyfikatów |
 | Kompresja | zstd, tylko gdy próbka bloku się kompresuje | zdjęcia i wideo nie tracą czasu |
 | Dane na serwerze | paczki do 1 GB, tylko dopisywanie | brak milionów małych plików i osobnych fsync |
 | Metadane | SQLite, każda zmiana dostaje kolejny numer rewizji | klient pyta „co nowego od N?" |
-| Powiadomienia | otwarte połączenie, serwer zgłasza nową rewizję | brak odpytywania |
+| Powiadomienia | otwarte połączenie, serwer sam wysyła małe zmiany z treścią | brak odpytywania |
+| Mało rund | pytanie o zmiany idzie w powitaniu; pliki do 64 KB jadą z listą zmian, a do 256 KB łącznie z commitem | liczy się przy dużych opóźnieniach |
 
 ### Gwarancje
 
@@ -69,6 +70,13 @@ python tools/bench.py C:\Users\user\homecloud-target\release
 
 Uwaga na NTFS: kilka wątków przenoszących pliki do **tego samego** folderu działa ok. 36 razy wolniej niż wątki
 z osobnymi folderami. Dlatego operacje na wielu plikach idą przez `util::par_by_dir`.
+
+Pomiar przez symulowany internet (RTT 30 ms, 100 Mb/s; bez strat pakietów i rozpędzania TCP):
+
+```powershell
+cargo build --release --examples --bins
+python tools/bench_wan.py C:\Users\user\homecloud-target\release C:\Users\user\homecloud-target\release\examples\netsim.exe 30 100
+```
 
 Testy `chaos` losowo zmieniają pliki na trzech urządzeniach i sprawdzają, że drzewa się zeszły i żadna treść nie zginęła.
 Zmiana parametrów w `chunk.rs` psuje deduplikację z istniejącymi danymi.
