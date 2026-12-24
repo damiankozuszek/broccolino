@@ -399,12 +399,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open_sized(d.path(), 60_000).unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
+        // Dłużej niż ochrona świeżych bloków (50 ms), inaczej nie byłoby czego usuwać.
+        let end = Instant::now() + std::time::Duration::from_millis(300);
         std::thread::scope(|t| {
             let w: Vec<_> = (0..3u8)
                 .map(|w| {
                     let s = &s;
                     t.spawn(move || {
-                        for i in 0..400u32 {
+                        for i in (0..u32::MAX).take_while(|i| *i < 400 || Instant::now() < end) {
                             let r: Vec<u8> = chunk::hash(&[&[w][..], &i.to_le_bytes()].concat()).repeat(60);
                             s.put(&chunk::pack(chunk::hash(&r), &r)).unwrap();
                             check(s, &[r]);
