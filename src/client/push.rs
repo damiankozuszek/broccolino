@@ -3,9 +3,8 @@ use super::*;
 use crate::chunk;
 use crate::state::Update;
 use rayon::prelude::*;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use super::transfer::Queue;
 
 const BATCH_BYTES: u64 = 256 << 20;
 const BATCH_FILES: usize = 5000;
@@ -13,9 +12,12 @@ const COMMIT_OPS: usize = 200_000;
 
 struct Local {
     f: Found,
+    fid: i64,
     chunks: Vec<ChunkRef>,
-    data: Option<Vec<u8>>,
 }
+
+/// (rozmiar, czas modyfikacji) -> pliki, które zniknęły ze swoich ścieżek.
+type Gone = HashMap<(u64, i64), Vec<(i64, Vec<ChunkRef>)>>;
 
 /// Zmiany gotowe do commitu: ich bloki są już na serwerze.
 #[derive(Default)]
@@ -33,8 +35,13 @@ impl Client {
     /// Zwraca true przy konflikcie.
     pub(super) fn push(&mut self, scan: Scan) -> Result<bool> {
         let mut r = Ready::default();
+        let mut gone = Gone::new();
         for p in scan.deleted.into_iter().rev() {
-            let base = self.st.map[&p].rev;
+            let e = &self.st.map[&p];
+            if e.kind == Kind::File && e.fid != 0 {
+                gone.entry((e.size, e.mtime)).or_default().push((e.fid, e.chunks.clone()));
+            }
+            let base = e.rev;
             r.ops.push(Op { path: p, base, content: None });
         }
         let mut conflict = false;
@@ -45,7 +52,7 @@ impl Client {
                 bytes += f.size;
                 batch.push(f);
             }
-            self.prepare(batch, &mut r)?;
+            self.prepare(batch, &gone, &mut r)?;
             if r.uploaded >= BATCH_BYTES || r.ops.len() >= COMMIT_OPS {
                 conflict |= self.commit(std::mem::take(&mut r))?;
             }
@@ -54,9 +61,30 @@ impl Client {
         Ok(conflict)
     }
 
-    fn prepare(&mut self, batch: Vec<Found>, out: &mut Ready) -> Result<()> {
-        let read: Vec<Result<Local, String>> = batch.into_par_iter().map(|f| self.read_local(f)).collect();
-        let mut locals: HashMap<String, Local> = HashMap::new();
+    fn prepare(&mut self, batch: Vec<Found>, gone: &Gone, out: &mut Ready) -> Result<()> {
+        // Katalogi i pliki przeniesione nie wymagają czytania treści.
+        let root = &self.root;
+        let quick: Vec<Result<Local, Found>> = batch.into_par_iter().map(|f| without_reading(root, gone, f)).collect();
+        let (mut read, mut slow) = (Vec::new(), Vec::new());
+        for q in quick {
+            match q {
+                Ok(l) => read.push(Ok(l)),
+                Err(f) => slow.push(f),
+            }
+        }
+        util::trace("wysyłanie: rozpoznanie przenosin");
+        if !slow.is_empty() {
+            let bytes = slow.iter().map(|f| f.size).sum();
+            self.stats.bytes_read += bytes;
+            let (locals, sent) = self.net.upload(bytes, |q| {
+                slow.into_par_iter().map(|f| read_local(root, f, q)).collect::<Vec<Result<Local, String>>>()
+            })?;
+            read.extend(locals);
+            self.stats.bytes_up += sent;
+            out.uploaded += sent;
+        }
+        util::trace("wysyłanie: czytanie, hashe i transfer");
+        let mut puts: Vec<Local> = Vec::new();
         for r in read {
             match r {
                 Err(p) => {
@@ -65,25 +93,14 @@ impl Client {
                 Ok(l) => match self.st.map.get(&l.f.path) {
                     // Zmienił się tylko czas modyfikacji.
                     Some(e) if e.kind == l.f.kind && e.chunks == l.chunks => {
-                        out.up.entries.push((l.f.path.clone(), Some(Entry { mtime: l.f.mtime, size: l.f.size, ..e.clone() })));
+                        out.up.entries.push((l.f.path.clone(), Some(Entry { mtime: l.f.mtime, size: l.f.size, fid: l.fid, ..e.clone() })));
                     }
-                    _ => {
-                        locals.insert(l.f.path.clone(), l);
-                    }
+                    _ => puts.push(l),
                 },
             }
         }
-        let sent = self.stats.bytes_up;
-        let failed = self.upload(&locals)?;
-        out.uploaded += self.stats.bytes_up - sent;
-        let mut puts: Vec<Local> = locals.into_values().collect();
         puts.sort_by(|a, b| a.f.path.cmp(&b.f.path)); // rodzice przed dziećmi
-        for mut l in puts {
-            if l.chunks.iter().any(|c| failed.contains(&c.hash)) {
-                self.retry.insert(l.f.path);
-                continue;
-            }
-            l.data = None;
+        for l in puts {
             out.ops.push(Op {
                 path: l.f.path.clone(),
                 base: self.st.map.get(&l.f.path).map_or(0, |e| e.rev),
@@ -102,6 +119,7 @@ impl Client {
             let Resp::Committed { before, after, results } = self.net.call(&Req::Commit(ops))? else {
                 bail!("nieoczekiwana odpowiedź")
             };
+            util::trace("wysyłanie: commit na serwerze");
             if results.len() != paths.len() {
                 bail!("niepełna odpowiedź serwera");
             }
@@ -114,7 +132,7 @@ impl Client {
                     OpResult::Accepted(rev) => {
                         let l = locals.remove(&path).unwrap();
                         self.stats.uploaded_files += (l.f.kind == Kind::File) as usize;
-                        up.entries.push((path, Some(Entry { kind: l.f.kind, size: l.f.size, mtime: l.f.mtime, rev, chunks: l.chunks })));
+                        up.entries.push((path, Some(Entry { kind: l.f.kind, size: l.f.size, mtime: l.f.mtime, rev, fid: l.fid, chunks: l.chunks })));
                     }
                     // Czekamy na odblokowanie pliku; ponawianie od razu nic nie da.
                     OpResult::Conflict if self.st.deferred.contains_key(&path) => {
@@ -131,75 +149,36 @@ impl Client {
             }
         }
         self.st.apply(up)?;
+        util::trace("wysyłanie: zapis stanu");
         Ok(conflict)
     }
+}
 
-    fn read_local(&self, f: Found) -> Result<Local, String> {
-        if f.kind == Kind::Dir {
-            return Ok(Local { f, chunks: vec![], data: None });
-        }
-        let p = self.abs(&f.path);
-        let r = chunk::chunk_file(&p);
-        // Plik zmieniony w trakcie czytania dałby treść, która nigdy nie istniała.
-        match (r, std::fs::symlink_metadata(&p)) {
-            (Ok(c), Ok(m)) if m.len() == f.size && c.size == f.size && util::mtime_ns(&m) == f.mtime => {
-                Ok(Local { f, chunks: c.chunks, data: c.data })
-            }
-            _ => Err(f.path),
-        }
+/// Rozpoznaje przeniesiony plik po identyfikatorze, rozmiarze i czasie modyfikacji,
+/// czyli z tą samą pewnością, z jaką uznajemy plik za niezmieniony.
+fn without_reading(root: &Path, gone: &Gone, f: Found) -> Result<Local, Found> {
+    if f.kind == Kind::Dir {
+        return Ok(Local { f, fid: 0, chunks: vec![] });
     }
+    let Some(old) = gone.get(&(f.size, f.mtime)) else { return Err(f) };
+    let Ok(h) = util::open_meta(&join(root, &f.path)) else { return Err(f) };
+    let fid = util::file_id(&h);
+    let same = h.metadata().is_ok_and(|m| m.len() == f.size && util::mtime_ns(&m) == f.mtime);
+    match old.iter().find(|o| same && o.0 == fid) {
+        Some(o) => Ok(Local { f, fid, chunks: o.1.clone() }),
+        None => Err(f),
+    }
+}
 
-    /// Wysyła brakujące bloki; zwraca te, których treść zdążyła się zmienić.
-    fn upload(&mut self, locals: &HashMap<String, Local>) -> Result<HashSet<Hash>> {
-        let mut seen = HashSet::new();
-        let mut all: Vec<(Hash, u32, &Local, u64)> = Vec::new();
-        for l in locals.values() {
-            let mut off = 0;
-            for c in &l.chunks {
-                if seen.insert(c.hash) {
-                    all.push((c.hash, c.len, l, off));
-                }
-                off += c.len as u64;
-            }
+/// Czyta plik raz, przekazując bloki do wysłania w miarę liczenia hashy.
+fn read_local(root: &Path, f: Found, q: &Queue) -> Result<Local, String> {
+    let p = join(root, &f.path);
+    let r = chunk::chunk_stream(&p, |v| q.put(v));
+    // Plik zmieniony w trakcie czytania dałby treść, która nigdy nie istniała.
+    match (r, std::fs::symlink_metadata(&p)) {
+        (Ok(c), Ok(m)) if m.len() == f.size && c.size == f.size && util::mtime_ns(&m) == f.mtime => {
+            Ok(Local { f, fid: c.fid, chunks: c.chunks })
         }
-        if all.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let Resp::Have(have) = self.net.call(&Req::Have(all.iter().map(|x| x.0).collect()))? else {
-            bail!("nieoczekiwana odpowiedź")
-        };
-        let mut it = have.into_iter();
-        all.retain(|_| !it.next().unwrap_or(false));
-        if all.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let list: Vec<(Hash, u32)> = all.iter().map(|x| (x.0, x.1)).collect();
-        let failed = Mutex::new(HashSet::new());
-        let root = &self.root;
-        self.net.upload(&list, |i| {
-            thread_local!(static LAST: RefCell<Option<(PathBuf, File)>> = const { RefCell::new(None) });
-            let (h, len, l, off) = all[i];
-            if let Some(d) = &l.data {
-                return Some(d.clone());
-            }
-            let mut p = root.clone();
-            p.extend(l.f.path.split('/'));
-            let raw = LAST.with(|last| {
-                let mut last = last.borrow_mut();
-                if last.as_ref().is_none_or(|x| x.0 != p) {
-                    *last = Some((p.clone(), File::open(&p).ok()?));
-                }
-                let mut b = vec![0; len as usize];
-                util::pread(&last.as_ref()?.1, &mut b, off).ok()?;
-                (chunk::hash(&b) == h).then_some(b)
-            });
-            if raw.is_none() {
-                failed.lock().unwrap().insert(h);
-            }
-            raw
-        })?;
-        let failed = failed.into_inner().unwrap();
-        self.stats.bytes_up += list.iter().filter(|x| !failed.contains(&x.0)).map(|x| x.1 as u64).sum::<u64>();
-        Ok(failed)
+        _ => Err(f.path),
     }
 }

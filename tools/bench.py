@@ -79,10 +79,24 @@ try:
     row("zmiana nazwy folderu z 10 000 plików: wysłanie", t)
     print("   ", out)
     row("zmiana nazwy folderu z 10 000 plików: odbiór", hc("sync", b)[0])
+    row("zmiana nazwy pliku %d MB: wysłanie" % big_mb, (big.rename(a / "inny.bin"), hc("sync", a)[0])[1])
+    row("zmiana nazwy pliku %d MB: odbiór" % big_mb, hc("sync", b)[0])
+
+    (a / "plaski").mkdir()
+    for i in range(3000):
+        (a / "plaski" / f"{i}.dat").write_bytes(rnd.randbytes(5000))
+    row("3 000 plików w jednym folderze: wysyłanie", hc("sync", a)[0], files=3000)
+    row("3 000 plików w jednym folderze: pobieranie", hc("sync", b)[0], files=3000)
+    (a / "plaski").rename(a / "plaski2")
+    hc("sync", a)
+    row("zmiana nazwy tego folderu: odbiór", hc("sync", b)[0])
     same(a, b)
 
     # Zabijamy klienta i serwer w trakcie transferu, potem kończymy normalnie.
-    with open(a / "drugi.bin", "wb") as f:
+    (a / "nowy").mkdir()
+    for i in range(300):
+        (a / "nowy" / f"{i}.dat").write_bytes(rnd.randbytes(3000))
+    with open(a / "nowy" / "drugi.bin", "wb") as f:
         for _ in range(16):
             f.write(rnd.randbytes(16 << 20))
     for side in (a, b):

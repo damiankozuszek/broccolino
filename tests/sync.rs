@@ -100,9 +100,73 @@ fn roundtrip_delta_and_rename() {
     fs::rename(ra.join("zdjęcia"), ra.join("foto")).unwrap();
     let up = a.sync().unwrap();
     let down = b.sync().unwrap();
-    assert_eq!((up.bytes_up, down.bytes_down), (0, 0));
+    assert_eq!((up.bytes_up, up.bytes_read, down.bytes_down), (0, 0, 0));
     assert_eq!(tree(&ra), tree(&rb));
     assert!(!rb.join("zdjęcia").exists());
+}
+
+#[test]
+fn move_detection_is_not_fooled() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    fs::write(ra.join("stary"), "AAAA").unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Przenosiny zapamiętane po pobraniu działają tak samo jak po wysłaniu.
+    fs::rename(rb.join("stary"), rb.join("inny")).unwrap();
+    assert_eq!(b.sync().unwrap().bytes_read, 0);
+    a.sync().unwrap();
+    // Inny plik o tym samym rozmiarze i czasie to nie przenosiny.
+    let time = fs::metadata(ra.join("inny")).unwrap().modified().unwrap();
+    fs::write(ra.join("nowy"), "BBBB").unwrap();
+    fs::File::options().write(true).open(ra.join("nowy")).unwrap().set_modified(time).unwrap();
+    fs::remove_file(ra.join("inny")).unwrap();
+    assert_eq!(a.sync().unwrap().bytes_read, 4);
+    b.sync().unwrap();
+    assert_eq!(tree(&rb)["nowy"].as_deref(), Some(&b"BBBB"[..]));
+    // Przeniesiony i zmieniony plik trzeba przeczytać.
+    fs::rename(ra.join("nowy"), ra.join("x")).unwrap();
+    fs::write(ra.join("x"), "CCCCC").unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert_eq!(tree(&ra), tree(&rb));
+}
+
+#[test]
+fn upload_stops_cleanly_when_server_dies() {
+    // Pośrednik, który zrywa połączenia po kilku MB, gdy kolejka jest pełna.
+    let e = Env::new();
+    let (mut a, ra) = e.client("a");
+    fs::write(ra.join("duży"), Rng(3).bytes(120 << 20)).unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (proxy, target) = (l.local_addr().unwrap().to_string(), e.addr.clone());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let (mut s, mut t) = (s.unwrap(), std::net::TcpStream::connect(&target).unwrap());
+            let (mut s2, mut t2) = (s.try_clone().unwrap(), t.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut t2, &mut s2));
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut std::io::Read::take(&mut s, 9 << 20), &mut t);
+                let _ = (s.shutdown(std::net::Shutdown::Both), t.shutdown(std::net::Shutdown::Both));
+            });
+        }
+    });
+    drop(a);
+    let set = |addr: &str| {
+        let db = rusqlite::Connection::open(ra.join(".homecloud/state.db")).unwrap();
+        db.execute("UPDATE kv SET v=? WHERE k='server'", [addr.as_bytes()]).unwrap();
+    };
+    set(&proxy);
+    a = Client::open(&ra).unwrap();
+    assert!(a.sync().is_err());
+    drop(a);
+    set(&e.addr);
+    a = Client::open(&ra).unwrap();
+    let s = a.sync().unwrap();
+    assert!(s.bytes_up < 120 << 20, "wznowienie nie wysyła wszystkiego od nowa");
+    let (mut b, rb) = e.client("b");
+    b.sync().unwrap();
+    assert!(tree(&ra) == tree(&rb));
 }
 
 #[test]

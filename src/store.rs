@@ -234,7 +234,7 @@ mod tests {
         let b = blocks(20);
         let s = Store::open_sized(d.path(), 45_000).unwrap();
         for r in &b[..19] {
-            s.put(&chunk::pack(chunk::hash(r), r.clone())).unwrap();
+            s.put(&chunk::pack(chunk::hash(r), r)).unwrap();
         }
         s.sync().unwrap();
         check(&s, &b[..19]);
@@ -251,7 +251,7 @@ mod tests {
         std::fs::write(&last, &raw).unwrap();
         let s = Store::open_sized(d.path(), 45_000).unwrap();
         check(&s, &b[..19]);
-        s.put(&chunk::pack(chunk::hash(&b[19]), b[19].clone())).unwrap();
+        s.put(&chunk::pack(chunk::hash(&b[19]), &b[19])).unwrap();
         check(&s, &b);
         drop(s);
         check(&Store::open_sized(d.path(), 45_000).unwrap(), &b);

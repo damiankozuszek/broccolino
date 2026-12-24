@@ -22,6 +22,9 @@ hc watch C:\Pliki
 |---|---|---|
 | Podział plików | FastCDC, bloki 256 KB – 4 MB (śr. 1 MB), BLAKE3 | zmiana w dużym pliku przesyła tylko okolicę zmiany |
 | Sieć | jedno pytanie „czego nie masz?", potem strumień bloków na maks. 4 połączeniach | liczba plików nie mnoży opóźnień sieci |
+| Wysyłanie | plik czytany raz; hashe i transfer idą jednocześnie przez kolejkę 32 MB | sieć nie czeka na policzenie całego pliku |
+| Przenosiny | rozpoznawane po identyfikatorze pliku, rozmiarze i czasie | folder 50 GB zmienia nazwę bez czytania treści |
+| Odbiór | nowe i przeniesione foldery wstawiane jedną operacją | przenoszenie plików pojedynczo było najwolniejszym etapem |
 | Szyfrowanie | Noise `NNpsk0` (ChaCha20-Poly1305), klucz 256 bitów | poufność i uwierzytelnienie bez certyfikatów |
 | Kompresja | zstd, tylko gdy próbka bloku się kompresuje | zdjęcia i wideo nie tracą czasu |
 | Dane na serwerze | paczki do 1 GB, tylko dopisywanie | brak milionów małych plików i osobnych fsync |
@@ -61,6 +64,11 @@ cargo test
 cargo test chaos_many -- --ignored
 python tools/bench.py C:\Users\user\homecloud-target\release
 ```
+
+`HC_TRACE=1` przed `hc sync` wypisuje czas każdego etapu.
+
+Uwaga na NTFS: kilka wątków przenoszących pliki do **tego samego** folderu działa ok. 36 razy wolniej niż wątki
+z osobnymi folderami. Dlatego operacje na wielu plikach idą przez `util::par_by_dir`.
 
 Testy `chaos` losowo zmieniają pliki na trzech urządzeniach i sprawdzają, że drzewa się zeszły i żadna treść nie zginęła.
 Zmiana parametrów w `chunk.rs` psuje deduplikację z istniejącymi danymi.

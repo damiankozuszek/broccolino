@@ -13,6 +13,8 @@ pub struct Entry {
     /// Czas modyfikacji odczytany z lokalnego dysku.
     pub mtime: i64,
     pub rev: u64,
+    /// Identyfikator pliku na lokalnym dysku (0 = nieznany); pozwala rozpoznać przenosiny.
+    pub fid: i64,
     pub chunks: Vec<ChunkRef>,
 }
 
@@ -43,10 +45,13 @@ impl State {
                 mtime INTEGER NOT NULL, rev INTEGER NOT NULL, chunks BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS deferred(path TEXT PRIMARY KEY, change BLOB NOT NULL) WITHOUT ROWID;",
         )?;
+        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+            db.execute_batch("BEGIN; ALTER TABLE entries ADD COLUMN fid INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=1; COMMIT;")?;
+        }
         let mut map = BTreeMap::new();
         let mut deferred = BTreeMap::new();
         {
-            let mut q = db.prepare("SELECT path, dir, size, mtime, rev, chunks FROM entries")?;
+            let mut q = db.prepare("SELECT path, dir, size, mtime, rev, chunks, fid FROM entries")?;
             let mut rows = q.query([])?;
             while let Some(r) = rows.next()? {
                 let e = Entry {
@@ -55,6 +60,7 @@ impl State {
                     mtime: r.get(3)?,
                     rev: r.get(4)?,
                     chunks: postcard::from_bytes(r.get_ref(5)?.as_blob()?)?,
+                    fid: r.get(6)?,
                 };
                 map.insert(r.get(0)?, e);
             }
@@ -84,12 +90,12 @@ impl State {
     pub fn apply(&mut self, u: Update) -> Result<()> {
         let tx = self.db.get_mut().unwrap().transaction()?;
         {
-            let mut put = tx.prepare_cached("INSERT OR REPLACE INTO entries VALUES(?,?,?,?,?,?)")?;
+            let mut put = tx.prepare_cached("INSERT OR REPLACE INTO entries(path, dir, size, mtime, rev, chunks, fid) VALUES(?,?,?,?,?,?,?)")?;
             let mut del = tx.prepare_cached("DELETE FROM entries WHERE path=?")?;
             for (p, e) in &u.entries {
                 match e {
                     Some(e) => put.execute(params![
-                        p, e.kind == Kind::Dir, e.size, e.mtime, e.rev, postcard::to_stdvec(&e.chunks)?
+                        p, e.kind == Kind::Dir, e.size, e.mtime, e.rev, postcard::to_stdvec(&e.chunks)?, e.fid
                     ])?,
                     None => del.execute([p])?,
                 };

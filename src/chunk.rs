@@ -6,12 +6,13 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 // Zmiana tych wartości psuje deduplikację względem już zapisanych danych.
 pub const MIN: usize = 256 << 10;
 pub const AVG: usize = 1 << 20;
 pub const MAX: usize = 4 << 20;
-const BUF: usize = 16 << 20;
+const BUF: usize = 8 << 20; // co najmniej 2 * MAX
 
 pub fn hash(b: &[u8]) -> Hash {
     *blake3::hash(b).as_bytes()
@@ -20,8 +21,20 @@ pub fn hash(b: &[u8]) -> Hash {
 pub struct Chunked {
     pub chunks: Vec<ChunkRef>,
     pub size: u64,
-    /// Treść małego pliku, żeby nie otwierać go drugi raz przy wysyłaniu.
-    pub data: Option<Vec<u8>>,
+    pub fid: i64,
+}
+
+/// Kawałek wczytanego bufora. Bufor jest współdzielony, więc nic nie jest kopiowane.
+pub struct Piece {
+    pub id: ChunkRef,
+    buf: Arc<Vec<u8>>,
+    off: usize,
+}
+
+impl Piece {
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[self.off..self.off + self.id.len as usize]
+    }
 }
 
 fn fill(f: &mut File, b: &mut [u8]) -> std::io::Result<usize> {
@@ -38,45 +51,68 @@ fn fill(f: &mut File, b: &mut [u8]) -> std::io::Result<usize> {
 }
 
 pub fn chunk_file(path: &Path) -> Result<Chunked> {
+    chunk_stream(path, |_| Ok(()))
+}
+
+/// Dzieli plik, czytając go raz: `sink` dostaje bloki od razu po policzeniu hashy,
+/// a w czasie ich liczenia czytany jest już następny fragment.
+pub fn chunk_stream(path: &Path, mut sink: impl FnMut(Vec<Piece>) -> Result<()>) -> Result<Chunked> {
     let mut f = File::open(path)?;
     let hint = f.metadata()?.len();
-    let cap = if hint <= MIN as u64 { MIN + 1 } else { (hint + 1).min(BUF as u64) as usize };
-    let mut buf = vec![0u8; cap.max(MIN + 1)];
-    let mut have = fill(&mut f, &mut buf)?;
-    if have <= MIN {
-        buf.truncate(have);
-        let chunks = if have == 0 { vec![] } else { vec![ChunkRef { hash: hash(&buf), len: have as u32 }] };
-        return Ok(Chunked { chunks, size: have as u64, data: Some(buf) });
+    let mut out = Chunked { chunks: Vec::new(), size: 0, fid: crate::util::file_id(&f) };
+    let mut cur = Arc::new(vec![0u8; (hint + 1).min(BUF as u64) as usize]);
+    let mut have = fill(&mut f, Arc::get_mut(&mut cur).unwrap())?;
+    if have == cur.len() && have < BUF {
+        // plik urósł w trakcie czytania
+        let b = Arc::get_mut(&mut cur).unwrap();
+        b.resize(BUF, 0);
+        have += fill(&mut f, &mut b[have..])?;
     }
-    let (mut chunks, mut size) = (Vec::new(), 0u64);
-    if buf.len() < BUF && have == buf.len() {
-        buf.resize(BUF, 0); // plik urósł w trakcie czytania
-        have += fill(&mut f, &mut buf[have..])?;
-    }
+    let mut used: Vec<Arc<Vec<u8>>> = Vec::new(); // bufory, które może jeszcze trzymać kolejka wysyłania
+    let (mut cuts, mut pos) = cut(&cur, have);
     loop {
-        let eof = have < buf.len();
-        let mut cuts = Vec::new();
-        let mut pos = 0;
-        for c in fastcdc::v2020::FastCDC::new(&buf[..have], MIN as u32, AVG as u32, MAX as u32) {
-            // Granica musi zależeć tylko od treści, nigdy od końca bufora.
-            if !eof && have - c.offset < MAX {
-                break;
-            }
-            cuts.push((c.offset, c.length));
-            pos = c.offset + c.length;
-        }
-        let b = &buf;
-        chunks.par_extend(
-            cuts.into_par_iter().map(|(o, l)| ChunkRef { hash: hash(&b[o..o + l]), len: l as u32 }),
-        );
-        size += pos as u64;
-        buf.copy_within(pos..have, 0);
-        have -= pos;
-        if eof {
-            return Ok(Chunked { chunks, size, data: None });
-        }
-        have += fill(&mut f, &mut buf[have..])?;
+        let hashes = || -> Vec<ChunkRef> {
+            let one = |&(o, l): &(usize, usize)| ChunkRef { hash: hash(&cur[o..o + l]), len: l as u32 };
+            if cuts.len() < 2 { cuts.iter().map(one).collect() } else { cuts.par_iter().map(one).collect() }
+        };
+        let (ids, next) = if have < cur.len() {
+            (hashes(), None) // koniec pliku
+        } else {
+            let free = used.iter().position(|b| Arc::strong_count(b) == 1);
+            let mut next = free.map_or_else(|| Arc::new(vec![0; BUF]), |i| used.swap_remove(i));
+            let b = Arc::get_mut(&mut next).unwrap();
+            let (ids, r) = rayon::join(hashes, || -> std::io::Result<_> {
+                let tail = have - pos;
+                b[..tail].copy_from_slice(&cur[pos..have]);
+                let n = tail + fill(&mut f, &mut b[tail..])?;
+                Ok((n, cut(b, n)))
+            });
+            let (n, c) = r?;
+            (ids, Some((next, n, c)))
+        };
+        out.size += pos as u64;
+        out.chunks.extend(&ids);
+        sink(ids.into_iter().zip(&cuts).map(|(id, c)| Piece { id, buf: cur.clone(), off: c.0 }).collect())?;
+        let Some((next, n, c)) = next else { return Ok(out) };
+        used.push(std::mem::replace(&mut cur, next));
+        have = n;
+        (cuts, pos) = c;
     }
+}
+
+/// Wyznacza bloki w buforze; niepełny bufor oznacza koniec pliku.
+/// Zwraca też miejsce, od którego dane przechodzą do następnego bufora.
+fn cut(buf: &[u8], have: usize) -> (Vec<(usize, usize)>, usize) {
+    let (mut cuts, mut pos) = (Vec::new(), 0);
+    for c in fastcdc::v2020::FastCDC::new(&buf[..have], MIN as u32, AVG as u32, MAX as u32) {
+        // Granica musi zależeć tylko od treści, nigdy od końca bufora.
+        if have == buf.len() && have - c.offset < MAX {
+            break;
+        }
+        cuts.push((c.offset, c.length));
+        pos = c.offset + c.length;
+    }
+    (cuts, pos)
 }
 
 thread_local! {
@@ -85,7 +121,7 @@ thread_local! {
 }
 
 /// Kompresuje blok, o ile to się opłaca (zdjęcia, wideo i archiwa idą bez zmian).
-pub fn pack(hash: Hash, raw: Vec<u8>) -> Packed {
+pub fn pack(hash: Hash, raw: &[u8]) -> Packed {
     let raw_len = raw.len() as u32;
     let gain = |b: &[u8]| {
         ZC.with(|z| z.borrow_mut().compress(b)).ok().filter(|c| c.len() < b.len() / 20 * 19)
@@ -95,9 +131,9 @@ pub fn pack(hash: Hash, raw: Vec<u8>) -> Packed {
         n if n > 64 << 10 => gain(&raw[n / 2..n / 2 + (16 << 10)]).is_some(),
         _ => true,
     };
-    match if worth { gain(&raw) } else { None } {
+    match if worth { gain(raw) } else { None } {
         Some(data) => Packed { hash, zstd: true, raw_len, data },
-        None => Packed { hash, zstd: false, raw_len, data: raw },
+        None => Packed { hash, zstd: false, raw_len, data: raw.to_vec() },
     }
 }
 
@@ -145,7 +181,13 @@ mod tests {
         for n in [0, 1, MIN, MIN + 1, MAX, BUF - 1, BUF, BUF + 1, 45 << 20] {
             let data = noise(n);
             std::fs::write(&p, &data).unwrap();
-            let got = chunk_file(&p).unwrap();
+            let mut sent: Vec<u8> = Vec::new();
+            let got = chunk_stream(&p, |v| {
+                v.iter().for_each(|x| sent.extend(x.bytes()));
+                Ok(())
+            })
+            .unwrap();
+            assert!(sent == data, "treść, rozmiar {n}");
             let want: Vec<_> = fastcdc::v2020::FastCDC::new(&data, MIN as u32, AVG as u32, MAX as u32)
                 .map(|c| ChunkRef { hash: hash(&data[c.offset..c.offset + c.length]), len: c.length as u32 })
                 .collect();
@@ -171,9 +213,9 @@ mod tests {
     #[test]
     fn pack_roundtrip_and_corruption() {
         for raw in [vec![], vec![7; 300_000], noise(300_000), b"abc".repeat(50)] {
-            assert_eq!(unpack(pack(hash(&raw), raw.clone())).unwrap(), raw);
+            assert_eq!(unpack(pack(hash(&raw), &raw)).unwrap(), raw);
         }
-        let mut p = pack(hash(b"abc"), b"abc".to_vec());
+        let mut p = pack(hash(b"abc"), b"abc");
         p.data[0] ^= 1;
         assert!(unpack(p).is_err());
     }

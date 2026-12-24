@@ -2,7 +2,7 @@ use super::*;
 use crate::chunk;
 use crate::state::Update;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::Mutex;
@@ -16,6 +16,7 @@ struct Target {
     mtime: i64,
     left: AtomicUsize,
     file: Mutex<Option<File>>,
+    fid: i64,
 }
 
 impl Target {
@@ -109,7 +110,11 @@ impl Client {
             if self.st.map.get(&c.path).is_some_and(|e| e.rev >= c.rev) {
                 continue; // nasza własna zmiana
             }
-            if c.content.is_some() { puts.push(c) } else { dels.push(c) }
+            if c.content.is_some() {
+                puts.push(c)
+            } else if self.st.map.contains_key(&c.path) {
+                dels.push(c) // nieznanego pliku i tak nie wolno nam usunąć
+            }
         }
         dels.sort_by(|a, b| b.path.cmp(&a.path)); // dzieci przed rodzicami
         puts.sort_by(|a, b| a.path.cmp(&b.path)); // rodzice przed dziećmi
@@ -125,6 +130,7 @@ impl Client {
                 None => todo.push(c),
             }
         }
+        util::trace("pobieranie: porównanie z dyskiem");
         let mut moved = HashSet::new();
         let mut placed = HashSet::new();
         for (path, entry) in self.reuse_moved(&dels, &todo, &gone) {
@@ -137,10 +143,13 @@ impl Client {
         }
         self.stats.downloaded_files += placed.len();
         todo.retain(|c| !placed.contains(&c.path));
-        self.fetch(&todo, &moved)?;
+        util::trace("pobieranie: przeniesienie lokalnych");
+        let staged = self.new_dirs(&todo, &moved, &gone);
+        let fids = self.fetch(&todo, &moved, &staged)?;
+        util::trace("pobieranie: trwały zapis (bariera)");
 
         // Typowe przypadki (plik nietknięty lokalnie) idą równolegle, reszta po kolei.
-        let easy: Vec<bool> = dels.par_iter().map(|c| self.delete_clean(&c.path)).collect();
+        let easy: Vec<bool> = util::par_by_dir(&dels, |c| &c.path, |c| self.delete_clean(&c.path));
         for (c, done) in dels.into_iter().zip(easy) {
             self.stats.deleted_local += done as usize;
             match if done { Ok(()) } else { self.delete_local(&c.path) } {
@@ -148,18 +157,31 @@ impl Client {
                 Err(_) => up.defer.push(c),
             }
         }
+        util::trace("pobieranie: usunięcia");
         let mut parents = HashSet::new();
-        let ready: Vec<bool> = todo.iter().map(|c| self.make_parents(&c.path, &mut parents).is_ok()).collect();
-        let easy: Vec<Option<Entry>> =
-            todo.par_iter().zip(ready).map(|(c, ok)| if ok { self.place_clean(c) } else { None }).collect();
-        for (c, done) in todo.into_iter().zip(easy) {
+        let todo = self.place_dirs(&staged, todo, &fids, &mut parents, &mut up);
+        let todo: Vec<(Change, bool)> = todo
+            .into_iter()
+            .map(|c| {
+                let ok = self.make_parents(&c.path, &mut parents).is_ok();
+                (c, ok)
+            })
+            .collect();
+        let easy = util::par_by_dir(&todo, |x| &x.0.path, |(c, ok)| if *ok { self.place_clean(c) } else { None });
+        for ((c, _), done) in todo.into_iter().zip(easy) {
             self.stats.downloaded_files += done.is_some() as usize;
             match done.map_or_else(|| self.place(&c, &mut parents), Ok) {
-                Ok(e) => up.entries.push((c.path, Some(e))),
+                Ok(mut e) => {
+                    e.fid = fids.get(&c.path).copied().unwrap_or(0);
+                    up.entries.push((c.path, Some(e)));
+                }
                 Err(_) => up.defer.push(c),
             }
         }
-        self.st.apply(up)
+        util::trace("pobieranie: podmiana plików");
+        self.st.apply(up)?;
+        util::trace("pobieranie: zapis stanu");
+        Ok(())
     }
 
     /// Odkłada pliki, których ten system nie potrafi przechować: niedozwolone
@@ -192,7 +214,8 @@ impl Client {
         let p = self.abs(&c.path);
         let m = lstat(&p).ok()??;
         let st = self.st.map.get(&c.path);
-        let entry = |m: &Metadata| Entry {
+        let entry = |m: &Metadata, fid: i64| Entry {
+            fid,
             kind: ct.kind,
             size: ct.size,
             mtime: if ct.kind == Kind::Dir { 0 } else { util::mtime_ns(m) },
@@ -203,17 +226,17 @@ impl Client {
             return None; // zmiana wielkości liter: na dysku leży jeszcze stara nazwa
         }
         if ct.kind == Kind::Dir {
-            return m.is_dir().then(|| entry(&m));
+            return m.is_dir().then(|| entry(&m, 0));
         }
         if !m.is_file() || m.len() != ct.size {
             return None;
         }
         if is_clean(st, &m) {
-            return (st.unwrap().chunks == ct.chunks).then(|| entry(&m));
+            return st.filter(|e| e.chunks == ct.chunks).map(|e| entry(&m, e.fid));
         }
         let local = chunk::chunk_file(&p).ok()?;
         let after = lstat(&p).ok()??;
-        (local.chunks == ct.chunks && util::mtime_ns(&after) == util::mtime_ns(&m)).then(|| entry(&m))
+        (local.chunks == ct.chunks && util::mtime_ns(&after) == util::mtime_ns(&m)).then(|| entry(&m, local.fid))
     }
 
     /// Zmiana nazwy na innym urządzeniu to para „usuń + dodaj" z tą samą treścią.
@@ -229,23 +252,37 @@ impl Client {
                 }
             }
             for c in todo {
-                if let Some(p) = from.get_mut(&c.content.as_ref().unwrap().chunks[..]).and_then(Vec::pop) {
-                    pairs.push((p, c));
-                }
+                let Some(v) = from.get_mut(&c.content.as_ref().unwrap().chunks[..]).filter(|v| !v.is_empty()) else { continue };
+                // Przy identycznych plikach wybierz ten o tej samej nazwie.
+                let name = |p: &str| p.rsplit('/').next().unwrap().to_owned();
+                let i = if v.len() == 1 { 0 } else { v.iter().position(|p| name(p) == name(&c.path)).unwrap_or(0) };
+                pairs.push((v.swap_remove(i), c));
             }
         }
         let mut parents = HashSet::new();
+        let mut out = Vec::new();
+        let mut by_dir: BTreeMap<&str, Vec<(&str, &Change)>> = BTreeMap::new();
+        for (old, c) in pairs {
+            by_dir.entry(c.path.rsplit_once('/').map_or("", |x| x.0)).or_default().push((old, c));
+        }
+        let mut pairs = Vec::new();
+        for (dir, v) in by_dir {
+            let whole = if dir.is_empty() || leads_through(dir, gone) { None } else { self.move_dir(dir, &v, &mut parents).ok() };
+            match whole {
+                Some(done) => out.extend(done),
+                None => pairs.extend(v),
+            }
+        }
         let jobs: Vec<(&str, &Change, bool)> = pairs
             .into_iter()
             .map(|(old, c)| {
                 // Katalog docelowy, który sam jest usuwany lub zmienia wielkość liter, obsłuży `tmp`.
-                let busy = c.path.match_indices('/').any(|(i, _)| gone.contains(&c.path[..i].to_lowercase()));
+                let busy = c.path.rsplit_once('/').is_some_and(|(d, _)| leads_through(d, gone));
                 (old, c, !busy && self.make_parents(&c.path, &mut parents).is_ok())
             })
             .collect();
         let this = &*self;
-        jobs.into_par_iter()
-            .filter_map(|(old, c, direct)| {
+        let done = util::par_by_dir(&jobs, |x| &x.1.path, |&(old, c, direct)| {
                 let ct = c.content.as_ref().unwrap();
                 let (src, dst) = (this.abs(old), this.abs(&c.path));
                 let m = lstat(&src).ok()??;
@@ -260,26 +297,35 @@ impl Client {
                 }
                 let entry = direct.then(|| {
                     let mtime = lstat(&to).ok().flatten().filter(|m| m.len() == ct.size).map_or(0, |m| util::mtime_ns(&m));
-                    Entry { kind: ct.kind, size: ct.size, mtime, rev: c.rev, chunks: ct.chunks.clone() }
+                    let fid = this.st.map.get(old).map_or(0, |e| e.fid);
+                    Entry { kind: ct.kind, size: ct.size, mtime, rev: c.rev, fid, chunks: ct.chunks.clone() }
                 });
                 Some((c.path.clone(), entry))
-            })
-            .collect()
+        });
+        out.extend(done.into_iter().flatten());
+        out
     }
 
     /// Składa pliki w `tmp`: z bloków obecnych lokalnie (przeniesienia, drobne
     /// edycje, przerwane pobieranie), a resztę pobiera.
-    fn fetch(&mut self, todo: &[Change], moved: &HashSet<String>) -> Result<()> {
+    fn fetch(&mut self, todo: &[Change], moved: &HashSet<String>, staged: &HashSet<String>) -> Result<HashMap<String, i64>> {
         let files: Vec<&Change> = todo.iter().filter(|c| c.content.as_ref().unwrap().kind == Kind::File && !moved.contains(&c.path)).collect();
         if files.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
         let dir = self.tmp_dir();
+        for d in staged {
+            std::fs::create_dir_all(self.stage(d))?;
+        }
+        let this = &*self;
         let prepared: Vec<Result<(Target, Vec<bool>)>> = files
             .par_iter()
             .map(|c| {
                 let ct = c.content.as_ref().unwrap();
-                let tmp = dir.join(tmp_name(c));
+                let tmp = match c.path.rsplit_once('/') {
+                    Some((d, name)) if staged.contains(d) => this.stage(d).join(name),
+                    _ => dir.join(tmp_name(c)),
+                };
                 let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&tmp)?;
                 let resumable = ct.size > 0 && f.metadata()?.len() == ct.size;
                 f.set_len(ct.size)?;
@@ -293,10 +339,12 @@ impl Client {
                     })
                     .collect();
                 let left = AtomicUsize::new(ct.chunks.len() + 1);
-                Ok((Target { tmp, size: ct.size, mtime: ct.mtime, left, file: Mutex::new(Some(f)) }, ok))
+                let fid = util::file_id(&f);
+                Ok((Target { tmp, size: ct.size, mtime: ct.mtime, left, file: Mutex::new(Some(f)), fid }, ok))
             })
             .collect();
 
+        util::trace("pobieranie: pliki tymczasowe");
         let (mut targets, mut needs, mut want) = (Vec::new(), Needs::new(), Vec::new());
         for (i, (p, c)) in prepared.into_iter().zip(&files).enumerate() {
             let (t, ok) = p?;
@@ -347,16 +395,126 @@ impl Client {
             .collect::<Result<_>>()?;
         want.retain(|w| !copied.contains(&w.0));
 
+        util::trace("pobieranie: bloki z lokalnych plików");
         if !want.is_empty() {
             self.net.download(&want, |h, raw| deliver(&targets, &needs, &h, raw))?;
             self.stats.bytes_down += want.iter().map(|w| w.1 as u64).sum::<u64>();
         }
+        util::trace("pobieranie: transfer i zapis");
         for t in &targets {
             if t.left.load(Acquire) != 0 || std::fs::metadata(&t.tmp)?.len() != t.size {
                 bail!("niekompletny plik po pobraniu");
             }
         }
-        Ok(util::barrier(&dir)?)
+        util::barrier(&dir)?;
+        Ok(files.iter().zip(&targets).map(|(c, t)| (c.path.clone(), t.fid)).collect())
+    }
+
+    /// Foldery, których jeszcze nie ma na dysku. Składamy je w całości na boku
+    /// i przenosimy jedną operacją zamiast osobno dla każdego pliku.
+    fn new_dirs(&self, todo: &[Change], moved: &HashSet<String>, gone: &HashSet<String>) -> HashSet<String> {
+        let files = todo.iter().filter(|c| c.content.as_ref().unwrap().kind == Kind::File && !moved.contains(&c.path));
+        let dirs: HashSet<&str> = files.filter_map(|c| c.path.rsplit_once('/')).map(|x| x.0).collect();
+        let free = |d: &&str| !leads_through(d, gone) && matches!(lstat(&self.abs(d)), Ok(None));
+        dirs.into_iter().filter(free).map(String::from).collect()
+    }
+
+    fn stage(&self, dir: &str) -> PathBuf {
+        self.tmp_dir().join(format!("d{}", &util::to_hex(&chunk::hash(dir.as_bytes()))[..32]))
+    }
+
+    /// Wstawia skompletowane foldery. Zwraca zmiany, które trzeba nanieść pojedynczo.
+    fn place_dirs(
+        &mut self, staged: &HashSet<String>, todo: Vec<Change>, fids: &HashMap<String, i64>, parents: &mut HashSet<String>, up: &mut Update,
+    ) -> Vec<Change> {
+        let mut files: BTreeMap<&str, HashSet<&str>> = BTreeMap::new();
+        for c in &todo {
+            if let Some((d, n)) = c.path.rsplit_once('/').filter(|x| fids.contains_key(&c.path) && staged.contains(x.0)) {
+                files.entry(d).or_default().insert(n);
+            }
+        }
+        let mut placed: HashMap<String, (u64, i64)> = HashMap::new();
+        for (d, names) in files {
+            match self.place_dir(d, &names, parents) {
+                Ok(v) => placed.extend(v),
+                // np. ktoś właśnie utworzył ten folder: pliki pójdą zwykłą drogą
+                Err(_) => {
+                    for n in names {
+                        let c = todo.iter().find(|c| c.path.strip_prefix(d).and_then(|r| r.strip_prefix('/')) == Some(n)).unwrap();
+                        let _ = std::fs::rename(self.stage(d).join(n), self.tmp_dir().join(tmp_name(c)));
+                    }
+                }
+            }
+        }
+        self.stats.downloaded_files += placed.len();
+        todo.into_iter()
+            .filter_map(|c| {
+                let Some(&(len, mtime)) = placed.get(&c.path) else { return Some(c) };
+                let ct = c.content.unwrap();
+                let mtime = if len == ct.size { mtime } else { 0 };
+                let e = Entry { kind: ct.kind, size: ct.size, mtime, rev: c.rev, fid: fids[&c.path], chunks: ct.chunks };
+                up.entries.push((c.path, Some(e)));
+                None
+            })
+            .collect()
+    }
+
+    fn place_dir(&mut self, dir: &str, names: &HashSet<&str>, parents: &mut HashSet<String>) -> Result<Vec<(String, (u64, i64))>> {
+        self.make_parents(dir, parents)?;
+        let (from, to) = (self.stage(dir), self.abs(dir));
+        if lstat(&to)?.is_some() {
+            bail!("folder już istnieje");
+        }
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&from)? {
+            let e = e?;
+            match e.file_name().to_str().filter(|n| names.contains(n)) {
+                Some(n) => {
+                    let m = e.metadata()?;
+                    out.push((format!("{dir}/{n}"), (m.len(), util::mtime_ns(&m))));
+                }
+                None => std::fs::remove_file(e.path())?, // resztka po przerwanym pobieraniu
+            }
+        }
+        if out.len() != names.len() {
+            bail!("niekompletny folder");
+        }
+        std::fs::rename(from, to)?;
+        parents.insert(dir.into());
+        Ok(out)
+    }
+
+    /// Jeśli cały folder zmienił miejsce, a nic w nim nie ruszano, przenosi go w całości.
+    fn move_dir(&mut self, dir: &str, pairs: &[(&str, &Change)], parents: &mut HashSet<String>) -> Result<Vec<(String, Option<Entry>)>> {
+        let old_dir = pairs[0].0.rsplit_once('/').context("plik w katalogu głównym")?.0;
+        let names: HashMap<&str, &Change> = pairs.iter().filter_map(|(_, c)| Some((c.path.rsplit_once('/')?.1, *c))).collect();
+        let same = |(old, c): &(&str, &Change)| old.rsplit_once('/').is_some_and(|(d, n)| d == old_dir && c.path.ends_with(&format!("/{n}")));
+        let to = self.abs(dir);
+        if !pairs.iter().all(same) || lstat(&to)?.is_some() {
+            bail!("folder nie przeniósł się w całości");
+        }
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(self.abs(old_dir))? {
+            let e = e?;
+            let name = e.file_name();
+            let name = name.to_str().context("nazwa spoza Unicode")?;
+            let c = names.get(name).context("w folderze jest coś jeszcze")?;
+            let (m, ct) = (e.metadata()?, c.content.as_ref().unwrap());
+            let old = self.st.map.get(&format!("{old_dir}/{name}"));
+            if !is_clean(old, &m) || util::mtime_ns(&m) != ct.mtime {
+                bail!("plik w folderze się zmienił");
+            }
+            let fid = old.map_or(0, |e| e.fid);
+            let entry = Entry { kind: ct.kind, size: ct.size, mtime: ct.mtime, rev: c.rev, fid, chunks: ct.chunks.clone() };
+            out.push((c.path.clone(), Some(entry)));
+        }
+        if out.len() != pairs.len() {
+            bail!("folder niekompletny");
+        }
+        self.make_parents(dir, parents)?;
+        std::fs::rename(self.abs(old_dir), to)?;
+        parents.insert(dir.into());
+        Ok(out)
     }
 
     fn delete_clean(&self, path: &str) -> bool {
@@ -375,7 +533,7 @@ impl Client {
         std::fs::rename(self.tmp_dir().join(tmp_name(c)), &p).ok()?;
         // Gdyby ktoś zdążył już zmienić plik, inny czas i rozmiar ujawni to przy skanowaniu.
         let mtime = lstat(&p).ok().flatten().filter(|m| m.len() == ct.size).map_or(0, |m| util::mtime_ns(&m));
-        Some(Entry { kind: ct.kind, size: ct.size, mtime, rev: c.rev, chunks: ct.chunks.clone() })
+        Some(Entry { kind: ct.kind, size: ct.size, mtime, rev: c.rev, fid: 0, chunks: ct.chunks.clone() })
     }
 
     fn make_parents(&mut self, path: &str, known: &mut HashSet<String>) -> Result<()> {
@@ -410,7 +568,7 @@ impl Client {
         let ct = c.content.as_ref().unwrap();
         self.make_parents(&c.path, parents)?;
         let p = self.abs(&c.path);
-        let mut entry = Entry { kind: ct.kind, size: ct.size, mtime: 0, rev: c.rev, chunks: ct.chunks.clone() };
+        let mut entry = Entry { kind: ct.kind, size: ct.size, mtime: 0, rev: c.rev, fid: 0, chunks: ct.chunks.clone() };
         if ct.kind == Kind::Dir {
             self.make_dir(&c.path)?;
             return Ok(entry);
@@ -471,6 +629,11 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// Czy ten katalog lub któryś nadrzędny jest właśnie usuwany (także pod inną wielkością liter)?
+fn leads_through(dir: &str, gone: &HashSet<String>) -> bool {
+    !gone.is_empty() && dir.match_indices('/').map(|x| x.0).chain([dir.len()]).any(|i| gone.contains(&dir[..i].to_lowercase()))
 }
 
 /// Usuwa katalog, jeśli poza śmieciami systemu (Thumbs.db itp.) nic w nim nie ma.

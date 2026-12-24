@@ -1,12 +1,13 @@
 //! Pula połączeń oraz równoległe wysyłanie i pobieranie bloków.
 use super::Config;
-use crate::chunk;
+use crate::chunk::{self, Piece};
 use crate::net::{Conn, Frame};
 use crate::proto::*;
 use anyhow::{bail, Context, Result};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const CONNS: usize = 4;
@@ -102,20 +103,48 @@ impl Net {
         })
     }
 
-    /// Wysyła bloki bez czekania na potwierdzenia; `read` dostarcza treść
-    /// albo `None`, gdy plik zdążył się zmienić.
-    pub fn upload(&mut self, hashes: &[(Hash, u32)], read: impl Fn(usize) -> Option<Vec<u8>> + Sync) -> Result<()> {
-        let next = AtomicUsize::new(0);
-        self.parallel(hashes.iter().map(|h| h.1 as u64).sum(), |c| {
-            while let Some(i) = Some(next.fetch_add(1, Relaxed)).filter(|i| *i < hashes.len()) {
-                if let Some(raw) = read(i) {
-                    c.chunk(&chunk::pack(hashes[i].0, raw))?;
+    /// Wysyła bloki w miarę, jak `produce` wkłada je do kolejki, więc czytanie plików
+    /// i transfer trwają jednocześnie. Zwraca też liczbę bajtów, których serwer nie miał.
+    pub fn upload<T: Send>(&mut self, bytes: u64, produce: impl FnOnce(&Queue) -> T + Send) -> Result<(T, u64)> {
+        let q = Queue::default();
+        let (seen, sent) = (Mutex::new(HashSet::new()), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            let q = &q;
+            let producer = s.spawn(move || {
+                let _end = Close(q); // zamknij kolejkę także przy panice
+                produce(q)
+            });
+            let r = self.parallel(bytes, |c| {
+                let r = (|| {
+                    while let Some(mut job) = q.take() {
+                        job.retain(|p| seen.lock().unwrap().insert(p.id.hash));
+                        if job.is_empty() {
+                            continue;
+                        }
+                        let Resp::Have(have) = c.call(&Req::Have(job.iter().map(|p| p.id.hash).collect()))? else {
+                            bail!("nieoczekiwana odpowiedź")
+                        };
+                        if have.len() != job.len() {
+                            bail!("niepełna odpowiedź serwera");
+                        }
+                        for (p, _) in job.into_iter().zip(have).filter(|x| !x.1) {
+                            c.chunk(&chunk::pack(p.id.hash, p.bytes()))?;
+                            sent.fetch_add(p.id.len as u64, Relaxed);
+                        }
+                    }
+                    match c.call(&Req::Barrier)? {
+                        Resp::Done => Ok(()),
+                        _ => bail!("nieoczekiwana odpowiedź"),
+                    }
+                })();
+                if r.is_err() {
+                    q.abort();
                 }
-            }
-            match c.call(&Req::Barrier)? {
-                Resp::Done => Ok(()),
-                _ => bail!("nieoczekiwana odpowiedź"),
-            }
+                r
+            });
+            q.abort(); // gdy połączenie w ogóle nie powstało, producent nie może czekać
+            let out = producer.join().unwrap();
+            r.map(|_| (out, sent.load(Relaxed)))
         })
     }
 
@@ -155,5 +184,70 @@ impl Net {
                 }
             }
         })
+    }
+}
+
+/// Kolejka bloków do wysłania ograniczona rozmiarem, żeby szybki dysk nie zapełnił pamięci.
+#[derive(Default)]
+pub struct Queue {
+    q: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    items: VecDeque<Piece>,
+    bytes: usize,
+    closed: bool,
+    aborted: bool,
+}
+
+const QUEUE_BYTES: usize = 32 << 20;
+const JOB_BYTES: usize = 8 << 20;
+const JOB_ITEMS: usize = 1000;
+
+impl Queue {
+    /// Czeka na miejsce w kolejce; błąd oznacza przerwane wysyłanie.
+    pub fn put(&self, pieces: Vec<Piece>) -> Result<()> {
+        if pieces.is_empty() {
+            return Ok(());
+        }
+        let mut g = self.changed.wait_while(self.q.lock().unwrap(), |s| s.bytes >= QUEUE_BYTES && !s.aborted).unwrap();
+        if g.aborted {
+            bail!("wysyłanie przerwane");
+        }
+        g.bytes += pieces.iter().map(|p| p.id.len as usize).sum::<usize>();
+        g.items.extend(pieces);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Zabiera tyle bloków, ile czeka: im wolniejsza sieć, tym większe paczki pytań.
+    fn take(&self) -> Option<Vec<Piece>> {
+        let mut g = self.changed.wait_while(self.q.lock().unwrap(), |s| s.items.is_empty() && !s.closed && !s.aborted).unwrap();
+        let (mut out, mut bytes) = (Vec::new(), 0);
+        while bytes < JOB_BYTES && out.len() < JOB_ITEMS && !g.aborted {
+            let Some(p) = g.items.pop_front() else { break };
+            bytes += p.id.len as usize;
+            out.push(p);
+        }
+        g.bytes -= bytes;
+        self.changed.notify_all();
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn abort(&self) {
+        let mut g = self.q.lock().unwrap();
+        g.aborted = true;
+        g.items.clear();
+        self.changed.notify_all();
+    }
+}
+
+struct Close<'a>(&'a Queue);
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        self.0.q.lock().unwrap().closed = true;
+        self.0.changed.notify_all();
     }
 }

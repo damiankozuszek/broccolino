@@ -107,3 +107,60 @@ pub fn barrier(dir: &std::path::Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Trwały identyfikator pliku w systemie plików; przenosiny go nie zmieniają. 0 = nieznany.
+#[cfg(windows)]
+pub fn file_id(f: &File) -> i64 {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(h: *mut core::ffi::c_void, info: *mut [u32; 13]) -> i32;
+    }
+    let mut b = [0u32; 13]; // układ BY_HANDLE_FILE_INFORMATION; indeks pliku to dwa ostatnie pola
+    // SAFETY: uchwyt jest ważny, a bufor ma dokładnie rozmiar struktury.
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut b) } != 0;
+    if ok { ((b[11] as u64) << 32 | b[12] as u64) as i64 } else { 0 }
+}
+#[cfg(unix)]
+pub fn file_id(f: &File) -> i64 {
+    f.metadata().map_or(0, |m| std::os::unix::fs::MetadataExt::ino(&m) as i64)
+}
+
+/// Otwiera plik wyłącznie po metadane, bez dostępu do treści.
+pub fn open_meta(p: &std::path::Path) -> io::Result<File> {
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::access_mode(&mut o, 0);
+    #[cfg(unix)]
+    o.read(true);
+    o.open(p)
+}
+
+/// Równoległe `map`, w którym jednym folderem zajmuje się zawsze jeden wątek.
+///
+/// NTFS przy kilku wątkach przenoszących pliki do tego samego folderu zwalnia
+/// kilkadziesiąt razy (zmierzone: 2000 plików 13,5 s zamiast 0,4 s).
+pub fn par_by_dir<T: Sync, R: Send>(items: &[T], path: impl Fn(&T) -> &str, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use rayon::prelude::*;
+    let mut dirs: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+    for (i, x) in items.iter().enumerate() {
+        dirs.entry(path(x).rsplit_once('/').map_or("", |p| p.0)).or_default().push(i);
+    }
+    let dirs: Vec<Vec<usize>> = dirs.into_values().collect();
+    let mut out: Vec<(usize, R)> =
+        dirs.par_iter().with_max_len(1).flat_map_iter(|d| d.iter().map(|&i| (i, f(&items[i])))).collect();
+    out.sort_unstable_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// Z ustawionym HC_TRACE wypisuje czas od poprzedniego etapu.
+pub fn trace(stage: &str) {
+    use std::sync::{LazyLock, Mutex};
+    static LAST: LazyLock<Option<Mutex<std::time::Instant>>> =
+        LazyLock::new(|| std::env::var_os("HC_TRACE").map(|_| Mutex::new(std::time::Instant::now())));
+    if let Some(l) = &*LAST {
+        let mut l = l.lock().unwrap();
+        eprintln!("{:8.1} ms  {stage}", l.elapsed().as_secs_f64() * 1e3);
+        *l = std::time::Instant::now();
+    }
+}

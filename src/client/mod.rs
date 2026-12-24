@@ -36,6 +36,8 @@ pub struct Stats {
     /// Bajty treści faktycznie przesłane (po deduplikacji, przed kompresją).
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// Bajty lokalnych plików przeczytane, żeby ustalić, co wysłać.
+    pub bytes_read: u64,
 }
 
 pub struct Client {
@@ -117,7 +119,9 @@ impl Client {
             }
             scope.add(std::mem::take(&mut self.dirty));
             scope.add(std::mem::take(&mut self.retry));
+            util::trace("start");
             let found = self.scan(&scope)?;
+            util::trace("skanowanie folderu");
             if !self.push(found)? {
                 if self.st.deferred.is_empty() {
                     self.clear_tmp();
@@ -151,7 +155,8 @@ impl Client {
     fn clear_tmp(&self) {
         if let Ok(d) = std::fs::read_dir(self.tmp_dir()) {
             for e in d.flatten() {
-                let _ = std::fs::remove_file(e.path());
+                let dir = e.file_type().is_ok_and(|t| t.is_dir());
+                let _ = if dir { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
             }
         }
     }
@@ -161,10 +166,14 @@ impl Client {
     }
 
     fn abs(&self, p: &str) -> PathBuf {
-        let mut r = self.root.clone();
-        r.extend(p.split('/'));
-        r
+        join(&self.root, p)
     }
+}
+
+fn join(root: &Path, p: &str) -> PathBuf {
+    let mut r = root.to_path_buf();
+    r.extend(p.split('/'));
+    r
 }
 
 /// Czy plik na dysku jest dokładnie tym, co ostatnio zsynchronizowano?
