@@ -222,6 +222,7 @@ fn without_reading(root: &Path, gone: &Gone, f: Found) -> Result<Local, Found> {
 /// Czyta plik raz, przekazując bloki do wysłania w miarę liczenia hashy.
 fn read_local(root: &Path, f: Found, q: &Queue) -> Result<Local, String> {
     let p = join(root, &f.path);
+    util::settle(f.mtime);
     let r = chunk::chunk_stream(&p, |v| q.put(v));
     // Plik zmieniony w trakcie czytania dałby treść, która nigdy nie istniała.
     match (r, std::fs::symlink_metadata(&p)) {

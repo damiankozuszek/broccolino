@@ -87,6 +87,12 @@ fn list((st, root): (&State, &PathBuf), dir: &str, all: bool, scope: &Scope) -> 
         out.unreadable.push(dir.to_string());
         return out;
     };
+    #[cfg(windows)]
+    let known_ids = std::cell::LazyCell::new(|| util::dir_ids(&abs));
+    #[cfg(windows)]
+    let ids = |e: &std::fs::DirEntry, _: &Metadata| known_ids.get(&e.file_name()).copied().unwrap_or(0);
+    #[cfg(not(windows))]
+    let ids = |e: &std::fs::DirEntry, m: &Metadata| util::path_id(&e.path(), m);
     for e in listing {
         let Ok(name) = e.file_name().into_string() else {
             eprintln!("pomijam nazwę spoza Unicode: {}", e.path().display());
@@ -111,7 +117,7 @@ fn list((st, root): (&State, &PathBuf), dir: &str, all: bool, scope: &Scope) -> 
             if !is_known {
                 out.changed.push(Found { path, kind: Kind::Dir, size: 0, mtime: 0 });
             }
-        } else if m.is_file() && !is_clean(known, &m) {
+        } else if m.is_file() && !is_clean(known, &m, || ids(&e, &m)) {
             out.changed.push(Found { path, kind: Kind::File, size: m.len(), mtime: util::mtime_ns(&m) });
         }
         // Dowiązania nie są synchronizowane, ale też nie znaczą „usunięto".

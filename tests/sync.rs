@@ -424,6 +424,55 @@ fn case_twins_are_separated() {
     assert!(rb.join("DOK/x").exists() && !rb.join("Dok").exists());
 }
 
+/// Pliki o tym samym rozmiarze i czasie zapisu, np. z jednego archiwum, zamienione miejscami.
+#[test]
+fn same_size_and_time_is_not_same_file() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    let time = std::time::SystemTime::now() - Duration::from_secs(1000);
+    let put = |p: &Path, s: &str| {
+        fs::write(p, s).unwrap();
+        fs::File::options().write(true).open(p).unwrap().set_modified(time).unwrap();
+    };
+    for (n, s) in [("1", "jeden"), ("2", "dwaaa"), ("3", "trzyy"), ("4", "czter")] {
+        put(&ra.join(n), s);
+    }
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // 2 zajmuje miejsce 1.
+    fs::remove_file(ra.join("1")).unwrap();
+    fs::rename(ra.join("2"), ra.join("1")).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert_eq!(fs::read_to_string(rb.join("1")).unwrap(), "dwaaa");
+    // To samo z 4 i 3, ale 3 zmieniło się tymczasem na serwerze: obie treści muszą przetrwać.
+    fs::write(rb.join("3"), "nowa treść").unwrap();
+    b.sync().unwrap();
+    fs::remove_file(ra.join("3")).unwrap();
+    fs::rename(ra.join("4"), ra.join("3")).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    let t = tree(&rb);
+    assert_eq!(t, tree(&ra));
+    let all: Vec<_> = t.into_values().flatten().collect();
+    assert!(all.contains(&b"czter".to_vec()) && all.contains(&"nowa treść".as_bytes().to_vec()));
+}
+
+/// Zegar plików tyka co kilka ms: zapis tuż po odczycie może mieć ten sam czas.
+#[test]
+fn rewrite_within_clock_tick_is_noticed() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    for i in 0..150 {
+        fs::write(ra.join("x"), format!("a{i:04}")).unwrap();
+        a.sync().unwrap();
+        fs::write(ra.join("x"), format!("b{i:04}")).unwrap();
+        a.sync().unwrap();
+        b.sync().unwrap();
+        assert_eq!(fs::read_to_string(rb.join("x")).unwrap(), format!("b{i:04}"));
+    }
+}
+
 #[test]
 fn server_disk_error_is_reported() {
     let e = Env::forgetful();

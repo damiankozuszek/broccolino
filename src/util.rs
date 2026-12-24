@@ -126,6 +126,67 @@ pub fn file_id(f: &File) -> i64 {
     f.metadata().map_or(0, |m| std::os::unix::fs::MetadataExt::ino(&m) as i64)
 }
 
+/// Identyfikator pliku, którego metadane już mamy.
+pub fn path_id(p: &std::path::Path, m: &Metadata) -> i64 {
+    #[cfg(unix)]
+    return {
+        let _ = p;
+        std::os::unix::fs::MetadataExt::ino(m) as i64
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        open_meta(p).map_or(0, |f| file_id(&f))
+    }
+}
+
+/// Identyfikatory wszystkich plików folderu za jednym razem; otwieranie każdego z osobna
+/// byłoby na Windowsie wielokrotnie wolniejsze.
+#[cfg(windows)]
+pub fn dir_ids(dir: &std::path::Path) -> std::collections::HashMap<std::ffi::OsString, i64> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(h: *mut core::ffi::c_void, class: i32, buf: *mut core::ffi::c_void, len: u32) -> i32;
+    }
+    const FILE_LIST_DIRECTORY: u32 = 1;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_BOTH_DIRECTORY_INFO: i32 = 10;
+    let mut out = std::collections::HashMap::new();
+    let Ok(f) = File::options().access_mode(FILE_LIST_DIRECTORY).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir) else { return out };
+    let mut buf = vec![0u64; 8192]; // u64, bo struktury wymagają wyrównania do 8 bajtów
+    loop {
+        // SAFETY: uchwyt jest ważny, a długość odpowiada buforowi.
+        let ok = unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FILE_ID_BOTH_DIRECTORY_INFO, buf.as_mut_ptr().cast(), 65536) };
+        if ok == 0 {
+            return out; // koniec listy albo system plików bez identyfikatorów
+        }
+        let b: Vec<u8> = buf.iter().flat_map(|x| x.to_ne_bytes()).collect();
+        let u32_at = |i: usize| u32::from_ne_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+        let mut at = 0;
+        loop {
+            // Układ FILE_ID_BOTH_DIR_INFO: długość nazwy 60, FileId 96, nazwa 104.
+            let name: Vec<u16> = b[at + 104..at + 104 + u32_at(at + 60)].chunks(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
+            out.insert(std::ffi::OsString::from_wide(&name), i64::from_ne_bytes(b[at + 96..at + 104].try_into().unwrap()));
+            match u32_at(at) {
+                0 => break,
+                next => at += next,
+            }
+        }
+    }
+}
+
+/// Czas plików tyka co kilka, kilkanaście ms. Przed czytaniem czekamy, aż minie bieżące
+/// tyknięcie: każdy zapis po odczycie dostanie wtedy inny czas i zostanie zauważony.
+pub fn settle(mtime: i64) {
+    const TICK: Duration = Duration::from_millis(20);
+    if let Ok(age) = SystemTime::now().duration_since(from_ns(mtime)) {
+        if age < TICK {
+            std::thread::sleep(TICK - age);
+        }
+    }
+}
+
 /// Otwiera plik wyłącznie po metadane, bez dostępu do treści.
 pub fn open_meta(p: &std::path::Path) -> io::Result<File> {
     let mut o = std::fs::OpenOptions::new();
@@ -162,5 +223,24 @@ pub fn trace(stage: &str) {
         let mut l = l.lock().unwrap();
         eprintln!("{:8.1} ms  {stage}", l.elapsed().as_secs_f64() * 1e3);
         *l = std::time::Instant::now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn directory_listing_gives_the_same_ids() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..1000 {
+            std::fs::write(d.path().join(format!("plik ąę {i} {}", "x".repeat(i % 90))), "").unwrap();
+        }
+        let ids = dir_ids(d.path());
+        for e in std::fs::read_dir(d.path()).unwrap().flatten() {
+            let id = path_id(&e.path(), &e.metadata().unwrap());
+            assert!(id != 0 && ids[&e.file_name()] == id);
+        }
     }
 }

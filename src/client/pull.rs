@@ -248,9 +248,10 @@ impl Client {
         if !m.is_file() || m.len() != ct.size {
             return None;
         }
-        if is_clean(st, &m) {
+        if is_clean(st, &m, || util::path_id(&p, &m)) {
             return st.filter(|e| e.chunks == ct.chunks).map(|e| entry(&m, e.fid));
         }
+        util::settle(util::mtime_ns(&m));
         let local = chunk::chunk_file(&p).ok()?;
         let after = lstat(&p).ok()??;
         (local.chunks == ct.chunks && util::mtime_ns(&after) == util::mtime_ns(&m)).then(|| entry(&m, local.fid))
@@ -303,7 +304,7 @@ impl Client {
                 let ct = c.content.as_ref().unwrap();
                 let (src, dst) = (this.abs(old), this.abs(&c.path));
                 let m = lstat(&src).ok()??;
-                if !is_clean(this.st.map.get(old), &m) {
+                if !is_clean(this.st.map.get(old), &m, || util::path_id(&src, &m)) {
                     return None;
                 }
                 let direct = direct && matches!(lstat(&dst), Ok(None));
@@ -518,6 +519,12 @@ impl Client {
             bail!("folder nie przeniósł się w całości");
         }
         let mut out = Vec::new();
+        #[cfg(windows)]
+        let known = util::dir_ids(&self.abs(old_dir));
+        #[cfg(windows)]
+        let ids = |e: &std::fs::DirEntry, _: &Metadata| known.get(&e.file_name()).copied().unwrap_or(0);
+        #[cfg(not(windows))]
+        let ids = |e: &std::fs::DirEntry, m: &Metadata| util::path_id(&e.path(), m);
         for e in std::fs::read_dir(self.abs(old_dir))? {
             let e = e?;
             let name = e.file_name();
@@ -525,7 +532,7 @@ impl Client {
             let c = names.get(name).context("w folderze jest coś jeszcze")?;
             let (m, ct) = (e.metadata()?, c.content.as_ref().unwrap());
             let old = self.st.map.get(&format!("{old_dir}/{name}"));
-            if !is_clean(old, &m) || util::mtime_ns(&m) != ct.mtime {
+            if !is_clean(old, &m, || ids(&e, &m)) || util::mtime_ns(&m) != ct.mtime {
                 bail!("plik w folderze się zmienił");
             }
             let fid = old.map_or(0, |e| e.fid);
@@ -543,14 +550,14 @@ impl Client {
 
     fn delete_clean(&self, path: &str) -> bool {
         let p = self.abs(path);
-        matches!(lstat(&p), Ok(Some(m)) if is_clean(self.st.map.get(path), &m)) && std::fs::remove_file(&p).is_ok()
+        matches!(lstat(&p), Ok(Some(m)) if is_clean(self.st.map.get(path), &m, || util::path_id(&p, &m))) && std::fs::remove_file(&p).is_ok()
     }
 
     /// Podmienia plik, jeśli w miejscu docelowym nie ma nic, co trzeba zachować.
     fn place_clean(&self, c: &Change) -> Option<Entry> {
         let ct = c.content.as_ref()?;
         let p = self.abs(&c.path);
-        let free = lstat(&p).ok()?.is_none_or(|m| is_clean(self.st.map.get(&c.path), &m));
+        let free = lstat(&p).ok()?.is_none_or(|m| is_clean(self.st.map.get(&c.path), &m, || util::path_id(&p, &m)));
         if ct.kind == Kind::Dir || !free {
             return None;
         }
@@ -579,7 +586,7 @@ impl Client {
                 // Są w nim lokalne pliki, o których serwer nie wie: zostaje i wróci na serwer.
                 self.dirty.insert(path.into());
             }
-        } else if is_clean(st, &m) {
+        } else if is_clean(st, &m, || util::path_id(&p, &m)) {
             std::fs::remove_file(&p)?;
             self.stats.deleted_local += 1;
         } else {
@@ -598,7 +605,7 @@ impl Client {
             return Ok(entry);
         }
         if let Some(m) = lstat(&p)? {
-            let replaceable = if m.is_dir() { remove_empty_dir(&p) } else { is_clean(self.st.map.get(&c.path), &m) };
+            let replaceable = if m.is_dir() { remove_empty_dir(&p) } else { is_clean(self.st.map.get(&c.path), &m, || util::path_id(&p, &m)) };
             if !replaceable {
                 self.move_aside(&c.path)?;
             }
@@ -621,7 +628,7 @@ impl Client {
             if m.is_dir() {
                 return Ok(());
             }
-            if is_clean(self.st.map.get(path), &m) {
+            if is_clean(self.st.map.get(path), &m, || util::path_id(&p, &m)) {
                 std::fs::remove_file(&p)?;
             } else {
                 self.move_aside(path)?;

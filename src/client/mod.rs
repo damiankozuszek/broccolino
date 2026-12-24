@@ -196,9 +196,13 @@ fn join(root: &Path, p: &str) -> PathBuf {
     r
 }
 
-/// Czy plik na dysku jest dokładnie tym, co ostatnio zsynchronizowano?
-fn is_clean(e: Option<&Entry>, m: &Metadata) -> bool {
-    e.is_some_and(|e| e.kind == Kind::File && m.is_file() && e.size == m.len() && e.mtime == util::mtime_ns(m))
+/// Czy plik na dysku jest dokładnie tym, co ostatnio zsynchronizowano? Sam rozmiar i czas
+/// nie wystarczą: pliki z jednego archiwum miewają oba takie same. `id` to jego identyfikator.
+fn is_clean(e: Option<&Entry>, m: &Metadata, id: impl FnOnce() -> i64) -> bool {
+    e.is_some_and(|e| {
+        let looks = e.kind == Kind::File && m.is_file() && e.size == m.len() && e.mtime == util::mtime_ns(m);
+        looks && (e.fid == 0 || [0, e.fid].contains(&id()))
+    })
 }
 
 /// Brak pliku to `None`; każdy inny błąd jest błędem, nie „usunięciem".

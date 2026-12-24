@@ -90,6 +90,7 @@ Po skoku zegara o ponad tydzień jedno czyszczenie historii jest pomijane.
 - Commit następuje po trwałym zapisaniu bloków, na które wskazuje.
 - Serwer przyjmuje zmianę tylko od klienta, który znał aktualną wersję pliku. Inaczej jest konflikt.
 - Przy konflikcie wersja z serwera zostaje pod swoją nazwą, a lokalna dostaje nazwę `… (konflikt URZĄDZENIE data)`.
+- Plik uchodzi za niezmieniony tylko przy tym samym rozmiarze, czasie i identyfikatorze w systemie plików.
 - Edycja wygrywa z usunięciem.
 - Plik jest podmieniany atomowo, po sprawdzeniu hashy wszystkich bloków.
 - Nieczytelny katalog lub plik nigdy nie jest traktowany jako usunięty.
