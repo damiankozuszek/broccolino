@@ -41,7 +41,7 @@ impl Client {
         let mut gone = Gone::new();
         for p in scan.deleted.into_iter().rev() {
             let e = &self.st.map[&p];
-            if e.kind == Kind::File && e.fid != 0 {
+            if e.kind == Kind::File && e.fid != 0 && !self.reread {
                 gone.entry((e.size, e.mtime)).or_default().push((e.fid, e.chunks.clone()));
             }
             let base = e.rev;
@@ -134,8 +134,15 @@ impl Client {
         let mut conflict = false;
         if !ops.is_empty() {
             let paths: Vec<(String, bool)> = ops.iter().map(|o| (o.path.clone(), o.content.is_none())).collect();
-            let Resp::Committed { before, after, results } = self.net.call(&inline, &Req::Commit(ops))? else {
-                bail!("nieoczekiwana odpowiedź")
+            let (before, after, results) = match self.net.call(&inline, &Req::Commit(ops))? {
+                Resp::Committed { before, after, results } => (before, after, results),
+                Resp::Missing => {
+                    // np. plik przeniesiony tu, a dawno usunięty gdzie indziej
+                    self.reread = true;
+                    self.dirty.extend(paths.into_iter().map(|p| p.0));
+                    return Ok(true);
+                }
+                _ => bail!("nieoczekiwana odpowiedź"),
             };
             util::trace("wysyłanie: commit na serwerze");
             if results.len() != paths.len() {

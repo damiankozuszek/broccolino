@@ -1,15 +1,16 @@
 use crate::meta::Meta;
 use crate::net::{Conn, Frame};
 use crate::proto::*;
-use crate::store::Store;
+use crate::store::{Store, PACK_SIZE};
 use crate::{chunk, util};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Shared {
     key: [u8; 32],
@@ -17,7 +18,30 @@ struct Shared {
     store: Store,
     revs: Mutex<HashMap<i64, u64>>,
     changed: Condvar,
+    keep: Keep,
+    started: Instant,
+    clean: Sender<()>,
     _lock: File,
+}
+
+/// Jak długo serwer przechowuje dane, których nie ma już w bieżących plikach.
+#[derive(Clone, Copy)]
+pub struct Keep {
+    pub deleted: Duration,
+    pub versions: Duration,
+    /// Ochrona bloków w trakcie wysyłania.
+    pub uploads: Duration,
+    /// Odstęp między czyszczeniami; pierwsze jest godzinę po starcie.
+    pub interval: Duration,
+    pub pack_size: u64,
+}
+
+const DAY: Duration = Duration::from_secs(86400);
+
+impl Default for Keep {
+    fn default() -> Keep {
+        Keep { deleted: 30 * DAY, versions: 30 * DAY, uploads: 2 * DAY, interval: DAY, pack_size: PACK_SIZE }
+    }
 }
 
 struct Session {
@@ -30,6 +54,7 @@ struct Session {
 pub struct Server {
     listener: TcpListener,
     sh: Arc<Shared>,
+    clean: Receiver<()>,
 }
 
 /// Wczytuje klucz dostępu, a przy pierwszym uruchomieniu go tworzy.
@@ -48,20 +73,24 @@ fn load_key(p: &Path) -> Result<[u8; 32]> {
 }
 
 impl Server {
-    pub fn bind(data: &Path, addr: &str) -> Result<Server> {
+    pub fn bind(data: &Path, addr: &str, keep: Keep) -> Result<Server> {
+        let (tx, clean) = channel();
         std::fs::create_dir_all(data)?;
         let lock = File::create(data.join("lock"))?;
         lock.try_lock().ok().context("katalog danych jest używany przez inny proces serwera")?;
         let sh = Shared {
             key: load_key(&data.join("key.txt"))?,
             meta: Meta::open(&data.join("meta.db"))?,
-            store: Store::open(&data.join("packs"))?,
+            store: Store::open_sized(&data.join("packs"), keep.pack_size)?,
             revs: Mutex::default(),
             changed: Condvar::new(),
+            keep,
+            started: Instant::now(),
+            clean: tx,
             _lock: lock,
         };
         let listener = TcpListener::bind(addr).with_context(|| format!("nie można nasłuchiwać na {addr}"))?;
-        Ok(Server { listener, sh: Arc::new(sh) })
+        Ok(Server { listener, sh: Arc::new(sh), clean })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -72,7 +101,23 @@ impl Server {
         self.sh.key
     }
 
+    /// Zleca czyszczenie od razu po starcie.
+    pub fn clean_now(&self) {
+        let _ = self.sh.clean.send(());
+    }
+
     pub fn run(self) -> Result<()> {
+        let (sh, clean) = (self.sh.clone(), self.clean);
+        std::thread::spawn(move || {
+            let mut wait = sh.keep.interval.min(Duration::from_secs(3600));
+            loop {
+                let _ = clean.recv_timeout(wait);
+                wait = sh.keep.interval;
+                if let Err(e) = sh.clean() {
+                    eprintln!("czyszczenie nie powiodło się: {e:#}");
+                }
+            }
+        });
         loop {
             let (s, peer) = match self.listener.accept() {
                 Ok(x) => x,
@@ -96,6 +141,25 @@ impl Server {
 }
 
 impl Shared {
+    /// Zapomina przeterminowane wersje i zwalnia miejsce po blokach, których nikt nie używa.
+    fn clean(&self) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let mut pruned = 0;
+        if self.meta.clock_is_sane(now)? {
+            pruned = self.meta.prune(now, self.keep.deleted.as_secs(), self.keep.versions.as_secs())?;
+        } else {
+            println!("zegar przeskoczył o ponad tydzień; stare wersje zostają do następnego czyszczenia");
+        }
+        // Chwila przed odczytem bazy: późniejsze commity chroni `touch`.
+        let cutoff = Instant::now().checked_sub(self.keep.uploads).unwrap_or(self.started);
+        let live = self.meta.live_blocks()?;
+        let freed = self.store.sweep(&live, cutoff)?;
+        if pruned > 0 || freed > 0 {
+            println!("czyszczenie: usunięto {pruned} wersji, zwolniono {:.1} MB, dane zajmują {:.1} MB", freed as f64 / 1e6, self.store.disk_bytes() as f64 / 1e6);
+        }
+        Ok(())
+    }
+
     fn serve(&self, s: TcpStream) -> Result<()> {
         let (mut c, hello) = Conn::server(s, &self.key, |r| self.greet(r))?;
         let r = self.session(&mut c, hello);
@@ -134,7 +198,10 @@ impl Shared {
                 Frame::Msg(b) => postcard::from_bytes::<Req>(&b)?,
             };
             match m {
-                Req::Have(h) => c.msg(&Resp::Have(h.iter().map(|h| self.store.has(h)).collect()))?,
+                Req::Have(h) => {
+                    self.store.touch(&h);
+                    c.msg(&Resp::Have(h.iter().map(|h| self.store.has(h)).collect()))?
+                }
                 Req::Barrier => c.msg(&Resp::Done)?,
                 Req::Get(h) => {
                     for h in &h {
@@ -147,6 +214,20 @@ impl Shared {
                     c.msg(&r)?;
                 }
                 Req::Watch { since } => return self.watch(c, &s, since.max(s.rev)),
+                Req::Versions(p) => {
+                    let items = self.meta.versions(s.lib, &self.meta.resolve(s.lib, &p)?)?;
+                    c.msg(&Resp::Versions { items, keep_secs: self.keep.versions.as_secs() })?;
+                }
+                Req::Trash => c.msg(&Resp::Versions { items: self.meta.trash(s.lib)?, keep_secs: self.keep.deleted.as_secs() })?,
+                Req::Restore { path, rev } => {
+                    let n = self.restore(&s, &self.meta.resolve(s.lib, &path)?, rev)?;
+                    c.msg(&Resp::Count(n))?;
+                }
+                Req::EmptyTrash => {
+                    let n = self.meta.empty_trash(s.lib)?;
+                    let _ = self.clean.send(());
+                    c.msg(&Resp::Count(n))?;
+                }
                 Req::Hello { .. } => bail!("powtórzone Hello"),
             }
             c.flush()?;
@@ -176,13 +257,36 @@ impl Shared {
         self.store.put(&p)
     }
 
+    /// Przywrócenie to zwykła zmiana: trafia do historii i na wszystkie urządzenia.
+    fn restore(&self, s: &Session, path: &str, rev: Option<u64>) -> Result<u64> {
+        let ops = self.meta.restore_ops(s.lib, path, rev)?;
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        match self.commit(s.lib, &s.device, &ops)? {
+            Resp::Committed { results, .. } => {
+                let done = |(o, r): &(&Op, &OpResult)| matches!(r, OpResult::Accepted(_)) && o.content.as_ref().unwrap().kind == Kind::File;
+                if results.iter().all(|r| *r == OpResult::Conflict) {
+                    bail!("w tym miejscu jest teraz coś innego; zmień temu nazwę i spróbuj ponownie");
+                }
+                Ok(ops.iter().zip(&results).filter(done).count() as u64)
+            }
+            _ => bail!("na serwerze brakuje danych tej wersji"),
+        }
+    }
+
     fn commit(&self, lib: i64, device: &str, ops: &[Op]) -> Result<Resp> {
+        // Od tej chwili czyszczenie nie ruszy bloków, na które wskażą nowe metadane.
+        let contents = || ops.iter().filter_map(|o| o.content.as_ref());
+        self.store.touch(contents().flat_map(|c| &c.chunks).map(|c| &c.hash));
         for op in ops {
             let Some(ct) = &op.content else { continue };
             let mut size = 0;
             for ch in &ct.chunks {
-                if self.store.raw_len(&ch.hash) != Some(ch.len) {
-                    bail!("commit odwołuje się do bloku, którego serwer nie ma");
+                match self.store.raw_len(&ch.hash) {
+                    None => return Ok(Resp::Missing),
+                    Some(n) if n != ch.len => bail!("niespójna długość bloku: {}", op.path),
+                    _ => {}
                 }
                 size += ch.len as u64;
             }

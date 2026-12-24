@@ -1,12 +1,17 @@
 //! Metadane serwera: aktualny stan bibliotek, historia wersji i licznik rewizji.
 use crate::proto::*;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub struct Meta(Mutex<Connection>);
+pub struct Meta(Mutex<Connection>, PathBuf);
+
+// Dlaczego wersja przestała być aktualna (kolumna `how`).
+const REPLACED: i64 = 1;
+const DELETED: i64 = 2;
+const MOVED: i64 = 3;
 
 pub struct Committed {
     pub before: u64,
@@ -36,7 +41,25 @@ impl Meta {
                 device TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(lib, rev)) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS history_path ON history(lib, path);",
         )?;
-        Ok(Meta(Mutex::new(c)))
+        if c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+            // until: kiedy wersja przestała być aktualna, how: dlaczego, src: rewizja sprzed zmiany nazwy
+            c.execute_batch(
+                "BEGIN;
+                 ALTER TABLE history ADD COLUMN until INTEGER;
+                 ALTER TABLE history ADD COLUMN how INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE history ADD COLUMN src INTEGER NOT NULL DEFAULT 0;
+                 UPDATE history AS h SET (until, how) = (
+                    SELECT n.time, CASE WHEN n.content IS NULL THEN 2 ELSE 1 END FROM history n
+                    WHERE n.lib=h.lib AND n.path=h.path AND n.rev>h.rev ORDER BY n.rev LIMIT 1)
+                 WHERE content IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM history n WHERE n.lib=h.lib AND n.path=h.path AND n.rev>h.rev);
+                 CREATE INDEX history_trash ON history(lib, path) WHERE how=2;
+                 CREATE TABLE kv(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;
+                 PRAGMA user_version=1;
+                 COMMIT;",
+            )?;
+        }
+        Ok(Meta(Mutex::new(c), p.into()))
     }
 
     /// Otwiera bibliotekę, tworząc ją przy pierwszym użyciu.
@@ -103,8 +126,11 @@ impl Meta {
             )?;
             let mut put = tx.prepare_cached("INSERT OR REPLACE INTO entries(lib, path, rev, content, fold) VALUES(?,?,?,?,?)")?;
             let mut log = tx.prepare_cached(
-                "INSERT INTO history(lib, rev, path, content, device, time) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO history(lib, rev, path, content, device, time, src) VALUES(?,?,?,?,?,?,?)",
             )?;
+            let mut retire = tx.prepare_cached("UPDATE history SET until=?, how=? WHERE lib=? AND rev=?")?;
+            // Usunięte w tym commicie: ta sama treść dodana gdzie indziej to zmiana nazwy.
+            let mut removed: HashMap<Vec<ChunkRef>, Vec<u64>> = HashMap::new();
             let mut current = |path: &str| -> Result<Option<(u64, Option<Content>)>> {
                 let row: Option<(u64, Option<Vec<u8>>)> =
                     get.query_row(params![lib, path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -150,7 +176,18 @@ impl Meta {
                 rev += 1;
                 let blob = op.content.as_ref().map(postcard::to_stdvec).transpose()?;
                 put.execute(params![lib, op.path, rev, blob, op.path.to_lowercase()])?;
-                log.execute(params![lib, rev, op.path, blob, device, now])?;
+                let mut src = 0;
+                if let Some(old) = cur {
+                    let how = if op.content.is_some() { REPLACED } else { DELETED };
+                    retire.execute(params![now, how, lib, cur_rev])?;
+                    if how == DELETED && old.kind == Kind::File {
+                        removed.entry(old.chunks).or_default().push(cur_rev);
+                    }
+                } else if let Some(from) = op.content.as_ref().filter(|c| c.kind == Kind::File).and_then(|c| removed.get_mut(&c.chunks)?.pop()) {
+                    src = from;
+                    retire.execute(params![now, MOVED, lib, from])?;
+                }
+                log.execute(params![lib, rev, op.path, blob, device, now, src])?;
                 results.push(OpResult::Accepted(rev));
             }
             tx.execute("UPDATE libraries SET rev=? WHERE id=?", params![rev, lib])?;
@@ -158,6 +195,178 @@ impl Meta {
         tx.commit()?;
         Ok(Committed { before, after: rev, results })
     }
+
+    /// Wersje pliku od najnowszej, wraz z tymi sprzed zmian nazwy.
+    pub fn versions(&self, lib: i64, path: &str) -> Result<Vec<Version>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare_cached(&format!("{VERSION} WHERE lib=? AND path=? AND rev<=? AND content IS NOT NULL"))?;
+        let mut origin = c.prepare_cached("SELECT path FROM history WHERE lib=? AND rev=?")?;
+        let (mut out, mut seen) = (Vec::new(), HashSet::new());
+        let mut todo = vec![(path.to_string(), i64::MAX as u64)];
+        while let Some((p, max)) = todo.pop() {
+            let rows: Vec<(Version, u64)> = collect(q.query(params![lib, p, max])?)?;
+            for (v, src) in rows {
+                if seen.insert(v.rev) {
+                    if src > 0 {
+                        let from: Option<String> = origin.query_row(params![lib, src], |r| r.get(0)).optional()?;
+                        todo.extend(from.map(|f| (f, src)));
+                    }
+                    out.push(v);
+                }
+            }
+        }
+        out.sort_by_key(|v| std::cmp::Reverse(v.rev));
+        Ok(out)
+    }
+
+    /// Ostatnie wersje usuniętych plików, których nikt nie utworzył od nowa. Katalogów nie
+    /// wymienia: wynikają ze ścieżek, a po zmianie nazwy zostawałyby tu puste.
+    pub fn trash(&self, lib: i64) -> Result<Vec<Version>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare_cached(&format!(
+            "{VERSION} h INDEXED BY history_trash WHERE lib=?1 AND how=2 AND NOT EXISTS(
+                SELECT 1 FROM entries e WHERE e.lib=?1 AND e.path=h.path AND e.content IS NOT NULL)
+             AND rev=(SELECT MAX(rev) FROM history m WHERE m.lib=?1 AND m.path=h.path AND m.how=2)
+             ORDER BY path"
+        ))?;
+        let rows: Vec<(Version, u64)> = collect(q.query([lib])?)?;
+        Ok(rows.into_iter().map(|r| r.0).filter(|v| v.kind == Kind::File).collect())
+    }
+
+    /// Układa zmiany przywracające wersję `rev` albo zawartość kosza pod `path`.
+    /// Brakujące katalogi nadrzędne są odtwarzane.
+    pub fn restore_ops(&self, lib: i64, path: &str, rev: Option<u64>) -> Result<Vec<Op>> {
+        let from: Vec<(String, u64)> = match rev {
+            // Numer musi należeć do historii tego pliku, inaczej pomyłka wstawiłaby tu obcą treść.
+            Some(rev) => {
+                if !self.versions(lib, path)?.iter().any(|v| v.rev == rev && v.kind == Kind::File) {
+                    bail!("ten plik nie ma wersji {rev}");
+                }
+                vec![(path.to_string(), rev)]
+            }
+            None => {
+                let inside = format!("{path}/");
+                let hit = |v: &Version| v.path == path || v.path.starts_with(&inside);
+                self.trash(lib)?.into_iter().filter(hit).map(|v| (v.path, v.rev)).collect()
+            }
+        };
+        let c = self.0.lock().unwrap();
+        let mut content = c.prepare_cached("SELECT content FROM history WHERE lib=? AND rev=? AND content IS NOT NULL")?;
+        let mut entry = c.prepare_cached("SELECT rev, content FROM entries WHERE lib=? AND path=?")?;
+        let mut ops: Vec<Op> = Vec::new();
+        let mut dirs = BTreeSet::new();
+        for (p, rev) in from {
+            let blob: Option<Vec<u8>> = content.query_row(params![lib, rev], |r| r.get(0)).optional()?;
+            let ct: Content = postcard::from_bytes(&blob.with_context(|| format!("nie ma już wersji {rev}"))?)?;
+            dirs.extend(p.match_indices('/').map(|(i, _)| p[..i].to_string()));
+            ops.push(Op { path: p, base: 0, content: Some(ct) });
+        }
+        ops.extend(dirs.into_iter().map(|path| Op { path, base: 0, content: Some(Content { kind: Kind::Dir, size: 0, mtime: 0, chunks: vec![] }) }));
+        let mut out = Vec::new();
+        for mut op in ops {
+            let cur: Option<(u64, Option<Vec<u8>>)> =
+                entry.query_row(params![lib, op.path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let (rev, cur) = cur.unwrap_or((0, None));
+            let cur: Option<Content> = cur.map(|b| postcard::from_bytes(&b)).transpose()?;
+            let ct = op.content.as_ref().unwrap();
+            if cur.is_some_and(|x| x.same(ct.kind, &ct.chunks)) {
+                continue; // już tak jest
+            }
+            op.base = rev;
+            out.push(op);
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path)); // rodzice przed dziećmi
+        Ok(out)
+    }
+
+    /// Znajduje ścieżkę zapisaną z inną wielkością liter.
+    pub fn resolve(&self, lib: i64, path: &str) -> Result<String> {
+        let c = self.0.lock().unwrap();
+        if c.prepare_cached("SELECT 1 FROM entries WHERE lib=? AND path=?")?.exists(params![lib, path])? {
+            return Ok(path.into());
+        }
+        let found = c
+            .query_row("SELECT path FROM entries WHERE lib=? AND fold=? ORDER BY rev DESC LIMIT 1", params![lib, path.to_lowercase()], |r| r.get(0))
+            .optional()?;
+        Ok(found.unwrap_or_else(|| path.into()))
+    }
+
+    /// Trwale zapomina całą historię ścieżek, które są w koszu.
+    pub fn empty_trash(&self, lib: i64) -> Result<u64> {
+        let paths: Vec<String> = self.trash(lib)?.into_iter().map(|v| v.path).collect();
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        {
+            // Warunek powtórzony: ktoś mógł właśnie coś przywrócić.
+            let mut del = tx.prepare_cached(
+                "DELETE FROM history WHERE lib=?1 AND path=?2 AND content IS NOT NULL AND NOT EXISTS(
+                    SELECT 1 FROM entries WHERE lib=?1 AND path=?2 AND content IS NOT NULL)",
+            )?;
+            for p in &paths {
+                del.execute(params![lib, p])?;
+            }
+        }
+        tx.commit()?;
+        Ok(paths.len() as u64)
+    }
+
+    /// Zapomina wersje, których czas przechowywania minął. Zwraca ich liczbę.
+    pub fn prune(&self, now: i64, keep_deleted: u64, keep_versions: u64) -> Result<usize> {
+        let (d, v) = (now - keep_deleted as i64, now - keep_versions as i64);
+        let c = self.0.lock().unwrap();
+        let n = c.execute(
+            "DELETE FROM history WHERE (how=2 AND until<=?1) OR (how IN (1,3) AND until<=?2)",
+            params![d, v],
+        )?;
+        c.execute("DELETE FROM history WHERE content IS NULL AND time<=?", [d.min(v)])?;
+        Ok(n)
+    }
+
+    /// Bloki potrzebne aktualnym plikom i zachowanym wersjom. Czyta osobnym
+    /// połączeniem, więc nie wstrzymuje synchronizacji.
+    pub fn live_blocks(&self) -> Result<HashSet<Hash>> {
+        let c = Connection::open(&self.1)?;
+        let mut out = HashSet::new();
+        // Jedno zapytanie to jeden spójny obraz bazy.
+        let mut q = c.prepare(
+            "SELECT content FROM entries WHERE content IS NOT NULL UNION ALL SELECT content FROM history WHERE content IS NOT NULL",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let ct: Content = postcard::from_bytes(r.get_ref(0)?.as_blob()?)?;
+            out.extend(ct.chunks.iter().map(|c| c.hash));
+        }
+        Ok(out)
+    }
+
+    /// Chroni przed przestawionym zegarem: po skoku o ponad tydzień (także po długim
+    /// postoju serwera) jedno czyszczenie historii jest pomijane.
+    pub fn clock_is_sane(&self, now: i64) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        let last: Option<i64> = c.query_row("SELECT v FROM kv WHERE k='clean'", [], |r| r.get(0)).optional()?;
+        c.execute("INSERT OR REPLACE INTO kv VALUES('clean', ?)", [now])?;
+        Ok(last.is_none_or(|l| (0..=7 * 86400).contains(&(now - l))))
+    }
+}
+
+const VERSION: &str = "SELECT path, rev, content, time, device, until, src FROM history";
+
+fn collect(mut rows: rusqlite::Rows) -> Result<Vec<(Version, u64)>> {
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let ct: Content = postcard::from_bytes(r.get_ref(2)?.as_blob()?)?;
+        let v = Version {
+            path: r.get(0)?,
+            rev: r.get(1)?,
+            kind: ct.kind,
+            size: ct.size,
+            time: r.get(3)?,
+            device: r.get(4)?,
+            until: r.get(5)?,
+        };
+        out.push((v, r.get(6)?));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -197,5 +406,49 @@ mod tests {
         for bad in ["../x", "a\\b", "/x", "", "a//b", ".homecloud/x", ".HomeCloud"] {
             assert!(m.commit(lib, "t", &[Op { path: bad.into(), base: 0, content: dir() }]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn migrates_old_history() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("m.db");
+        let m = Meta::open(&p).unwrap();
+        let (lib, ..) = m.library("x").unwrap();
+        let c = |p: &str, base, content| m.commit(lib, "t", &[Op { path: p.into(), base, content }]).unwrap();
+        c("a", 0, file(1));
+        c("a", 1, file(2));
+        c("a", 2, None);
+        c("b", 0, file(3));
+        // Cofnij bazę do układu sprzed kosza.
+        m.0.lock().unwrap().execute_batch(
+            "DROP INDEX history_trash; DROP TABLE kv; ALTER TABLE history DROP COLUMN until;
+             ALTER TABLE history DROP COLUMN how; ALTER TABLE history DROP COLUMN src; PRAGMA user_version=0;",
+        ).unwrap();
+        let m = Meta::open(&p).unwrap();
+        let t = m.trash(lib).unwrap();
+        assert_eq!((t.len(), t[0].rev), (1, 2));
+        let until: Vec<bool> = m.versions(lib, "a").unwrap().iter().map(|v| v.until.is_some()).collect();
+        assert_eq!(until, [true, true]);
+        assert!(m.versions(lib, "b").unwrap()[0].until.is_none());
+    }
+
+    #[test]
+    fn prune_keeps_what_it_should() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Meta::open(&d.path().join("m.db")).unwrap();
+        let (lib, ..) = m.library("x").unwrap();
+        let c = |p: &str, base, content| m.commit(lib, "t", &[Op { path: p.into(), base, content }]).unwrap();
+        c("a", 0, file(1));
+        c("a", 1, file(2));
+        c("b", 0, file(3));
+        c("b", 3, None);
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(m.live_blocks().unwrap().len(), 3);
+        assert_eq!(m.prune(now + 50, 100, 100).unwrap(), 0);
+        assert_eq!(m.prune(now + 50, 100, 10).unwrap(), 1, "tylko stara wersja a");
+        assert_eq!(m.trash(lib).unwrap().len(), 1);
+        assert_eq!(m.prune(now + 500, 100, 10).unwrap(), 1, "kosz po terminie");
+        assert_eq!(m.live_blocks().unwrap(), HashSet::from([[2; 32]]), "bieżący plik zostaje zawsze");
+        assert!(m.clock_is_sane(now).unwrap() && !m.clock_is_sane(now + 90 * 86400).unwrap());
     }
 }

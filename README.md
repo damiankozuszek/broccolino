@@ -16,6 +16,27 @@ hc watch C:\Pliki
 `key.txt` powstaje w katalogu danych serwera przy pierwszym starcie; skopiuj go na urządzenia. Kto ma klucz, ma pełny dostęp.
 `hc sync FOLDER` synchronizuje raz. Binaria trafiają do katalogu z `.cargo/config.toml`.
 
+## Wersje i kosz
+
+```powershell
+hc versions C:\Pliki\raport.docx
+hc restore C:\Pliki\raport.docx --version 123
+hc trash C:\Pliki
+hc restore C:\Pliki\Umowy
+hc empty-trash C:\Pliki
+```
+
+- Usunięte pliki i zastąpione wersje są trzymane po 30 dni. Zmiana: `hc-server --keep-deleted 90 --keep-versions 14`.
+- Polecenia działają obok trwającego `hc watch`. Przywrócone pliki trafiają na wszystkie urządzenia.
+- Przywrócenie starszej wersji nie kasuje obecnej: ona też zostaje w historii.
+- Zmiana nazwy lub przeniesienie nie trafia do kosza, a historia idzie za plikiem.
+- `hc restore FOLDER` przywraca wszystko, co jest w koszu pod tą ścieżką. Pustych folderów kosz nie pamięta.
+- Kosz jest wspólny dla całej biblioteki; opróżnia go każdy, kto ma klucz.
+
+Serwer zwalnia miejsce godzinę po starcie i potem raz na dobę (`--clean-now`: od razu). Paczka jest przepisywana,
+gdy co najmniej 1/4 jej zawartości to śmieci. Bloki wysłane w ciągu ostatnich 48 godzin są chronione do restartu serwera.
+Po skoku zegara o ponad tydzień jedno czyszczenie historii jest pomijane.
+
 ## Jak to działa
 
 | Element | Rozwiązanie | Po co |
@@ -50,8 +71,6 @@ Zmiana samego czasu modyfikacji nie jest przesyłana.
 
 ## Czego brakuje
 
-- **Odzyskiwanie miejsca**: serwer trzyma wszystkie wersje, nic ich nie usuwa.
-- **Przywracanie wersji**: historia jest zapisywana (tabela `history`), ale nie ma polecenia.
 - **Sprawdzanie spójności** danych serwera i ich kopia zapasowa.
 - Konta i osobne uprawnienia, szyfrowanie na dysku serwera, dysk wirtualny, aplikacje, WWW.
 

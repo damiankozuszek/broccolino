@@ -1,5 +1,6 @@
 use homecloud::client::{init, Client, Config};
-use homecloud::server::Server;
+use homecloud::client::remote::Remote;
+use homecloud::server::{Keep, Server};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,8 +15,16 @@ struct Env {
 
 impl Env {
     fn new() -> Env {
+        Env::keeping(Keep::default())
+    }
+    /// Serwer, który niemal od razu zapomina i bez przerwy odzyskuje miejsce.
+    fn forgetful() -> Env {
+        let s = Duration::from_secs(2);
+        Env::keeping(Keep { deleted: s, versions: s, uploads: s, interval: Duration::from_millis(30), pack_size: 100_000 })
+    }
+    fn keeping(keep: Keep) -> Env {
         let dir = tempfile::tempdir().unwrap();
-        let s = Server::bind(&dir.path().join("server"), "127.0.0.1:0").unwrap();
+        let s = Server::bind(&dir.path().join("server"), "127.0.0.1:0", keep).unwrap();
         let (addr, key) = (s.addr().to_string(), s.key());
         std::thread::spawn(move || s.run());
         Env { dir, addr, key }
@@ -35,7 +44,9 @@ impl Env {
 /// Ścieżka -> treść (None dla katalogu).
 fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     fn go(root: &Path, d: &Path, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
-        for e in fs::read_dir(d).unwrap().flatten() {
+        // `watch` może właśnie przenosić ten folder; niepełne drzewo i tak nie będzie równe.
+        let Ok(items) = fs::read_dir(d) else { return };
+        for e in items.flatten() {
             let p = e.path();
             let rel = p.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
             if rel == ".homecloud" {
@@ -45,7 +56,7 @@ fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
                 out.insert(rel, None);
                 go(root, &p, out);
             } else {
-                out.insert(rel, Some(fs::read(&p).unwrap()));
+                out.insert(rel, fs::read(&p).ok());
             }
         }
     }
@@ -301,10 +312,97 @@ fn watch_propagates_quickly() {
     wait("usunięcie");
 }
 
+#[test]
+fn versions_trash_and_restore() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    fs::create_dir_all(ra.join("dok/stare")).unwrap();
+    let file = ra.join("dok/raport.txt");
+    for text in ["pierwsza", "druga", "trzecia"] {
+        fs::write(&file, text).unwrap();
+        a.sync().unwrap();
+    }
+    fs::write(ra.join("dok/stare/x"), "iks").unwrap();
+    a.sync().unwrap();
+
+    // Zmiana nazwy nie trafia do kosza, a historia idzie za plikiem.
+    fs::rename(ra.join("dok"), ra.join("praca")).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert!(Remote::open(&ra).unwrap().trash().unwrap().0.is_empty());
+    let file = ra.join("praca/raport.txt");
+    let v = Remote::open(&file).unwrap().versions().unwrap().0;
+    assert_eq!(v.iter().map(|v| v.size).collect::<Vec<_>>(), [7, 7, 5, 8]);
+    assert!(v[0].until.is_none() && v[1].path == "dok/raport.txt");
+
+    // Numer wersji innego pliku lub folderu to błąd, nie podmiana treści.
+    let other = Remote::open(&ra.join("praca/stare/x")).unwrap().versions().unwrap().0[0].rev;
+    for wrong in [other, 1, 9999] {
+        assert!(Remote::open(&file).unwrap().restore(Some(wrong)).is_err(), "{wrong}");
+    }
+
+    // Wcześniejsza wersja wraca na wszystkie urządzenia, a zastąpiona zostaje w historii.
+    assert_eq!(Remote::open(&file).unwrap().restore(Some(v[3].rev)).unwrap(), 1);
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "pierwsza");
+    assert_eq!(tree(&ra), tree(&rb));
+    assert_eq!(Remote::open(&file).unwrap().versions().unwrap().0.len(), 5);
+
+    // Cały usunięty folder, przywracany z drugiego urządzenia.
+    let before = tree(&ra);
+    fs::remove_dir_all(ra.join("praca")).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert!(tree(&rb).is_empty());
+    assert_eq!(Remote::open(&rb).unwrap().trash().unwrap().0.len(), 2);
+    assert_eq!(Remote::open(&rb.join("praca")).unwrap().restore(None).unwrap(), 2);
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert_eq!(tree(&ra), before);
+    assert_eq!(tree(&rb), before);
+    assert!(Remote::open(&ra).unwrap().trash().unwrap().0.is_empty());
+
+    // Pojedynczy plik z usuniętego folderu; reszta zostaje w koszu aż do opróżnienia.
+    fs::remove_dir_all(ra.join("praca")).unwrap();
+    a.sync().unwrap();
+    assert_eq!(Remote::open(&ra.join("praca/stare/x")).unwrap().restore(None).unwrap(), 1);
+    a.sync().unwrap();
+    assert_eq!(fs::read_to_string(ra.join("praca/stare/x")).unwrap(), "iks");
+    assert_eq!(Remote::open(&ra).unwrap().empty_trash().unwrap(), 1);
+    assert_eq!(Remote::open(&file).unwrap().restore(None).unwrap(), 0);
+    assert!(Remote::open(&ra.join("praca/stare/x")).unwrap().versions().unwrap().0.len() > 1, "żywy plik zachowuje historię");
+}
+
+#[test]
+fn space_is_reclaimed_and_forgotten_blocks_are_resent() {
+    let e = Env::forgetful();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    let used = || -> u64 { fs::read_dir(e.root("server/packs")).unwrap().flatten().map(|f| f.metadata().map_or(0, |m| m.len())).sum() };
+    fs::write(ra.join("zostaje"), Rng(8).bytes(3 << 20)).unwrap();
+    fs::write(ra.join("znika"), Rng(9).bytes(20 << 20)).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert!(used() > 23 << 20);
+    fs::remove_file(ra.join("znika")).unwrap();
+    a.sync().unwrap();
+    let t = Instant::now();
+    while used() > 5 << 20 {
+        assert!(t.elapsed() < Duration::from_secs(20), "miejsce nie wróciło: {}", used());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // B było w tym czasie odłączone i tylko przeniosło plik, którego serwer już nie ma.
+    fs::rename(rb.join("znika"), rb.join("przeniesione")).unwrap();
+    b.sync().unwrap();
+    a.sync().unwrap();
+    assert!(tree(&ra) == tree(&rb));
+    assert_eq!(tree(&ra).len(), 2);
+}
+
 /// Trzy urządzenia losowo zmieniają te same ścieżki. Na końcu muszą mieć
 /// identyczne drzewa, a żadna treść nie może zniknąć bez jawnej zmiany.
 fn chaos(seed: u64) {
-    let e = Env::new();
+    let e = if seed.is_multiple_of(2) { Env::forgetful() } else { Env::new() };
     let mut c: Vec<_> = ["a", "b", "c"].iter().map(|n| e.client(n)).collect();
     let mut r = Rng(seed * 7919 + 1);
     let names = ["x", "y", "d", "D", "e.txt"];

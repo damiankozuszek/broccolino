@@ -1,7 +1,7 @@
 //! Typy wspólne dla klienta i serwera oraz komunikaty protokołu.
 use serde::{Deserialize, Serialize};
 
-pub const PROTO: u32 = 2;
+pub const PROTO: u32 = 3;
 
 /// Pliki do tego rozmiaru podróżują razem z listą zmian lub commitem, bez osobnej rundy.
 pub const INLINE_FILE: u64 = 64 << 10;
@@ -70,6 +70,12 @@ pub enum Req {
     Commit(Vec<Op>),
     Changes { since: u64 },
     Watch { since: u64 },
+    /// Zapisane wersje pliku, także sprzed zmiany nazwy.
+    Versions(String),
+    Trash,
+    /// Przywraca wskazaną wersję albo, bez `rev`, wszystko z kosza pod tą ścieżką.
+    Restore { path: String, rev: Option<u64> },
+    EmptyTrash,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -81,7 +87,25 @@ pub enum Resp {
     /// Po tym komunikacie następuje `inline` ramek z treścią małych plików.
     Changes { items: Vec<Change>, more: bool, inline: u32 },
     Rev(u64),
+    /// Commit wskazuje na bloki, których serwer już nie ma; klient musi je wysłać.
+    Missing,
+    Versions { items: Vec<Version>, keep_secs: u64 },
+    Count(u64),
     Err(String),
+}
+
+/// Zapisana wersja pliku.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Version {
+    pub path: String,
+    pub rev: u64,
+    pub kind: Kind,
+    pub size: u64,
+    /// Kiedy i z jakiego urządzenia ją zapisano (sekundy od epoki).
+    pub time: i64,
+    pub device: String,
+    /// Kiedy przestała być aktualna; `None` oznacza bieżącą.
+    pub until: Option<i64>,
 }
 
 /// Blok w postaci, w jakiej leży na dysku serwera i podróżuje siecią.

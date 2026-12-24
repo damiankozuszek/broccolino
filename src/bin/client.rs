@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use homecloud::client::{init, Client, Config, Stats};
+use homecloud::client::{init, remote::Remote, Client, Config, Stats};
+use homecloud::proto::Version;
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 /// Klient Home Cloud
@@ -32,6 +35,54 @@ enum Cmd {
     Sync { folder: PathBuf },
     /// Synchronizuj na bieżąco
     Watch { folder: PathBuf },
+    /// Pokaż zapisane wersje pliku
+    Versions { file: PathBuf },
+    /// Pokaż usunięte pliki
+    Trash {
+        folder: PathBuf,
+        /// Wypisz każdy plik zamiast sum dla usuniętych folderów
+        #[arg(long)]
+        all: bool,
+    },
+    /// Przywróć plik lub folder z kosza albo wcześniejszą wersję pliku
+    Restore {
+        path: PathBuf,
+        /// Numer wersji z polecenia `versions`
+        #[arg(long)]
+        version: Option<u64>,
+    },
+    /// Trwale usuń zawartość kosza
+    EmptyTrash { folder: PathBuf },
+}
+
+fn date(secs: i64) -> String {
+    chrono::DateTime::from_timestamp(secs, 0).map_or("?".into(), |t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+}
+
+fn size(b: u64) -> String {
+    match b {
+        0..1000 => format!("{b} B"),
+        1000..1_000_000 => format!("{:.1} KB", b as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", b as f64 / 1e6),
+        _ => format!("{:.2} GB", b as f64 / 1e9),
+    }
+}
+
+/// Jeden wiersz na plik, a dla folderu, którego nie ma już na dysku, jeden z sumą.
+fn show_trash(r: &Remote, items: &[Version], keep: u64, all: bool) {
+    let mut rows: BTreeMap<String, (bool, usize, u64, i64)> = BTreeMap::new();
+    for v in items {
+        let gone = v.path.match_indices('/').map(|(i, _)| &v.path[..i]).find(|d| !r.root.join(d).exists());
+        let (name, folder) = gone.filter(|_| !all).map_or((v.path.as_str(), false), |d| (d, true));
+        let e = rows.entry(name.into()).or_insert((folder, 0, 0, i64::MAX));
+        *e = (folder, e.1 + 1, e.2 + v.size, e.3.min(v.until.unwrap_or(0)));
+    }
+    let now = chrono::Utc::now().timestamp();
+    for (name, (folder, n, bytes, until)) in rows {
+        let left = (until + keep as i64 - now).max(0) / 86400;
+        let what = if folder { format!("  (folder, plików: {n})") } else { String::new() };
+        println!("{}  {:>10}  zniknie za {left:>3} dni  {name}{what}", date(until), size(bytes));
+    }
 }
 
 fn show(s: &Stats, pending: &[&str]) {
@@ -80,6 +131,51 @@ fn main() -> Result<()> {
                 }
                 true
             })?;
+        }
+        Cmd::Versions { file } => {
+            let mut r = Remote::open(&file)?;
+            let (items, keep) = r.versions()?;
+            for v in &items {
+                let note = if v.until.is_none() { "  bieżąca" } else { "" };
+                let old = if v.path.to_lowercase() == r.path.to_lowercase() { String::new() } else { format!("  jako {}", v.path) };
+                println!("{:>8}  {}  {:>10}  {}{old}{note}", v.rev, date(v.time), size(v.size), v.device);
+            }
+            match items.len() {
+                0 => println!("Serwer nie ma żadnej wersji tego pliku."),
+                _ => println!("Starsze wersje są trzymane {} dni. Przywracanie: hc restore PLIK --version NUMER", keep / 86400),
+            }
+        }
+        Cmd::Trash { folder, all } => {
+            let mut r = Remote::open(&folder)?;
+            let (items, keep) = r.trash()?;
+            if items.is_empty() {
+                println!("Kosz jest pusty.");
+            }
+            show_trash(&r, &items, keep, all);
+        }
+        Cmd::Restore { path, version } => match Remote::open(&path)?.restore(version)? {
+            0 => println!("Nie było czego przywracać."),
+            n => println!("Przywrócono na serwerze plików: {n}. Na dysk trafią przy synchronizacji (watch zrobi to od razu)."),
+        },
+        Cmd::EmptyTrash { folder } => {
+            let mut r = Remote::open(&folder)?;
+            r.path.clear(); // kosz jest wspólny dla całej biblioteki
+            let items = r.trash()?.0;
+            if items.is_empty() {
+                println!("Kosz jest pusty.");
+                return Ok(());
+            }
+            let total = items.iter().map(|v| v.size).sum();
+            println!("Plików w koszu całej biblioteki: {} ({}). Po usunięciu nie da się ich odzyskać.", items.len(), size(total));
+            print!("Wpisz TAK, aby usunąć trwale: ");
+            std::io::stdout().flush()?;
+            let mut s = String::new();
+            std::io::stdin().read_line(&mut s)?;
+            if s.trim() == "TAK" {
+                println!("Usunięto plików: {}. Serwer zwolni miejsce przy czyszczeniu.", r.empty_trash()?);
+            } else {
+                println!("Nic nie usunięto.");
+            }
         }
     }
     Ok(())

@@ -7,13 +7,14 @@ use crate::proto::{Hash, Packed};
 use crate::util::{pread, pwrite};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 const HEAD: usize = 41;
-const PACK_SIZE: u64 = 1 << 30;
+pub const PACK_SIZE: u64 = 1 << 30;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Loc {
@@ -39,6 +40,8 @@ pub struct Store {
     files: RwLock<HashMap<u32, Arc<File>>>,
     active: Mutex<Active>,
     sync: Mutex<()>,
+    /// Kiedy ostatnio ktoś wysłał blok, pytał o niego albo go zatwierdził.
+    pins: Mutex<HashMap<Hash, Instant>>,
 }
 
 fn pack_path(dir: &Path, id: u32) -> PathBuf {
@@ -97,10 +100,6 @@ fn read_idx(dir: &Path, id: u32) -> Option<Vec<(Hash, Loc)>> {
 }
 
 impl Store {
-    pub fn open(dir: &Path) -> Result<Store> {
-        Self::open_sized(dir, PACK_SIZE)
-    }
-
     pub fn open_sized(dir: &Path, pack_size: u64) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
         let mut ids = Vec::new();
@@ -145,6 +144,7 @@ impl Store {
             files: RwLock::new(files),
             active: Mutex::new(active),
             sync: Mutex::new(()),
+            pins: Mutex::default(),
         })
     }
 
@@ -156,29 +156,35 @@ impl Store {
         self.index.read().unwrap().get(h).map(|l| l.raw_len)
     }
 
+    /// Odnotowuje użycie bloków: czyszczenie przez pewien czas ich nie ruszy, choćby
+    /// jeszcze nic na nie nie wskazywało. Wywołuj przed sprawdzeniem `has`.
+    pub fn touch<'a>(&self, hashes: impl IntoIterator<Item = &'a Hash>) {
+        let now = Instant::now();
+        self.pins.lock().unwrap().extend(hashes.into_iter().map(|h| (*h, now)));
+    }
+
     /// Zapisuje zweryfikowany blok. Trwałość zapewnia dopiero `sync`.
     pub fn put(&self, p: &Packed) -> Result<()> {
+        self.touch([&p.hash]);
         if self.has(&p.hash) {
             return Ok(());
         }
+        let mut a = self.active.lock().unwrap();
+        if self.has(&p.hash) {
+            return Ok(());
+        }
+        self.append(&mut a, p)
+    }
+
+    fn append(&self, a: &mut Active, p: &Packed) -> Result<()> {
         let mut rec = Vec::with_capacity(HEAD + p.data.len());
         rec.extend(p.hash);
         rec.push(p.zstd as u8);
         rec.extend(p.raw_len.to_le_bytes());
         rec.extend((p.data.len() as u32).to_le_bytes());
         rec.extend(&p.data);
-
-        let mut a = self.active.lock().unwrap();
-        if self.has(&p.hash) {
-            return Ok(());
-        }
         if a.end > 0 && a.end + rec.len() as u64 > self.pack_size {
-            a.file.sync_all()?;
-            write_idx(&self.dir, a.id, &a.entries)?;
-            let id = a.id + 1;
-            let f = Arc::new(open(&pack_path(&self.dir, id))?);
-            self.files.write().unwrap().insert(id, f.clone());
-            *a = Active { id, file: f, end: 0, dirty: true, entries: vec![] };
+            self.rotate(a)?;
         }
         pwrite(&a.file, &rec, a.end)?;
         let loc = Loc { pack: a.id, off: a.end + HEAD as u64, len: p.data.len() as u32, raw_len: p.raw_len, zstd: p.zstd };
@@ -189,12 +195,111 @@ impl Store {
         Ok(())
     }
 
+    /// Zamyka bieżącą paczkę i zaczyna następną.
+    fn rotate(&self, a: &mut Active) -> Result<()> {
+        a.file.sync_all()?;
+        write_idx(&self.dir, a.id, &a.entries)?;
+        let id = a.id + 1;
+        let f = Arc::new(open(&pack_path(&self.dir, id))?);
+        self.files.write().unwrap().insert(id, f.clone());
+        *a = Active { id, file: f, end: 0, dirty: true, entries: vec![] };
+        Ok(())
+    }
+
     pub fn get(&self, h: &Hash) -> Result<Packed> {
-        let l = *self.index.read().unwrap().get(h).context("brak bloku na serwerze")?;
-        let f = self.files.read().unwrap()[&l.pack].clone();
-        let mut data = vec![0; l.len as usize];
-        pread(&f, &mut data, l.off)?;
-        Ok(Packed { hash: *h, zstd: l.zstd, raw_len: l.raw_len, data })
+        loop {
+            let l = *self.index.read().unwrap().get(h).context("brak bloku na serwerze")?;
+            // Paczka mogła właśnie zostać zastąpiona; indeks wskazuje już nowe miejsce.
+            let Some(f) = self.files.read().unwrap().get(&l.pack).cloned() else { continue };
+            let mut data = vec![0; l.len as usize];
+            pread(&f, &mut data, l.off)?;
+            return Ok(Packed { hash: *h, zstd: l.zstd, raw_len: l.raw_len, data });
+        }
+    }
+
+    /// Zwalnia miejsce po blokach spoza `live`, których nikt nie używał od `cutoff`.
+    /// Zwraca liczbę odzyskanych bajtów.
+    ///
+    /// Paczka, w której śmieci zajmują co najmniej 1/4, jest przepisywana: żywe bloki
+    /// trafiają do bieżącej paczki, a stary plik znika dopiero po ich trwałym zapisaniu.
+    pub fn sweep(&self, live: &HashSet<Hash>, cutoff: Instant) -> Result<u64> {
+        self.pins.lock().unwrap().retain(|_, t| *t >= cutoff);
+        let pins: HashSet<Hash> = self.pins.lock().unwrap().keys().copied().collect();
+        let keep = |h: &Hash| live.contains(h) || pins.contains(h);
+        let wasteful = |used: u64, size: u64| size > 0 && (size - used.min(size)) * 4 >= size;
+        let room = |l: &Loc| HEAD as u64 + l.len as u64;
+
+        // Bieżąca paczka wciąż rośnie, więc trzeba ją zamknąć, zanim spiszemy jej zawartość.
+        // Blok dopisany po spisaniu przepadłby razem z nią.
+        let sealed = {
+            let mut a = self.active.lock().unwrap();
+            let used = a.entries.iter().filter(|(h, _)| keep(h)).map(|(_, l)| room(l)).sum();
+            if wasteful(used, a.end) {
+                self.rotate(&mut a)?;
+            }
+            a.id
+        };
+        let mut packs: BTreeMap<u32, (Vec<Hash>, Vec<Hash>, u64)> = BTreeMap::new();
+        packs.extend(self.files.read().unwrap().keys().filter(|id| **id < sealed).map(|id| (*id, Default::default())));
+        for (h, l) in self.index.read().unwrap().iter() {
+            let Some(p) = packs.get_mut(&l.pack) else { continue };
+            if keep(h) {
+                p.0.push(*h);
+                p.2 += room(l);
+            } else {
+                p.1.push(*h);
+            }
+        }
+        let mut freed = 0;
+        for (id, (keep, dead, used)) in packs {
+            let size = std::fs::metadata(pack_path(&self.dir, id))?.len();
+            if size > 0 && !wasteful(used, size) {
+                continue;
+            }
+            let mut intact = true;
+            for h in &keep {
+                let p = self.get(h)?;
+                if let Err(e) = chunk::verify(&p) {
+                    // Uszkodzonej paczki nie kasujemy: może dać się z niej coś odzyskać.
+                    eprintln!("UWAGA: {}: {e}", pack_path(&self.dir, id).display());
+                    intact = false;
+                    break;
+                }
+                self.append(&mut self.active.lock().unwrap(), &p)?;
+            }
+            self.sync()?;
+            if !intact {
+                continue;
+            }
+            {
+                // `touch` czeka na tę blokadę, więc nikt nie zobaczy bloku, który zaraz zniknie.
+                let pins = self.pins.lock().unwrap();
+                if dead.iter().any(|h| pins.contains_key(h)) {
+                    continue; // ktoś właśnie znów potrzebuje tych danych; następnym razem
+                }
+                let mut index = self.index.write().unwrap();
+                for h in &dead {
+                    if index.get(h).is_some_and(|l| l.pack == id) {
+                        index.remove(h);
+                    }
+                }
+                // Ostatnie zabezpieczenie: nie kasuj pliku, na który cokolwiek wskazuje.
+                if index.values().any(|l| l.pack == id) {
+                    eprintln!("UWAGA: paczka {id} jest nadal w użyciu, pomijam");
+                    continue;
+                }
+            }
+            self.files.write().unwrap().remove(&id);
+            let _ = std::fs::remove_file(self.dir.join(format!("{id:08}.idx")));
+            std::fs::remove_file(pack_path(&self.dir, id))?;
+            freed += size - used.min(size);
+        }
+        Ok(freed)
+    }
+
+    /// Miejsce zajęte przez dane na dysku.
+    pub fn disk_bytes(&self) -> u64 {
+        self.files.read().unwrap().values().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
     }
 
     /// Po powrocie wszystkie wcześniejsze `put` są trwale na dysku.
@@ -256,5 +361,72 @@ mod tests {
         drop(s);
         check(&Store::open_sized(d.path(), 45_000).unwrap(), &b);
         assert!(std::fs::metadata(&last).unwrap().len() as usize > good);
+    }
+
+    #[test]
+    fn sweep_frees_only_garbage() {
+        let d = tempfile::tempdir().unwrap();
+        let b = blocks(20);
+        let s = Store::open_sized(d.path(), 45_000).unwrap();
+        for r in &b {
+            s.put(&chunk::pack(chunk::hash(r), r)).unwrap();
+        }
+        let full = s.disk_bytes();
+        let live: HashSet<Hash> = b.iter().step_by(4).map(|r| chunk::hash(r)).collect();
+        // Świeżo używane bloki są chronione, nawet jeśli nic na nie nie wskazuje.
+        let past = Instant::now() - std::time::Duration::from_secs(5);
+        assert_eq!(s.sweep(&live, past).unwrap(), 0);
+        check(&s, &b);
+
+        let freed = s.sweep(&live, Instant::now()).unwrap();
+        assert!(freed > full / 2, "{freed} z {full}");
+        let kept: Vec<_> = b.iter().step_by(4).cloned().collect();
+        check(&s, &kept);
+        assert!(!s.has(&chunk::hash(&b[1])));
+        let after = s.disk_bytes();
+        drop(s);
+        let s = Store::open_sized(d.path(), 45_000).unwrap();
+        check(&s, &kept);
+        assert_eq!(s.disk_bytes(), after);
+        // Usunięty blok można wysłać ponownie.
+        s.put(&chunk::pack(chunk::hash(&b[1]), &b[1])).unwrap();
+        check(&s, &b[1..2]);
+    }
+
+    /// Zapis, odczyt i czyszczenie naraz: używane bloki nie mogą zniknąć.
+    #[test]
+    fn sweep_races_with_writers() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open_sized(d.path(), 60_000).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|t| {
+            let w: Vec<_> = (0..3u8)
+                .map(|w| {
+                    let s = &s;
+                    t.spawn(move || {
+                        for i in 0..400u32 {
+                            let r: Vec<u8> = chunk::hash(&[&[w][..], &i.to_le_bytes()].concat()).repeat(60);
+                            s.put(&chunk::pack(chunk::hash(&r), &r)).unwrap();
+                            check(s, &[r]);
+                        }
+                    })
+                })
+                .collect();
+            let sweeper = t.spawn(|| {
+                let mut freed = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let cutoff = Instant::now() - std::time::Duration::from_millis(50);
+                    freed += s.sweep(&HashSet::new(), cutoff).unwrap();
+                }
+                freed
+            });
+            w.into_iter().for_each(|h| h.join().unwrap());
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(sweeper.join().unwrap() > 0);
+        });
+        let left: Vec<Hash> = s.index.read().unwrap().keys().copied().collect();
+        for h in left {
+            chunk::unpack(s.get(&h).unwrap()).unwrap();
+        }
     }
 }

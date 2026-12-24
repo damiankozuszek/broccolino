@@ -1,6 +1,7 @@
 //! Klient: wykrywa zmiany lokalne, wysyła je i nanosi zmiany z serwera.
 mod pull;
 mod push;
+pub mod remote;
 mod scan;
 mod transfer;
 mod watch;
@@ -54,6 +55,8 @@ pub struct Client {
     pushed: Option<(u64, Page)>,
     /// Treść małych plików, która przyszła razem z listą zmian.
     inline: HashMap<Hash, Vec<u8>>,
+    /// Serwer nie ma już bloków, które znamy ze stanu: czytaj przeniesione pliki z dysku.
+    reread: bool,
     _lock: File,
 }
 
@@ -75,6 +78,21 @@ pub fn init(root: &Path, cfg: &Config) -> Result<()> {
     st.set("key", &cfg.key)
 }
 
+/// Czyta same ustawienia, także gdy folder jest właśnie synchronizowany.
+fn load_config(root: &Path) -> Result<Config> {
+    let db = rusqlite::Connection::open(state_path(root))?;
+    let get = |k: &str| -> Result<Vec<u8>> {
+        db.query_row("SELECT v FROM kv WHERE k=?", [k], |r| r.get(0)).with_context(|| format!("brak ustawienia {k}"))
+    };
+    let text = |k: &str| anyhow::Ok(String::from_utf8(get(k)?)?);
+    Ok(Config {
+        server: text("server")?,
+        library: text("library")?,
+        device: text("device")?,
+        key: get("key")?.try_into().ok().context("uszkodzony klucz")?,
+    })
+}
+
 impl Client {
     pub fn open(root: &Path) -> Result<Client> {
         let p = state_path(root);
@@ -85,17 +103,10 @@ impl Client {
         let lock = File::create(root.join(META_DIR).join("lock"))?;
         lock.try_lock().ok().context("ten folder jest już synchronizowany przez inny proces")?;
         let st = State::open(&p)?;
-        let get = |k: &str| st.get(k)?.with_context(|| format!("brak ustawienia {k}"));
-        let text = |k: &str| anyhow::Ok(String::from_utf8(get(k)?)?);
-        let cfg = Config {
-            server: text("server")?,
-            library: text("library")?,
-            device: text("device")?,
-            key: get("key")?.try_into().ok().context("uszkodzony klucz")?,
-        };
+        let cfg = load_config(&root)?;
         std::fs::create_dir_all(root.join(META_DIR).join("tmp"))?;
         let net = Net::new(cfg.clone());
-        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), _lock: lock })
+        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), reread: false, _lock: lock })
     }
 
     /// Pełna synchronizacja w obie strony.
@@ -130,6 +141,7 @@ impl Client {
             let found = self.scan(&scope)?;
             util::trace("skanowanie folderu");
             if !self.push(found)? {
+                self.reread = false;
                 if self.st.deferred.is_empty() {
                     self.clear_tmp();
                 }
