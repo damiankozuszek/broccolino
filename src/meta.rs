@@ -200,7 +200,9 @@ impl Meta {
                 put.execute(params![lib, op.path, rev, blob, op.path.to_lowercase()])?;
                 let mut src = 0;
                 if let Some(old) = cur {
-                    let how = if op.content.is_some() { REPLACED } else { DELETED };
+                    // Plik, w którego miejscu powstał folder, jest usunięty, a nie zmieniony.
+                    let gone = op.content.is_none() || (is_dir && old.kind == Kind::File);
+                    let how = if gone { DELETED } else { REPLACED };
                     retire.execute(params![now, how, lib, cur_rev])?;
                     if how == DELETED && old.kind == Kind::File {
                         removed.entry(old.chunks).or_default().push(cur_rev);
@@ -221,7 +223,8 @@ impl Meta {
     /// Wersje pliku od najnowszej, wraz z tymi sprzed zmian nazwy.
     pub fn versions(&self, lib: i64, path: &str) -> Result<Vec<Version>> {
         let c = self.0.lock().unwrap();
-        let mut q = c.prepare_cached(&format!("{VERSION} WHERE lib=? AND path=? AND rev<=? AND content IS NOT NULL"))?;
+        // bez INDEXED BY planista przegląda całą historię biblioteki
+        let mut q = c.prepare_cached(&format!("{VERSION} INDEXED BY history_path WHERE lib=? AND path=? AND rev<=? AND {IS_FILE}"))?;
         let mut origin = c.prepare_cached("SELECT path FROM history WHERE lib=? AND rev=?")?;
         let (mut out, mut seen) = (Vec::new(), HashSet::new());
         let mut todo = vec![(path.to_string(), i64::MAX as u64)];
@@ -242,17 +245,18 @@ impl Meta {
     }
 
     /// Ostatnie wersje usuniętych plików, których nikt nie utworzył od nowa. Katalogów nie
-    /// wymienia: wynikają ze ścieżek, a po zmianie nazwy zostawałyby tu puste.
+    /// wymienia: wynikają ze ścieżek, a po zmianie nazwy zostawałyby tu puste. Plik, w którego
+    /// miejscu jest teraz folder, też jest w koszu.
     pub fn trash(&self, lib: i64) -> Result<Vec<Version>> {
         let c = self.0.lock().unwrap();
         let mut q = c.prepare_cached(&format!(
-            "{VERSION} h INDEXED BY history_trash WHERE lib=?1 AND how=2 AND NOT EXISTS(
-                SELECT 1 FROM entries e WHERE e.lib=?1 AND e.path=h.path AND e.content IS NOT NULL)
-             AND rev=(SELECT MAX(rev) FROM history m WHERE m.lib=?1 AND m.path=h.path AND m.how=2)
+            "{VERSION} h INDEXED BY history_trash WHERE lib=?1 AND how=2 AND {IS_FILE} AND NOT EXISTS(
+                SELECT 1 FROM entries WHERE lib=?1 AND path=h.path AND {IS_FILE})
+             AND rev=(SELECT MAX(rev) FROM history INDEXED BY history_trash WHERE lib=?1 AND path=h.path AND how=2 AND {IS_FILE})
              ORDER BY path"
         ))?;
         let rows: Vec<(Version, u64)> = collect(q.query([lib])?)?;
-        Ok(rows.into_iter().map(|r| r.0).filter(|v| v.kind == Kind::File).collect())
+        Ok(rows.into_iter().map(|r| r.0).collect())
     }
 
     /// Układa zmiany przywracające wersję `rev` albo zawartość kosza pod `path`.
@@ -261,7 +265,7 @@ impl Meta {
         let from: Vec<(String, u64)> = match rev {
             // Numer musi należeć do historii tego pliku, inaczej pomyłka wstawiłaby tu obcą treść.
             Some(rev) => {
-                if !self.versions(lib, path)?.iter().any(|v| v.rev == rev && v.kind == Kind::File) {
+                if !self.versions(lib, path)?.iter().any(|v| v.rev == rev) {
                     bail!("ten plik nie ma wersji {rev}");
                 }
                 vec![(path.to_string(), rev)]
@@ -283,6 +287,8 @@ impl Meta {
             dirs.extend(p.match_indices('/').map(|(i, _)| p[..i].to_string()));
             ops.push(Op { path: p, base: 0, content: Some(ct) });
         }
+        // Jeśli w koszu jest i dawny plik, i nowszy folder o tej nazwie, wraca folder.
+        ops.retain(|o| !dirs.contains(&o.path));
         ops.extend(dirs.into_iter().map(|path| Op { path, base: 0, content: Some(Content { kind: Kind::Dir, size: 0, mtime: 0, chunks: vec![] }) }));
         let mut out = Vec::new();
         for mut op in ops {
@@ -313,17 +319,18 @@ impl Meta {
         Ok(found.unwrap_or_else(|| path.into()))
     }
 
-    /// Trwale zapomina całą historię ścieżek, które są w koszu.
+    /// Trwale zapomina całą historię plików, które są w koszu.
     pub fn empty_trash(&self, lib: i64) -> Result<u64> {
         let paths: Vec<String> = self.trash(lib)?.into_iter().map(|v| v.path).collect();
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
         {
             // Warunek powtórzony: ktoś mógł właśnie coś przywrócić.
-            let mut del = tx.prepare_cached(
-                "DELETE FROM history WHERE lib=?1 AND path=?2 AND content IS NOT NULL AND NOT EXISTS(
-                    SELECT 1 FROM entries WHERE lib=?1 AND path=?2 AND content IS NOT NULL)",
-            )?;
+            let mut del = tx.prepare_cached(&format!(
+                // bez INDEXED BY każdy plik to przegląd całej historii: przy 10 000 plików serwer stał ponad minutę
+                "DELETE FROM history INDEXED BY history_path WHERE lib=?1 AND path=?2 AND {IS_FILE} AND NOT EXISTS(
+                    SELECT 1 FROM entries WHERE lib=?1 AND path=?2 AND {IS_FILE})"
+            ))?;
             for p in &paths {
                 del.execute(params![lib, p])?;
             }
@@ -371,6 +378,8 @@ impl Meta {
     }
 }
 
+/// Zapisany wpis jest plikiem: `Content` zaczyna się od `kind`. NULL (usunięcie) też nie spełnia warunku.
+const IS_FILE: &str = "substr(content, 1, 1)=x'00'";
 const VERSION: &str = "SELECT path, rev, content, time, device, until, src FROM history";
 
 fn collect(mut rows: rusqlite::Rows) -> Result<Vec<(Version, u64)>> {
@@ -428,6 +437,53 @@ mod tests {
         for bad in ["../x", "a\\b", "/x", "", "a//b", ".broccolino/x", ".Broccolino"] {
             assert!(m.commit(lib, "t", &[Op { path: bad.into(), base: 0, content: dir() }]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn file_replaced_by_folder_is_in_trash() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Meta::open(&d.path().join("m.db")).unwrap();
+        let (lib, ..) = m.library("x").unwrap();
+        let c = |p: &str, base, content| m.commit(lib, "t", &[Op { path: p.into(), base, content }]).unwrap().results[0];
+        let trash = || m.trash(lib).unwrap().into_iter().map(|v| (v.path, v.rev)).collect::<Vec<_>>();
+        let ops = |p: &str| m.restore_ops(lib, p, None).unwrap().into_iter().map(|o| (o.path, o.content.unwrap().kind)).collect::<Vec<_>>();
+        c("a", 0, file(1));
+        c("a", 1, dir());
+        c("a/w", 0, file(2));
+        assert_eq!(trash(), [("a".into(), 1)], "folder istnieje");
+        assert_eq!(m.versions(lib, "a").unwrap().len(), 1, "folder nie jest wersją pliku");
+        assert!(m.restore_ops(lib, "a", Some(2)).is_err());
+        c("a/w", 3, None);
+        c("a", 2, None);
+        assert_eq!(trash(), [("a".into(), 1), ("a/w".into(), 3)], "folder usunięty");
+        assert_eq!(ops("a"), [("a".into(), Kind::Dir), ("a/w".into(), Kind::File)], "najpierw wraca folder");
+        // Opróżnienie przy istniejącym folderze: znika dawny plik, folder zostaje.
+        c("a", 0, dir());
+        assert_eq!(m.empty_trash(lib).unwrap(), 2);
+        assert!(trash().is_empty() && m.versions(lib, "a").unwrap().is_empty());
+        assert_eq!(c("a/n", 0, file(3)), Accepted(7));
+        // Bez folderu wraca sam plik.
+        c("b", 0, file(4));
+        c("b", 8, dir());
+        c("b", 9, None);
+        assert_eq!(ops("b"), [("b".into(), Kind::File)]);
+    }
+
+    #[test]
+    fn big_trash_is_emptied_quickly() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Meta::open(&d.path().join("m.db")).unwrap();
+        let (lib, ..) = m.library("x").unwrap();
+        let n = 20_000;
+        let ops = |del: bool| -> Vec<Op> {
+            (0..n).map(|i| Op { path: format!("{i}"), base: if del { i + 1 } else { 0 }, content: if del { None } else { file(i as u8) } }).collect()
+        };
+        m.commit(lib, "t", &ops(false)).unwrap();
+        m.commit(lib, "t", &ops(true)).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(m.empty_trash(lib).unwrap(), n);
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        assert!(m.trash(lib).unwrap().is_empty());
     }
 
     #[test]

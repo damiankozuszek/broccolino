@@ -96,6 +96,18 @@ fn read_u8(s: &mut impl Read) -> Result<u8> {
     Ok(b[0])
 }
 
+/// Przy złym kluczu serwer po prostu się rozłącza. Inne błędy sieci nie mają z kluczem nic wspólnego.
+fn explain(e: anyhow::Error) -> anyhow::Error {
+    use std::io::ErrorKind::*;
+    let what = match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+        Some(UnexpectedEof) => "serwer zakończył połączenie; najczęściej oznacza to zły klucz",
+        Some(TimedOut | WouldBlock) => "serwer nie odpowiedział na czas",
+        Some(_) => "połączenie z serwerem zostało przerwane",
+        None => "nie udało się nawiązać szyfrowanego połączenia; sprawdź klucz",
+    };
+    e.context(what)
+}
+
 impl Conn {
     /// Łączy się i w tej samej rundzie przekazuje `hello`; zwraca odpowiedź serwera.
     pub fn client(connect: impl Fn() -> Result<TcpStream>, key: &[u8; 32], hello: &Req) -> Result<(Conn, Resp)> {
@@ -105,17 +117,16 @@ impl Conn {
             let mut s = connect()?;
             prepare(&s)?;
             let mut hs = noise(cipher, key, true)?;
-            let what = "nie udało się nawiązać szyfrowanego połączenia; sprawdź klucz";
-            hs_write(&mut s, cipher, &mut hs, &hello).context(what)?;
+            hs_write(&mut s, cipher, &mut hs, &hello).map_err(explain)?;
             let mut rd = BufReader::with_capacity(FLUSH, s.try_clone()?);
-            if read_u8(&mut rd).context(what)? == REFUSED {
+            if read_u8(&mut rd).map_err(explain)? == REFUSED {
                 if cipher == CHACHA {
                     bail!("serwer odrzucił połączenie");
                 }
                 NO_AES.store(true, Relaxed);
                 continue;
             }
-            let reply = hs_read(&mut rd, &mut hs).context(what)?;
+            let reply = hs_read(&mut rd, &mut hs).map_err(explain)?;
             return Ok((Conn::new(s, rd, hs)?, check(postcard::from_bytes(&reply)?)?));
         }
     }

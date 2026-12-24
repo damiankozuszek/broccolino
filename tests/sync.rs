@@ -251,7 +251,12 @@ fn rejects_wrong_key_and_replaced_server() {
     a.sync().unwrap();
     drop(a);
     let bad = Config { server: e.addr.clone(), library: "test".into(), device: "z".into(), key: [7; 32] };
-    assert!(init(&e.root("z"), &bad).is_err());
+    assert!(format!("{:#}", init(&e.root("z"), &bad).unwrap_err()).contains("klucz"));
+    // Milczący serwer to nie zły klucz.
+    let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow = Config { server: mute.local_addr().unwrap().to_string(), ..bad };
+    let err = format!("{:#}", init(&e.root("y"), &slow).unwrap_err());
+    assert!(err.contains("na czas") && !err.contains("klucz"), "{err}");
 
     // Folder podłączony do świeżego serwera ma odmówić pracy, a nie skasować pliki.
     let e2 = Env::new();
