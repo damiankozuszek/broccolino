@@ -189,7 +189,7 @@ impl Client {
     /// przechował. Pierwszy zostaje, a drugi dostaje nazwę jak przy konflikcie.
     fn separate_twins(&mut self, refused: Vec<String>) -> Result<()> {
         let live: HashMap<String, &String> = self.st.map.keys().map(|p| (p.to_lowercase(), p)).collect();
-        let dir = |p: &str| p.rfind('/').map_or(0, |i| i);
+        let dir = |p: &str| p.rfind('/').unwrap_or(0);
         let twins: Vec<String> = refused
             .into_iter()
             .filter(|p| live.get(&p.to_lowercase()).is_some_and(|t| *t != p && t[..dir(t)] == p[..dir(p)]))
