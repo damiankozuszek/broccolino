@@ -1,0 +1,99 @@
+//! Typy wspólne dla klienta i serwera oraz komunikaty protokołu.
+use serde::{Deserialize, Serialize};
+
+pub const PROTO: u32 = 1;
+pub type Hash = [u8; 32];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChunkRef {
+    pub hash: Hash,
+    pub len: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    File,
+    Dir,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Content {
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime: i64, // ns od epoki
+    pub chunks: Vec<ChunkRef>,
+}
+
+impl Content {
+    /// Ta sama treść; czas modyfikacji nie ma znaczenia.
+    pub fn same(&self, kind: Kind, chunks: &[ChunkRef]) -> bool {
+        self.kind == kind && self.chunks == chunks
+    }
+}
+
+/// Aktualny stan ścieżki na serwerze. `content == None` oznacza usunięcie.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    pub rev: u64,
+    pub content: Option<Content>,
+}
+
+/// Zmiana zgłaszana przez klienta. `base` to rewizja, na której klient pracował.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Op {
+    pub path: String,
+    pub base: u64,
+    pub content: Option<Content>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpResult {
+    Accepted(u64),
+    Conflict,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Req {
+    Hello { proto: u32, library: String, device: String },
+    /// Których z tych bloków serwer nie ma?
+    Have(Vec<Hash>),
+    /// Potwierdź przetworzenie wszystkich wysłanych dotąd bloków.
+    Barrier,
+    Get(Vec<Hash>),
+    Commit(Vec<Op>),
+    Changes { since: u64 },
+    Watch { since: u64 },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Resp {
+    Hello { library_id: [u8; 16], rev: u64 },
+    Have(Vec<bool>),
+    Done,
+    Committed { before: u64, after: u64, results: Vec<OpResult> },
+    Changes { items: Vec<Change>, more: bool },
+    Rev(u64),
+    Err(String),
+}
+
+/// Blok w postaci, w jakiej leży na dysku serwera i podróżuje siecią.
+#[derive(Clone, Debug)]
+pub struct Packed {
+    pub hash: Hash,
+    pub zstd: bool,
+    pub raw_len: u32,
+    pub data: Vec<u8>,
+}
+
+/// Katalog roboczy klienta w synchronizowanym folderze.
+pub const META_DIR: &str = ".homecloud";
+
+/// Ścieżki przychodzą z sieci, więc obie strony sprawdzają je przed użyciem.
+pub fn valid_path(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 4096
+        && !p.contains(['\\', '\0'])
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+        && !p.split('/').next().unwrap().eq_ignore_ascii_case(META_DIR)
+}

@@ -1,0 +1,203 @@
+//! Klient: wykrywa zmiany lokalne, wysyła je i nanosi zmiany z serwera.
+mod pull;
+mod push;
+mod scan;
+mod transfer;
+mod watch;
+
+use crate::proto::*;
+use crate::state::{Entry, State};
+use crate::util;
+use anyhow::{bail, Context, Result};
+use scan::Scope;
+use std::collections::BTreeSet;
+use std::fs::{File, Metadata};
+use std::path::{Path, PathBuf};
+use transfer::Net;
+
+/// Systemy, na których `Plik` i `plik` to ten sam plik.
+const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+
+#[derive(Clone)]
+pub struct Config {
+    pub server: String,
+    pub library: String,
+    pub device: String,
+    pub key: [u8; 32],
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct Stats {
+    pub uploaded_files: usize,
+    pub downloaded_files: usize,
+    pub deleted_local: usize,
+    pub deleted_remote: usize,
+    pub conflicts: usize,
+    /// Bajty treści faktycznie przesłane (po deduplikacji, przed kompresją).
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+}
+
+pub struct Client {
+    root: PathBuf,
+    cfg: Config,
+    st: State,
+    net: Net,
+    /// Ścieżki do ponownego sprawdzenia jeszcze w tym cyklu.
+    dirty: BTreeSet<String>,
+    /// Pliki, które właśnie się zmieniają albo są zablokowane; wracamy do nich później.
+    retry: BTreeSet<String>,
+    stats: Stats,
+    _lock: File,
+}
+
+fn state_path(root: &Path) -> PathBuf {
+    root.join(META_DIR).join("state.db")
+}
+
+/// Łączy folder z biblioteką na serwerze.
+pub fn init(root: &Path, cfg: &Config) -> Result<()> {
+    if state_path(root).exists() {
+        bail!("{} jest już połączony z serwerem", root.display());
+    }
+    transfer::connect(cfg)?; // błędny adres lub klucz ma wyjść teraz
+    std::fs::create_dir_all(root.join(META_DIR))?;
+    let st = State::open(&state_path(root))?;
+    st.set("server", cfg.server.as_bytes())?;
+    st.set("library", cfg.library.as_bytes())?;
+    st.set("device", cfg.device.as_bytes())?;
+    st.set("key", &cfg.key)
+}
+
+impl Client {
+    pub fn open(root: &Path) -> Result<Client> {
+        let p = state_path(root);
+        if !p.exists() {
+            bail!("{} nie jest połączony z serwerem; użyj najpierw `hc init`", root.display());
+        }
+        let root = std::path::absolute(root)?;
+        let lock = File::create(root.join(META_DIR).join("lock"))?;
+        lock.try_lock().ok().context("ten folder jest już synchronizowany przez inny proces")?;
+        let st = State::open(&p)?;
+        let get = |k: &str| st.get(k)?.with_context(|| format!("brak ustawienia {k}"));
+        let text = |k: &str| anyhow::Ok(String::from_utf8(get(k)?)?);
+        let cfg = Config {
+            server: text("server")?,
+            library: text("library")?,
+            device: text("device")?,
+            key: get("key")?.try_into().ok().context("uszkodzony klucz")?,
+        };
+        std::fs::create_dir_all(root.join(META_DIR).join("tmp"))?;
+        let net = Net::new(cfg.clone());
+        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), stats: Stats::default(), _lock: lock })
+    }
+
+    /// Pełna synchronizacja w obie strony.
+    pub fn sync(&mut self) -> Result<Stats> {
+        self.cycle(true, Scope::Full)
+    }
+
+    /// Ścieżki, których nie udało się teraz zsynchronizować.
+    pub fn pending(&self) -> Vec<&str> {
+        let s: BTreeSet<&str> = self.retry.iter().chain(self.st.deferred.keys()).map(String::as_str).collect();
+        s.into_iter().collect()
+    }
+
+    /// Bajty faktycznie przesłane siecią: (wysłane, odebrane).
+    pub fn wire_bytes(&self) -> (u64, u64) {
+        self.net.wire()
+    }
+
+    fn cycle(&mut self, mut pull: bool, mut scope: Scope) -> Result<Stats> {
+        self.stats = Stats::default();
+        self.check_server()?;
+        for _ in 0..10 {
+            if pull {
+                self.pull()?;
+            }
+            scope.add(std::mem::take(&mut self.dirty));
+            scope.add(std::mem::take(&mut self.retry));
+            let found = self.scan(&scope)?;
+            if !self.push(found)? {
+                if self.st.deferred.is_empty() {
+                    self.clear_tmp();
+                }
+                return Ok(self.stats);
+            }
+            // Ktoś nas wyprzedził: pobierz jego wersję i rozstrzygnij konflikt lokalnie.
+            pull = true;
+            scope = Scope::Paths(BTreeSet::new());
+        }
+        // Reszta drzewa jest zsynchronizowana; sporne ścieżki zgłaszamy jako oczekujące.
+        self.retry.append(&mut self.dirty);
+        Ok(self.stats)
+    }
+
+    /// Nie synchronizuj z serwerem, który stracił dane lub został podmieniony:
+    /// jego puste metadane mogłyby zostać uznane za prawdę.
+    fn check_server(&mut self) -> Result<()> {
+        let Some((id, rev)) = self.net.hello()? else { return Ok(()) };
+        match self.st.get("library_id")? {
+            None => self.st.set("library_id", &id)?,
+            Some(old) if old != id => bail!("to nie jest ta sama biblioteka, z którą folder był połączony (serwer założony od nowa?)"),
+            _ => {}
+        }
+        if rev < self.st.cursor {
+            bail!("serwer ma starsze dane niż ten folder (przywrócony z kopii?); wstrzymuję synchronizację");
+        }
+        Ok(())
+    }
+
+    fn clear_tmp(&self) {
+        if let Ok(d) = std::fs::read_dir(self.tmp_dir()) {
+            for e in d.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    fn tmp_dir(&self) -> PathBuf {
+        self.root.join(META_DIR).join("tmp")
+    }
+
+    fn abs(&self, p: &str) -> PathBuf {
+        let mut r = self.root.clone();
+        r.extend(p.split('/'));
+        r
+    }
+}
+
+/// Czy plik na dysku jest dokładnie tym, co ostatnio zsynchronizowano?
+fn is_clean(e: Option<&Entry>, m: &Metadata) -> bool {
+    e.is_some_and(|e| e.kind == Kind::File && m.is_file() && e.size == m.len() && e.mtime == util::mtime_ns(m))
+}
+
+/// Brak pliku to `None`; każdy inny błąd jest błędem, nie „usunięciem".
+fn lstat(p: &Path) -> std::io::Result<Option<Metadata>> {
+    use std::io::ErrorKind::*;
+    match std::fs::symlink_metadata(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_junk(name: &str) -> bool {
+    ["thumbs.db", "desktop.ini", ".ds_store"].iter().any(|j| name.eq_ignore_ascii_case(j))
+}
+
+/// Pliki systemowe i blokady pakietu Office nie są synchronizowane.
+fn ignored(name: &str) -> bool {
+    is_junk(name) || name.starts_with("~$") || name.eq_ignore_ascii_case(META_DIR)
+}
+
+/// Czy ścieżkę da się utworzyć na tym systemie?
+fn creatable(p: &str) -> bool {
+    !cfg!(windows)
+        || p.split('/').all(|c| {
+            let stem = c.split('.').next().unwrap().trim_end().to_ascii_uppercase();
+            let dev = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+            !dev && !c.ends_with(['.', ' ']) && !c.contains(|x: char| x < ' ' || "<>:\"|?*".contains(x))
+        })
+}

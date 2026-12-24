@@ -1,0 +1,129 @@
+use super::*;
+use notify::event::ModifyKind;
+use notify::{EventKind, RecursiveMode, Watcher};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+enum Event {
+    Local(String),
+    Remote(u64),
+    Rescan,
+}
+
+/// Cisza po ostatnim zdarzeniu, po której ruszamy, oraz maksymalne oczekiwanie.
+const QUIET: Duration = Duration::from_millis(100);
+const MAX_WAIT: Duration = Duration::from_secs(1);
+/// Zdarzenia systemu plików bywają gubione, więc co jakiś czas sprawdzamy wszystko.
+const FULL_SCAN: Duration = Duration::from_secs(600);
+
+/// Osobne połączenie, którym serwer natychmiast zgłasza nowe rewizje.
+fn listen(cfg: Config, tx: Sender<Event>) {
+    loop {
+        let r = (|| -> Result<()> {
+            let (mut c, _, _) = transfer::connect(&cfg)?;
+            c.msg(&Req::Watch { since: 0 })?;
+            c.flush()?;
+            loop {
+                if let Resp::Rev(r) = c.resp()? {
+                    tx.send(Event::Remote(r))?;
+                }
+            }
+        })();
+        if r.is_err_and(|e| e.is::<std::sync::mpsc::SendError<Event>>()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+impl Client {
+    /// Synchronizuje na bieżąco. `report` dostaje wynik każdego cyklu; false kończy pracę.
+    pub fn watch(&mut self, mut report: impl FnMut(Result<Stats>, &[&str]) -> bool) -> Result<()> {
+        let (tx, rx) = channel();
+        let (root, ltx) = (self.root.clone(), tx.clone());
+        let mut w = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+            let Ok(e) = e else {
+                let _ = ltx.send(Event::Rescan);
+                return;
+            };
+            if e.need_rescan() {
+                let _ = ltx.send(Event::Rescan);
+            }
+            if matches!(e.kind, EventKind::Access(_)) {
+                return;
+            }
+            let content = matches!(e.kind, EventKind::Modify(k) if !matches!(k, ModifyKind::Name(_)));
+            for p in e.paths {
+                let Ok(rel) = p.strip_prefix(&root) else { continue };
+                let parts: Option<Vec<&str>> = rel.iter().map(|c| c.to_str()).collect();
+                let Some(parts) = parts.filter(|v| !v.is_empty() && !v[0].eq_ignore_ascii_case(META_DIR)) else { continue };
+                // Zmiana wewnątrz katalogu zgłasza też sam katalog; to nic nie wnosi.
+                if content && p.is_dir() {
+                    continue;
+                }
+                let _ = ltx.send(Event::Local(parts.join("/")));
+            }
+        })?;
+        w.watch(&self.root, RecursiveMode::Recursive)?;
+        let cfg = self.cfg.clone();
+        std::thread::spawn(move || listen(cfg, tx));
+
+        let (mut full, mut pull, mut paths) = (true, true, BTreeSet::new());
+        let (mut last_full, mut backoff) = (Instant::now(), Duration::from_secs(1));
+        loop {
+            if full || pull || !paths.is_empty() {
+                let scope = if full { Scope::Full } else { Scope::Paths(paths.clone()) };
+                let r = self.cycle(pull, scope);
+                let failed = r.is_err();
+                if !report(r, &self.pending()) {
+                    return Ok(());
+                }
+                if failed {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    (full, pull) = (true, true);
+                    continue;
+                }
+                backoff = Duration::from_secs(1);
+                if full {
+                    last_full = Instant::now();
+                }
+                (full, pull) = (false, false);
+                paths.clear();
+            }
+
+            let wait = match (self.retry.is_empty(), self.st.deferred.is_empty()) {
+                (false, _) => Duration::from_secs(2),
+                (_, false) => Duration::from_secs(10),
+                _ => FULL_SCAN.saturating_sub(last_full.elapsed()),
+            };
+            let mut first = match rx.recv_timeout(wait) {
+                Ok(e) => Some(e),
+                Err(RecvTimeoutError::Timeout) => {
+                    pull = !self.st.deferred.is_empty();
+                    paths = self.retry.clone();
+                    full = last_full.elapsed() >= FULL_SCAN;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let start = Instant::now();
+            while let Some(e) = first {
+                let mut now = false;
+                match e {
+                    Event::Local(p) => {
+                        paths.insert(p);
+                    }
+                    Event::Remote(r) if r > self.st.cursor => (pull, now) = (true, true),
+                    Event::Remote(_) => now = paths.is_empty(),
+                    Event::Rescan => full = true,
+                }
+                // Na zmianę z serwera nie czekamy: jest już kompletna.
+                if (now && paths.is_empty()) || start.elapsed() > MAX_WAIT {
+                    break;
+                }
+                first = rx.recv_timeout(QUIET).ok();
+            }
+        }
+    }
+}

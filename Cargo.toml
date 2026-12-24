@@ -1,0 +1,43 @@
+[package]
+name = "homecloud"
+version = "0.1.0"
+edition = "2021"
+description = "Szybki silnik synchronizacji plików"
+
+[lib]
+name = "homecloud"
+
+[[bin]]
+name = "hc-server"
+path = "src/bin/server.rs"
+
+[[bin]]
+name = "hc"
+path = "src/bin/client.rs"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+fastcdc = "3"
+getrandom = "0.2"
+notify = "6"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+rayon = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+snow = "0.9"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

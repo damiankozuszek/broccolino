@@ -1,0 +1,4 @@
+# Projekt leży na dysku SeaDrive: artefakty kompilacji (setki MB) trzymamy poza nim.
+# Na innym komputerze zmień ścieżkę albo usuń ten plik.
+[build]
+target-dir = "C:/Users/user/homecloud-target"

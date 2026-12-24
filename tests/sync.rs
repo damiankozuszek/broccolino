@@ -1,0 +1,332 @@
+use homecloud::client::{init, Client, Config};
+use homecloud::server::Server;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+struct Env {
+    dir: TempDir,
+    addr: String,
+    key: [u8; 32],
+}
+
+impl Env {
+    fn new() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Server::bind(&dir.path().join("server"), "127.0.0.1:0").unwrap();
+        let (addr, key) = (s.addr().to_string(), s.key());
+        std::thread::spawn(move || s.run());
+        Env { dir, addr, key }
+    }
+    fn root(&self, n: &str) -> PathBuf {
+        self.dir.path().join(n)
+    }
+    fn client(&self, n: &str) -> (Client, PathBuf) {
+        let root = self.root(n);
+        fs::create_dir_all(&root).unwrap();
+        let cfg = Config { server: self.addr.clone(), library: "test".into(), device: n.into(), key: self.key };
+        init(&root, &cfg).unwrap();
+        (Client::open(&root).unwrap(), root)
+    }
+}
+
+/// Ścieżka -> treść (None dla katalogu).
+fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    fn go(root: &Path, d: &Path, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
+        for e in fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+            if rel == ".homecloud" {
+                continue;
+            }
+            if p.is_dir() {
+                out.insert(rel, None);
+                go(root, &p, out);
+            } else {
+                out.insert(rel, Some(fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    go(root, root, &mut out);
+    out
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        let mut v = vec![0; n];
+        blake3::Hasher::new().update(&self.next(1 << 40).to_le_bytes()).finalize_xof().fill(&mut v);
+        v
+    }
+}
+
+#[test]
+fn roundtrip_delta_and_rename() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    let mut big = Rng(1).bytes(30 << 20);
+    fs::create_dir_all(ra.join("zdjęcia/2026")).unwrap();
+    fs::create_dir(ra.join("pusty")).unwrap();
+    fs::write(ra.join("zdjęcia/2026/duży.bin"), &big).unwrap();
+    fs::write(ra.join("notatka.txt"), "żółć").unwrap();
+    fs::write(ra.join("zero"), "").unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert_eq!(tree(&ra), tree(&rb));
+    let mt = |r: &Path| fs::metadata(r.join("notatka.txt")).unwrap().modified().unwrap();
+    assert_eq!(mt(&ra), mt(&rb));
+    assert_eq!(a.sync().unwrap(), Default::default());
+    assert_eq!(b.sync().unwrap(), Default::default());
+
+    // Wstawka w środku dużego pliku przesyła tylko okolicę zmiany.
+    big.splice(15 << 20..15 << 20, *b"wstawka");
+    fs::write(ra.join("zdjęcia/2026/duży.bin"), &big).unwrap();
+    let up = a.sync().unwrap();
+    let down = b.sync().unwrap();
+    assert!(up.bytes_up > 0 && up.bytes_up <= 12 << 20, "{up:?}");
+    assert_eq!(up.bytes_up, down.bytes_down);
+    assert_eq!(tree(&ra), tree(&rb));
+
+    // Zmiana nazwy katalogu nie przesyła żadnej treści.
+    fs::rename(ra.join("zdjęcia"), ra.join("foto")).unwrap();
+    let up = a.sync().unwrap();
+    let down = b.sync().unwrap();
+    assert_eq!((up.bytes_up, down.bytes_down), (0, 0));
+    assert_eq!(tree(&ra), tree(&rb));
+    assert!(!rb.join("zdjęcia").exists());
+}
+
+#[test]
+fn case_only_rename() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    fs::create_dir(ra.join("Dir")).unwrap();
+    fs::write(ra.join("Dir/Plik.txt"), "x").unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    fs::rename(ra.join("Dir/Plik.txt"), ra.join("Dir/plik.txt")).unwrap();
+    fs::rename(ra.join("Dir"), ra.join("dir")).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    let want: Vec<_> = ["dir", "dir/plik.txt"].map(String::from).into();
+    assert_eq!(tree(&ra).into_keys().collect::<Vec<_>>(), want);
+    assert_eq!(tree(&rb).into_keys().collect::<Vec<_>>(), want);
+    assert_eq!(b.sync().unwrap(), Default::default());
+}
+
+#[test]
+fn conflicts_keep_both_versions() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    fs::write(ra.join("f.txt"), "baza").unwrap();
+    fs::write(ra.join("g.txt"), "baza").unwrap();
+    // identyczne pliki istniejące po obu stronach nie są konfliktem
+    fs::write(rb.join("g.txt"), "baza").unwrap();
+    a.sync().unwrap();
+    let s = b.sync().unwrap();
+    assert_eq!((s.conflicts, s.downloaded_files), (0, 1));
+
+    fs::write(ra.join("f.txt"), "wersja A").unwrap();
+    fs::write(rb.join("f.txt"), "wersja B!").unwrap();
+    fs::remove_file(ra.join("g.txt")).unwrap();
+    fs::write(rb.join("g.txt"), "edytowane").unwrap();
+    a.sync().unwrap();
+    assert_eq!(b.sync().unwrap().conflicts, 1);
+    a.sync().unwrap();
+    let t = tree(&ra);
+    assert_eq!(t, tree(&rb));
+    assert_eq!(t["f.txt"].as_deref(), Some(&b"wersja A"[..]));
+    assert_eq!(t["g.txt"].as_deref(), Some(&b"edytowane"[..]), "edycja wygrywa z usunięciem");
+    assert_eq!(t.len(), 3);
+    assert!(t.iter().any(|(p, c)| p.contains("konflikt b") && c.as_deref() == Some(b"wersja B!")));
+}
+
+#[test]
+fn file_versus_directory() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    fs::write(ra.join("x"), "plik").unwrap();
+    fs::create_dir(rb.join("x")).unwrap();
+    fs::write(rb.join("x/w"), "w środku").unwrap();
+    for _ in 0..2 {
+        a.sync().unwrap();
+        b.sync().unwrap();
+    }
+    a.sync().unwrap();
+    let t = tree(&ra);
+    assert_eq!(t, tree(&rb));
+    assert!(t.values().any(|c| c.as_deref() == Some(b"plik")));
+    assert!(t.values().any(|c| c.as_deref() == Some("w środku".as_bytes())));
+}
+
+#[test]
+fn rejects_wrong_key_and_replaced_server() {
+    let e = Env::new();
+    let (mut a, ra) = e.client("a");
+    fs::write(ra.join("ważne"), "dane").unwrap();
+    a.sync().unwrap();
+    drop(a);
+    let bad = Config { server: e.addr.clone(), library: "test".into(), device: "z".into(), key: [7; 32] };
+    assert!(init(&e.root("z"), &bad).is_err());
+
+    // Folder podłączony do świeżego serwera ma odmówić pracy, a nie skasować pliki.
+    let e2 = Env::new();
+    let db = rusqlite::Connection::open(ra.join(".homecloud/state.db")).unwrap();
+    db.execute("UPDATE kv SET v=? WHERE k='server'", [e2.addr.as_bytes()]).unwrap();
+    db.execute("UPDATE kv SET v=? WHERE k='key'", [&e2.key[..]]).unwrap();
+    drop(db);
+    let mut a = Client::open(&ra).unwrap();
+    assert!(a.sync().unwrap_err().to_string().contains("nie jest ta sama biblioteka"));
+    assert!(ra.join("ważne").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_file_is_deferred_not_lost() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    fs::write(ra.join("f"), "1").unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    fs::write(ra.join("f"), "nowe").unwrap();
+    fs::write(ra.join("inny"), "2").unwrap();
+    a.sync().unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(1).open(rb.join("f")).unwrap();
+    b.sync().unwrap();
+    assert_eq!(b.pending(), ["f"]);
+    assert!(rb.join("inny").exists(), "jeden zablokowany plik nie wstrzymuje reszty");
+    drop(lock);
+    b.sync().unwrap();
+    assert!(b.pending().is_empty());
+    assert_eq!(tree(&ra), tree(&rb));
+}
+
+#[test]
+fn watch_propagates_quickly() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    std::thread::spawn(move || a.watch(|r, _| r.is_ok()));
+    std::thread::spawn(move || b.watch(|r, _| r.is_ok()));
+    std::thread::sleep(Duration::from_secs(1));
+    let wait = |what: &str| {
+        let t = Instant::now();
+        while tree(&ra) != tree(&rb) {
+            assert!(t.elapsed() < Duration::from_secs(15), "{what}: brak zbieżności");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!("{what}: {:?}", t.elapsed());
+    };
+    fs::create_dir_all(ra.join("p/q")).unwrap();
+    fs::write(ra.join("p/q/f"), "x").unwrap();
+    wait("nowy plik");
+    fs::write(rb.join("p/q/f"), "edycja z drugiej strony").unwrap();
+    wait("edycja");
+    fs::rename(ra.join("p"), ra.join("r")).unwrap();
+    wait("zmiana nazwy");
+    fs::remove_dir_all(rb.join("r")).unwrap();
+    wait("usunięcie");
+}
+
+/// Trzy urządzenia losowo zmieniają te same ścieżki. Na końcu muszą mieć
+/// identyczne drzewa, a żadna treść nie może zniknąć bez jawnej zmiany.
+fn chaos(seed: u64) {
+    let e = Env::new();
+    let mut c: Vec<_> = ["a", "b", "c"].iter().map(|n| e.client(n)).collect();
+    let mut r = Rng(seed * 7919 + 1);
+    let names = ["x", "y", "d", "D", "e.txt"];
+    // Wartości, które ktoś zapisał i których nikt świadomie nie nadpisał ani nie usunął.
+    let mut alive: Vec<Vec<u8>> = Vec::new();
+    let under = |p: &Path| -> Vec<Vec<u8>> {
+        if p.is_dir() { tree(p).into_values().flatten().collect() } else { fs::read(p).into_iter().collect() }
+    };
+    let mut serial = 0;
+    for step in 0..60 {
+        let i = r.next(3);
+        let root = c[i].1.clone();
+        let mut p = root.clone();
+        for _ in 0..=r.next(3) {
+            p.push(names[r.next(names.len())]);
+        }
+        match r.next(10) {
+            0..=4 => {
+                if p.is_dir() || fs::create_dir_all(p.parent().unwrap()).is_err() {
+                    continue;
+                }
+                let old = fs::read(&p).ok();
+                serial += 1;
+                let mut data = format!("{seed}-{serial}").into_bytes();
+                if r.next(8) == 0 {
+                    data.extend(r.bytes(700_000));
+                }
+                alive.retain(|x| Some(x) != old.as_ref());
+                alive.push(data.clone());
+                fs::write(&p, data).unwrap();
+            }
+            5 => drop(fs::create_dir_all(&p)),
+            6 | 7 => {
+                let gone = under(&p);
+                alive.retain(|x| !gone.contains(x));
+                let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+            }
+            _ => {
+                let to = root.join(names[r.next(names.len())]);
+                if !to.exists() && !to.starts_with(&p) {
+                    let _ = fs::rename(&p, &to);
+                }
+            }
+        }
+        if step % 15 == 14 {
+            // Wszystkie naraz: commity ścigają się na serwerze.
+            std::thread::scope(|s| {
+                for (x, _) in &mut c {
+                    s.spawn(move || x.sync().unwrap_or_else(|e| panic!("seed {seed}, krok {step}: {e:#}")));
+                }
+            });
+        } else if r.next(4) == 0 {
+            let k = r.next(3);
+            c[k].0.sync().unwrap_or_else(|e| panic!("seed {seed}, krok {step}: {e:#}"));
+        }
+    }
+    for _ in 0..4 {
+        for (x, _) in &mut c {
+            x.sync().unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+        }
+    }
+    let t = tree(&c[0].1);
+    for (x, root) in &mut c {
+        assert_eq!(x.pending(), Vec::<&str>::new(), "seed {seed}");
+        assert!(tree(root) == t, "seed {seed}: drzewa się różnią\n{:?}\n{:?}", t.keys(), tree(root).keys());
+        assert_eq!(x.sync().unwrap(), Default::default(), "seed {seed}: brak stabilizacji");
+    }
+    let all: Vec<_> = t.into_values().flatten().collect();
+    for x in &alive {
+        assert!(all.contains(x), "seed {seed}: zginęła treść {:?}", String::from_utf8_lossy(&x[..x.len().min(20)]));
+    }
+}
+
+#[test]
+fn chaos_a() {
+    (1..=25).for_each(chaos);
+}
+#[test]
+fn chaos_b() {
+    (101..=125).for_each(chaos);
+}
+
+/// Szerszy przebieg na żądanie: HC_SEED=1000 cargo test chaos_many -- --ignored
+#[test]
+#[ignore]
+fn chaos_many() {
+    let from: u64 = std::env::var("HC_SEED").map_or(1000, |s| s.parse().unwrap());
+    (from..from + 100).for_each(chaos);
+}

@@ -1,0 +1,142 @@
+use super::*;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::ops::Bound::*;
+
+pub enum Scope {
+    Full,
+    Paths(BTreeSet<String>),
+}
+
+impl Scope {
+    pub fn add(&mut self, p: BTreeSet<String>) {
+        if let Scope::Paths(s) = self {
+            s.extend(p);
+        }
+    }
+    fn covers(&self, p: &str) -> bool {
+        match self {
+            Scope::Full => true,
+            Scope::Paths(s) => s.contains(p),
+        }
+    }
+    fn reaches_into(&self, p: &str) -> bool {
+        match self {
+            Scope::Full => true,
+            Scope::Paths(s) => s.range(format!("{p}/")..format!("{p}0")).next().is_some(),
+        }
+    }
+}
+
+pub struct Found {
+    pub path: String,
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+#[derive(Default)]
+pub struct Scan {
+    pub changed: Vec<Found>,
+    pub deleted: Vec<String>,
+    dirs: Vec<(String, bool)>,
+    unreadable: Vec<String>,
+}
+
+impl Client {
+    /// Porównuje dysk ze stanem. Schodzi od korzenia, więc nazwy mają zawsze
+    /// prawdziwą wielkość liter; przy `Paths` odwiedza tylko potrzebne katalogi.
+    pub(super) fn scan(&mut self, scope: &Scope) -> Result<Scan> {
+        let mut out = Scan::default();
+        if matches!(scope, Scope::Paths(s) if s.is_empty()) {
+            return Ok(out);
+        }
+        if !state_path(&self.root).exists() {
+            bail!("folder {} jest niedostępny", self.root.display());
+        }
+        let mut frontier = vec![(String::new(), matches!(scope, Scope::Full))];
+        while !frontier.is_empty() {
+            let this = (&self.st, &self.root);
+            let parts: Vec<Scan> = frontier.par_iter().map(|(d, all)| list(this, d, *all, scope)).collect();
+            frontier.clear();
+            for p in parts {
+                out.changed.extend(p.changed);
+                out.deleted.extend(p.deleted);
+                frontier.extend(p.dirs);
+                self.retry.extend(p.unreadable);
+            }
+        }
+        out.changed.sort_by(|a, b| a.path.cmp(&b.path));
+        out.deleted.sort();
+        Ok(out)
+    }
+}
+
+fn list((st, root): (&State, &PathBuf), dir: &str, all: bool, scope: &Scope) -> Scan {
+    let mut out = Scan::default();
+    let mut abs = root.clone();
+    if !dir.is_empty() {
+        abs.extend(dir.split('/'));
+    }
+    let join = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
+    // Nazwa -> czy to plik. Potrzebne do wykrycia tego, co zniknęło.
+    let mut seen: HashMap<String, bool> = HashMap::new();
+    let listing = std::fs::read_dir(&abs).and_then(|d| d.collect::<Result<Vec<_>, _>>());
+    let Ok(listing) = listing else {
+        // Nieczytelny katalog nie oznacza, że jego zawartość usunięto.
+        out.unreadable.push(dir.to_string());
+        return out;
+    };
+    for e in listing {
+        let Ok(name) = e.file_name().into_string() else {
+            eprintln!("pomijam nazwę spoza Unicode: {}", e.path().display());
+            continue;
+        };
+        let path = join(&name);
+        if ignored(&name) || !valid_path(&path) {
+            continue;
+        }
+        let Ok(m) = e.metadata() else {
+            seen.insert(name, false);
+            out.unreadable.push(path);
+            continue;
+        };
+        let known = st.map.get(&path);
+        if m.is_dir() {
+            let is_known = known.is_some_and(|k| k.kind == Kind::Dir);
+            let all = all || !is_known || scope.covers(&path);
+            if all || scope.reaches_into(&path) {
+                out.dirs.push((path.clone(), all));
+            }
+            if !is_known {
+                out.changed.push(Found { path, kind: Kind::Dir, size: 0, mtime: 0 });
+            }
+        } else if m.is_file() && !is_clean(known, &m) {
+            out.changed.push(Found { path, kind: Kind::File, size: m.len(), mtime: util::mtime_ns(&m) });
+        }
+        // Dowiązania nie są synchronizowane, ale też nie znaczą „usunięto".
+        seen.insert(name, m.is_file());
+    }
+    let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let mut from = Excluded(prefix.clone());
+    while let Some((p, _)) = st.map.range((from, Unbounded)).next() {
+        let Some(rest) = p.strip_prefix(&prefix) else { break };
+        let (name, nested) = match rest.split_once('/') {
+            Some((n, _)) => (n, true),
+            None => (rest, false),
+        };
+        if !nested {
+            if !seen.contains_key(name) {
+                out.deleted.push(p.clone());
+            }
+            from = Excluded(p.clone());
+            continue;
+        }
+        let end = format!("{prefix}{name}0");
+        if seen.get(name).copied().unwrap_or(true) {
+            out.deleted.extend(st.map.range(format!("{prefix}{name}/")..end.clone()).map(|(p, _)| p.clone()));
+        }
+        from = Included(end);
+    }
+    out
+}
