@@ -6,7 +6,7 @@ bins, sim, rtt, mbit = pathlib.Path(sys.argv[1]), sys.argv[2], float(sys.argv[3]
 exe = ".exe" if os.name == "nt" else ""
 port = random.randrange(20000, 40000)
 REAL, SIM = f"127.0.0.1:{port}", f"127.0.0.1:{port + 1}"
-tmp = pathlib.Path(tempfile.mkdtemp(prefix="hcwan"))
+tmp = pathlib.Path(tempfile.mkdtemp(prefix="brocwan"))
 procs = []
 
 
@@ -18,31 +18,31 @@ def spawn(*a, wait=True):
     return p
 
 
-def hc(*a):
+def broc(*a):
     t = time.perf_counter()
-    r = subprocess.run([bins / f"hc{exe}", *map(str, a)], capture_output=True, text=True, encoding="utf-8")
+    r = subprocess.run([bins / f"broc{exe}", *map(str, a)], capture_output=True, text=True, encoding="utf-8")
     if r.returncode:
-        sys.exit(f"hc {a}: {r.stderr}")
+        sys.exit(f"broc {a}: {r.stderr}")
     return time.perf_counter() - t
 
 
 def both(name, mb=0):
     ideal = mb * 8 / mbit
-    up, down = hc("sync", a), hc("sync", b)
+    up, down = broc("sync", a), broc("sync", b)
     print(f"{name:34}{up:8.2f} s{down:8.2f} s    samo łącze: {ideal:5.2f} s", flush=True)
 
 
 try:
-    spawn(bins / f"hc-server{exe}", "--data", tmp / "srv", "--listen", REAL)
+    spawn(bins / f"broc-server{exe}", "--data", tmp / "srv", "--listen", REAL)
     spawn(sim, SIM, REAL, rtt, mbit)
     a, b = tmp / "a", tmp / "b"
     for d in (a, b):
         d.mkdir()
-        hc("init", d, "--server", SIM, "--library", "x", "--key-file", tmp / "srv" / "key.txt")
+        broc("init", d, "--server", SIM, "--library", "x", "--key-file", tmp / "srv" / "key.txt")
     rnd = random.Random(5)
     print(f"RTT {rtt:g} ms, {mbit:g} Mb/s{'':14}wysłanie   odbiór")
     (a / "start").write_text("x")
-    hc("sync", a), hc("sync", b)
+    broc("sync", a), broc("sync", b)
     both("bez zmian")
     (a / "jeden.txt").write_bytes(rnd.randbytes(3000))
     both("jeden mały plik")
@@ -60,7 +60,7 @@ try:
     both("zmiana nazwy folderu")
 
     for d in (a, b):
-        spawn(bins / f"hc{exe}", "watch", d, wait=False)
+        spawn(bins / f"broc{exe}", "watch", d, wait=False)
     time.sleep(3)
     ts = []
     for i in range(6):

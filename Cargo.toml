@@ -1,18 +1,18 @@
 [package]
-name = "homecloud"
+name = "broccolino"
 version = "0.1.0"
 edition = "2021"
 description = "Szybki silnik synchronizacji plików"
 
 [lib]
-name = "homecloud"
+name = "broccolino"
 
 [[bin]]
-name = "hc-server"
+name = "broc-server"
 path = "src/bin/server.rs"
 
 [[bin]]
-name = "hc"
+name = "broc"
 path = "src/bin/client.rs"
 
 [dependencies]

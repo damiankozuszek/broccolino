@@ -1,6 +1,6 @@
-# Home Cloud
+# Broccolino
 
-Silnik synchronizacji plików: serwer (`hc-server`) i klient (`hc`). Priorytety: nie zgubić danych, a potem szybkość.
+Silnik synchronizacji plików: serwer (`broc-server`) i klient (`broc`). Priorytety: nie zgubić danych, a potem szybkość.
 
 **Stan: wczesna wersja. Nie używaj jej jeszcze jako jedynej kopii ważnych plików.**
 
@@ -8,29 +8,29 @@ Silnik synchronizacji plików: serwer (`hc-server`) i klient (`hc`). Priorytety:
 
 ```powershell
 cargo build --release
-hc-server --data D:\homecloud
-hc init C:\Pliki --server 192.168.1.10:7420 --library dom --key-file key.txt
-hc watch C:\Pliki
+broc-server --data D:\broccolino
+broc init C:\Pliki --server 192.168.1.10:7420 --library dom --key-file key.txt
+broc watch C:\Pliki
 ```
 
 `key.txt` powstaje w katalogu danych serwera przy pierwszym starcie; skopiuj go na urządzenia. Kto ma klucz, ma pełny dostęp.
-`hc sync FOLDER` synchronizuje raz. Binaria trafiają do katalogu z `.cargo/config.toml`.
+`broc sync FOLDER` synchronizuje raz. Binaria trafiają do katalogu z `.cargo/config.toml`.
 
 ## Wersje i kosz
 
 ```powershell
-hc versions C:\Pliki\raport.docx
-hc restore C:\Pliki\raport.docx --version 123
-hc trash C:\Pliki
-hc restore C:\Pliki\Umowy
-hc empty-trash C:\Pliki
+broc versions C:\Pliki\raport.docx
+broc restore C:\Pliki\raport.docx --version 123
+broc trash C:\Pliki
+broc restore C:\Pliki\Umowy
+broc empty-trash C:\Pliki
 ```
 
-- Usunięte pliki i zastąpione wersje są trzymane po 30 dni. Zmiana: `hc-server --keep-deleted 90 --keep-versions 14`.
-- Polecenia działają obok trwającego `hc watch`. Przywrócone pliki trafiają na wszystkie urządzenia.
+- Usunięte pliki i zastąpione wersje są trzymane po 30 dni. Zmiana: `broc-server --keep-deleted 90 --keep-versions 14`.
+- Polecenia działają obok trwającego `broc watch`. Przywrócone pliki trafiają na wszystkie urządzenia.
 - Przywrócenie starszej wersji nie kasuje obecnej: ona też zostaje w historii.
 - Zmiana nazwy lub przeniesienie nie trafia do kosza, a historia idzie za plikiem.
-- `hc restore FOLDER` przywraca wszystko, co jest w koszu pod tą ścieżką. Pustych folderów kosz nie pamięta.
+- `broc restore FOLDER` przywraca wszystko, co jest w koszu pod tą ścieżką. Pustych folderów kosz nie pamięta.
 - Kosz jest wspólny dla całej biblioteki; opróżnia go każdy, kto ma klucz.
 
 Serwer zwalnia miejsce godzinę po starcie i potem raz na dobę (`--clean-now`: od razu). Paczka jest przepisywana,
@@ -82,10 +82,10 @@ Zmiana samego czasu modyfikacji nie jest przesyłana.
 ```powershell
 cargo test
 cargo test chaos_many -- --ignored
-python tools/bench.py C:\Users\user\homecloud-target\release
+python tools/bench.py C:\Users\user\broccolino-target\release
 ```
 
-`HC_TRACE=1` przed `hc sync` wypisuje czas każdego etapu.
+`BROC_TRACE=1` przed `broc sync` wypisuje czas każdego etapu.
 
 Uwaga na NTFS: kilka wątków przenoszących pliki do **tego samego** folderu działa ok. 36 razy wolniej niż wątki
 z osobnymi folderami. Dlatego operacje na wielu plikach idą przez `util::par_by_dir`.
@@ -94,7 +94,7 @@ Pomiar przez symulowany internet (RTT 30 ms, 100 Mb/s; bez strat pakietów i roz
 
 ```powershell
 cargo build --release --examples --bins
-python tools/bench_wan.py C:\Users\user\homecloud-target\release C:\Users\user\homecloud-target\release\examples\netsim.exe 30 100
+python tools/bench_wan.py C:\Users\user\broccolino-target\release C:\Users\user\broccolino-target\release\examples\netsim.exe 30 100
 ```
 
 Testy `chaos` losowo zmieniają pliki na trzech urządzeniach i sprawdzają, że drzewa się zeszły i żadna treść nie zginęła.

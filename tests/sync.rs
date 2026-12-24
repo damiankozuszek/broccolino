@@ -1,6 +1,6 @@
-use homecloud::client::{init, Client, Config};
-use homecloud::client::remote::Remote;
-use homecloud::server::{Keep, Server};
+use broccolino::client::{init, Client, Config};
+use broccolino::client::remote::Remote;
+use broccolino::server::{Keep, Server};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
         for e in items.flatten() {
             let p = e.path();
             let rel = p.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
-            if rel == ".homecloud" {
+            if rel == ".broccolino" {
                 continue;
             }
             if p.is_dir() {
@@ -164,7 +164,7 @@ fn upload_stops_cleanly_when_server_dies() {
     });
     drop(a);
     let set = |addr: &str| {
-        let db = rusqlite::Connection::open(ra.join(".homecloud/state.db")).unwrap();
+        let db = rusqlite::Connection::open(ra.join(".broccolino/state.db")).unwrap();
         db.execute("UPDATE kv SET v=? WHERE k='server'", [addr.as_bytes()]).unwrap();
     };
     set(&proxy);
@@ -255,7 +255,7 @@ fn rejects_wrong_key_and_replaced_server() {
 
     // Folder podłączony do świeżego serwera ma odmówić pracy, a nie skasować pliki.
     let e2 = Env::new();
-    let db = rusqlite::Connection::open(ra.join(".homecloud/state.db")).unwrap();
+    let db = rusqlite::Connection::open(ra.join(".broccolino/state.db")).unwrap();
     db.execute("UPDATE kv SET v=? WHERE k='server'", [e2.addr.as_bytes()]).unwrap();
     db.execute("UPDATE kv SET v=? WHERE k='key'", [&e2.key[..]]).unwrap();
     drop(db);
@@ -485,10 +485,10 @@ fn chaos_b() {
     (101..=125).for_each(chaos);
 }
 
-/// Szerszy przebieg na żądanie: HC_SEED=1000 cargo test chaos_many -- --ignored
+/// Szerszy przebieg na żądanie: BROC_SEED=1000 cargo test chaos_many -- --ignored
 #[test]
 #[ignore]
 fn chaos_many() {
-    let from: u64 = std::env::var("HC_SEED").map_or(1000, |s| s.parse().unwrap());
+    let from: u64 = std::env::var("BROC_SEED").map_or(1000, |s| s.parse().unwrap());
     (from..from + 100).for_each(chaos);
 }

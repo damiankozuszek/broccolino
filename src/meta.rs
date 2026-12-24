@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(c("D", 0, dir()), Conflict, "istnieje już d");
         let (items, more) = m.changes(lib, 4).unwrap();
         assert_eq!((items.len(), more), (2, false));
-        for bad in ["../x", "a\\b", "/x", "", "a//b", ".homecloud/x", ".HomeCloud"] {
+        for bad in ["../x", "a\\b", "/x", "", "a//b", ".broccolino/x", ".Broccolino"] {
             assert!(m.commit(lib, "t", &[Op { path: bad.into(), base: 0, content: dir() }]).is_err(), "{bad}");
         }
     }

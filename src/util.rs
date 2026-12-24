@@ -153,11 +153,11 @@ pub fn par_by_dir<T: Sync, R: Send>(items: &[T], path: impl Fn(&T) -> &str, f: i
     out.into_iter().map(|x| x.1).collect()
 }
 
-/// Z ustawionym HC_TRACE wypisuje czas od poprzedniego etapu.
+/// Z ustawionym BROC_TRACE wypisuje czas od poprzedniego etapu.
 pub fn trace(stage: &str) {
     use std::sync::{LazyLock, Mutex};
     static LAST: LazyLock<Option<Mutex<std::time::Instant>>> =
-        LazyLock::new(|| std::env::var_os("HC_TRACE").map(|_| Mutex::new(std::time::Instant::now())));
+        LazyLock::new(|| std::env::var_os("BROC_TRACE").map(|_| Mutex::new(std::time::Instant::now())));
     if let Some(l) = &*LAST {
         let mut l = l.lock().unwrap();
         eprintln!("{:8.1} ms  {stage}", l.elapsed().as_secs_f64() * 1e3);

@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use homecloud::client::{init, remote::Remote, Client, Config, Stats};
-use homecloud::proto::Version;
+use broccolino::client::{init, remote::Remote, Client, Config, Stats};
+use broccolino::proto::Version;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Klient Home Cloud
+/// Klient Broccolino
 #[derive(Parser)]
 struct Args {
     #[command(subcommand)]
@@ -107,8 +107,8 @@ fn main() -> Result<()> {
                 .or_else(|| std::env::var("HOSTNAME").ok())
                 .unwrap_or_else(|| "urządzenie".into());
             let device = device.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
-            init(&folder, &Config { server, library, device, key: homecloud::util::parse_key(&key)? })?;
-            println!("Połączono. Teraz: hc sync lub hc watch");
+            init(&folder, &Config { server, library, device, key: broccolino::util::parse_key(&key)? })?;
+            println!("Połączono. Teraz: broc sync lub broc watch");
         }
         Cmd::Sync { folder } => {
             let mut c = Client::open(&folder)?;
@@ -142,7 +142,7 @@ fn main() -> Result<()> {
             }
             match items.len() {
                 0 => println!("Serwer nie ma żadnej wersji tego pliku."),
-                _ => println!("Starsze wersje są trzymane {} dni. Przywracanie: hc restore PLIK --version NUMER", keep / 86400),
+                _ => println!("Starsze wersje są trzymane {} dni. Przywracanie: broc restore PLIK --version NUMER", keep / 86400),
             }
         }
         Cmd::Trash { folder, all } => {

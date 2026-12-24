@@ -118,7 +118,7 @@ pub struct Packed {
 }
 
 /// Katalog roboczy klienta w synchronizowanym folderze.
-pub const META_DIR: &str = ".homecloud";
+pub const META_DIR: &str = ".broccolino";
 
 /// Ścieżki przychodzą z sieci, więc obie strony sprawdzają je przed użyciem.
 pub fn valid_path(p: &str) -> bool {

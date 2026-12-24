@@ -13,16 +13,16 @@ ADDR = "127.0.0.1:7499"
 
 
 def server(d):
-    p = subprocess.Popen([bins / f"hc-server{exe}", "--data", d / "srv", "--listen", ADDR], stdout=subprocess.PIPE)
+    p = subprocess.Popen([bins / f"broc-server{exe}", "--data", d / "srv", "--listen", ADDR], stdout=subprocess.PIPE)
     p.stdout.readline()
     return p
 
 
-def hc(*a):
+def broc(*a):
     t = time.perf_counter()
-    r = subprocess.run([bins / f"hc{exe}", *map(str, a)], capture_output=True, text=True, encoding="utf-8")
+    r = subprocess.run([bins / f"broc{exe}", *map(str, a)], capture_output=True, text=True, encoding="utf-8")
     if r.returncode:
-        sys.exit(f"hc {a}: {r.stderr}")
+        sys.exit(f"broc {a}: {r.stderr}")
     return time.perf_counter() - t, r.stdout.strip().splitlines()[0]
 
 
@@ -32,19 +32,19 @@ def row(name, t, mb=None, files=None):
 
 
 def same(a, b):
-    names = lambda r: sorted(p.relative_to(r) for p in r.rglob("*") if p.is_file() and ".homecloud" not in p.parts)
+    names = lambda r: sorted(p.relative_to(r) for p in r.rglob("*") if p.is_file() and ".broccolino" not in p.parts)
     n = names(a)
     assert n == names(b), "różne listy plików"
     assert all(filecmp.cmp(a / x, b / x, shallow=False) for x in n), "różna treść"
 
 
-tmp = pathlib.Path(tempfile.mkdtemp(prefix="hcbench"))
+tmp = pathlib.Path(tempfile.mkdtemp(prefix="brocbench"))
 srv = server(tmp)
 try:
     a, b = tmp / "a", tmp / "b"
     for d in (a, b):
         d.mkdir()
-        hc("init", d, "--server", ADDR, "--library", "bench", "--key-file", tmp / "srv" / "key.txt")
+        broc("init", d, "--server", ADDR, "--library", "bench", "--key-file", tmp / "srv" / "key.txt")
     rnd = random.Random(1)
 
     n = 10000
@@ -55,41 +55,41 @@ try:
     t = time.perf_counter()
     shutil.copytree(a / "male", tmp / "kopia")
     row("10 000 małych: zwykła kopia lokalna", time.perf_counter() - t, files=n)
-    row("10 000 małych: wysyłanie", hc("sync", a)[0], files=n)
-    row("10 000 małych: pobieranie", hc("sync", b)[0], files=n)
-    row("nic się nie zmieniło", min(hc("sync", a)[0] for _ in range(3)))
+    row("10 000 małych: wysyłanie", broc("sync", a)[0], files=n)
+    row("10 000 małych: pobieranie", broc("sync", b)[0], files=n)
+    row("nic się nie zmieniło", min(broc("sync", a)[0] for _ in range(3)))
 
     big = a / "duzy.bin"
     with open(big, "wb") as f:
         for _ in range(big_mb // 16):
             f.write(rnd.randbytes(16 << 20))
-    row(f"{big_mb} MB w jednym pliku: wysyłanie", hc("sync", a)[0], mb=big_mb)
-    row(f"{big_mb} MB w jednym pliku: pobieranie", hc("sync", b)[0], mb=big_mb)
+    row(f"{big_mb} MB w jednym pliku: wysyłanie", broc("sync", a)[0], mb=big_mb)
+    row(f"{big_mb} MB w jednym pliku: pobieranie", broc("sync", b)[0], mb=big_mb)
 
     with open(big, "r+b") as f:
         f.seek(big_mb << 19)
         f.write(b"zmiana w srodku")
-    t, out = hc("sync", a)
+    t, out = broc("sync", a)
     row("zmiana 15 bajtów w dużym: wysyłanie", t)
     print("   ", out)
-    row("zmiana 15 bajtów w dużym: pobieranie", hc("sync", b)[0])
+    row("zmiana 15 bajtów w dużym: pobieranie", broc("sync", b)[0])
 
     (a / "male").rename(a / "przeniesione")
-    t, out = hc("sync", a)
+    t, out = broc("sync", a)
     row("zmiana nazwy folderu z 10 000 plików: wysłanie", t)
     print("   ", out)
-    row("zmiana nazwy folderu z 10 000 plików: odbiór", hc("sync", b)[0])
-    row("zmiana nazwy pliku %d MB: wysłanie" % big_mb, (big.rename(a / "inny.bin"), hc("sync", a)[0])[1])
-    row("zmiana nazwy pliku %d MB: odbiór" % big_mb, hc("sync", b)[0])
+    row("zmiana nazwy folderu z 10 000 plików: odbiór", broc("sync", b)[0])
+    row("zmiana nazwy pliku %d MB: wysłanie" % big_mb, (big.rename(a / "inny.bin"), broc("sync", a)[0])[1])
+    row("zmiana nazwy pliku %d MB: odbiór" % big_mb, broc("sync", b)[0])
 
     (a / "plaski").mkdir()
     for i in range(3000):
         (a / "plaski" / f"{i}.dat").write_bytes(rnd.randbytes(5000))
-    row("3 000 plików w jednym folderze: wysyłanie", hc("sync", a)[0], files=3000)
-    row("3 000 plików w jednym folderze: pobieranie", hc("sync", b)[0], files=3000)
+    row("3 000 plików w jednym folderze: wysyłanie", broc("sync", a)[0], files=3000)
+    row("3 000 plików w jednym folderze: pobieranie", broc("sync", b)[0], files=3000)
     (a / "plaski").rename(a / "plaski2")
-    hc("sync", a)
-    row("zmiana nazwy tego folderu: odbiór", hc("sync", b)[0])
+    broc("sync", a)
+    row("zmiana nazwy tego folderu: odbiór", broc("sync", b)[0])
     same(a, b)
 
     # Zabijamy klienta i serwer w trakcie transferu, potem kończymy normalnie.
@@ -101,12 +101,12 @@ try:
             f.write(rnd.randbytes(16 << 20))
     for side in (a, b):
         for delay in (0.15, 0.3):
-            p = subprocess.Popen([bins / f"hc{exe}", "sync", side], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p = subprocess.Popen([bins / f"broc{exe}", "sync", side], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(delay)
             srv.kill(); srv.wait()
             p.kill(); p.wait()
             srv = server(tmp)
-        hc("sync", side)
+        broc("sync", side)
     same(a, b)
     print("Zabicie procesów w trakcie transferu: dane po obu stronach identyczne")
 finally:

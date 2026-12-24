@@ -97,7 +97,7 @@ impl Client {
     pub fn open(root: &Path) -> Result<Client> {
         let p = state_path(root);
         if !p.exists() {
-            bail!("{} nie jest połączony z serwerem; użyj najpierw `hc init`", root.display());
+            bail!("{} nie jest połączony z serwerem; użyj najpierw `broc init`", root.display());
         }
         let root = std::path::absolute(root)?;
         let lock = File::create(root.join(META_DIR).join("lock"))?;

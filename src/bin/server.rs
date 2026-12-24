@@ -1,9 +1,9 @@
 use clap::Parser;
-use homecloud::server::{Keep, Server};
+use broccolino::server::{Keep, Server};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Serwer Home Cloud
+/// Serwer Broccolino
 #[derive(Parser)]
 struct Args {
     /// Katalog danych serwera
