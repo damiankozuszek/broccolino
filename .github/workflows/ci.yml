@@ -31,7 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked
       - name: Szerszy przebieg losowy
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' || github.ref_type == 'tag'
         run: cargo test --release --locked --test sync chaos_many -- --ignored
       - run: cargo build --release --locked --bins
       - uses: actions/upload-artifact@v7

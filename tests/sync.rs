@@ -1,4 +1,4 @@
-use broccolino::client::{init, Client, Config};
+use broccolino::client::{init, Client, Config, Stats};
 use broccolino::client::remote::Remote;
 use broccolino::server::{Keep, Server};
 use std::collections::BTreeMap;
@@ -424,10 +424,40 @@ fn case_twins_are_separated() {
     assert!(rb.join("DOK/x").exists() && !rb.join("Dok").exists());
 }
 
+#[test]
+fn server_disk_error_is_reported() {
+    let e = Env::forgetful();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    // Katalog w miejscu następnych paczek: serwer nie może otworzyć nowego pliku.
+    let packs = e.root("server/packs");
+    let blocked: Vec<_> = (0..50).map(|i| packs.join(format!("{i:08}.pack"))).filter(|p| fs::create_dir(p).is_ok()).collect();
+    fs::write(ra.join("x"), Rng(5).bytes(30 << 20)).unwrap();
+    let err = format!("{:#}", a.sync().unwrap_err());
+    assert!(err.contains("błąd dysku serwera"), "{err}");
+    blocked.iter().for_each(|p| fs::remove_dir(p).unwrap());
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert!(tree(&ra) == tree(&rb));
+}
+
+/// Serwer, który zapomina po chwili, może skasować treść między listą zmian a jej pobraniem.
+/// Wtedy pojedyncza synchronizacja ma prawo się nie udać, ale następna musi.
+fn sync_with(c: &mut Client, forgetful: bool) -> Result<Stats, String> {
+    let mut tries = if forgetful { 5 } else { 1 };
+    loop {
+        tries -= 1;
+        match c.sync() {
+            Err(e) if tries > 0 && format!("{e:#}").contains("brak bloku na serwerze") => {}
+            r => return r.map_err(|e| format!("{e:#}")),
+        }
+    }
+}
+
 /// Trzy urządzenia losowo zmieniają te same ścieżki. Na końcu muszą mieć
 /// identyczne drzewa, a żadna treść nie może zniknąć bez jawnej zmiany.
 fn chaos(seed: u64) {
-    let e = if seed.is_multiple_of(2) { Env::forgetful() } else { Env::new() };
+    let forgetful = seed.is_multiple_of(2);
+    let e = if forgetful { Env::forgetful() } else { Env::new() };
     let mut c: Vec<_> = ["a", "b", "c"].iter().map(|n| e.client(n)).collect();
     let mut r = Rng(seed * 7919 + 1);
     let names = ["x", "y", "d", "D", "e.txt"];
@@ -476,17 +506,17 @@ fn chaos(seed: u64) {
             // Wszystkie naraz: commity ścigają się na serwerze.
             std::thread::scope(|s| {
                 for (x, _) in &mut c {
-                    s.spawn(move || x.sync().unwrap_or_else(|e| panic!("seed {seed}, krok {step}: {e:#}")));
+                    s.spawn(move || sync_with(x, forgetful).unwrap_or_else(|e| panic!("seed {seed}, krok {step}: {e}")));
                 }
             });
         } else if r.next(4) == 0 {
             let k = r.next(3);
-            c[k].0.sync().unwrap_or_else(|e| panic!("seed {seed}, krok {step}: {e:#}"));
+            sync_with(&mut c[k].0, forgetful).unwrap_or_else(|e| panic!("seed {seed}, krok {step}: {e}"));
         }
     }
     for _ in 0..4 {
         for (x, _) in &mut c {
-            x.sync().unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+            sync_with(x, forgetful).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         }
     }
     let t = tree(&c[0].1);

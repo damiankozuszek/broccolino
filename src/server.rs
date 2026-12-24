@@ -3,7 +3,7 @@ use crate::net::{Conn, Frame};
 use crate::proto::*;
 use crate::store::{Store, PACK_SIZE};
 use crate::{chunk, util};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -140,6 +140,12 @@ impl Server {
     }
 }
 
+/// Odróżnia błąd dysku serwera (np. brak miejsca) od zerwanego połączenia: ten pierwszy
+/// musi trafić do dziennika i do klienta.
+fn disk<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| if e.is::<std::io::Error>() { anyhow!("błąd dysku serwera: {e:#}") } else { e })
+}
+
 impl Shared {
     /// Zapomina przeterminowane wersje i zwalnia miejsce po blokach, których nikt nie używa.
     fn clean(&self) -> Result<()> {
@@ -165,7 +171,7 @@ impl Shared {
         let r = self.session(&mut c, hello);
         if let Err(e) = &r {
             if e.downcast_ref::<std::io::Error>().is_none() {
-                let _ = c.msg(&Resp::Err(format!("{e:#}"))).and_then(|_| c.flush());
+                let _ = c.finish(&Resp::Err(format!("{e:#}")));
             }
         }
         r
@@ -208,7 +214,7 @@ impl Shared {
                 Req::Barrier => c.msg(&Resp::Done)?,
                 Req::Get(h) => {
                     for h in &h {
-                        c.chunk(&self.store.get(h)?)?;
+                        c.chunk(&disk(self.store.get(h))?)?;
                     }
                 }
                 Req::Changes { since } => self.send_changes(c, self.meta.changes(s.lib, since)?)?,
@@ -249,7 +255,7 @@ impl Shared {
         }
         c.msg(&Resp::Changes { items, more, inline: small.len() as u32 })?;
         for h in &small {
-            c.chunk(&self.store.get(h)?)?;
+            c.chunk(&disk(self.store.get(h))?)?;
         }
         Ok(())
     }
@@ -257,7 +263,7 @@ impl Shared {
     fn receive(&self, p: Packed) -> Result<()> {
         // Weryfikujemy przed zapisem: pod danym hashem nigdy nie leży zła treść.
         chunk::verify(&p)?;
-        self.store.put(&p)
+        disk(self.store.put(&p))
     }
 
     /// Przywrócenie to zwykła zmiana: trafia do historii i na wszystkie urządzenia.
@@ -298,7 +304,7 @@ impl Shared {
             }
         }
         // Najpierw dane na dysk, dopiero potem metadane, które na nie wskazują.
-        self.store.sync()?;
+        disk(self.store.sync())?;
         let r = self.meta.commit(lib, device, ops)?;
         if r.after > r.before {
             let mut g = self.revs.lock().unwrap();

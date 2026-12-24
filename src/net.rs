@@ -161,6 +161,19 @@ impl Conn {
         })
     }
 
+    /// Wysyła ostatni komunikat i kończy połączenie. Zamknięcie gniazda z nieodczytanymi
+    /// danymi skasowałoby komunikat w drodze, więc najpierw przez chwilę je odbieramy.
+    pub fn finish(mut self, m: &Resp) -> Result<()> {
+        self.msg(m)?;
+        self.flush()?;
+        self.wr.shutdown(std::net::Shutdown::Write)?;
+        self.set_read_timeout(Duration::from_secs(1))?;
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let mut b = vec![0; 1 << 16];
+        while std::time::Instant::now() < end && self.rd.read(&mut b)? > 0 {}
+        Ok(())
+    }
+
     pub fn set_read_timeout(&self, d: Duration) -> Result<()> {
         Ok(self.wr.set_read_timeout(Some(d))?)
     }
