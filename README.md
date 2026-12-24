@@ -6,10 +6,17 @@ Silnik synchronizacji plików: serwer (`broc-server`) i klient (`broc`). Prioryt
 
 ## Instalacja serwera
 
-Potrzebny jest Docker z Compose. W pustym katalogu na serwerze:
+Potrzebny jest Docker z Compose. Repozytorium i obraz są prywatne, więc serwer musi się raz zalogować. Hasłem jest
+[token GitHuba](https://github.com/settings/tokens/new?scopes=read:packages&description=broccolino-serwer) (classic)
+z samym uprawnieniem `read:packages`:
 
 ```bash
-curl -LO https://raw.githubusercontent.com/damiankozuszek/broccolino/main/compose.yaml
+docker login ghcr.io -u damiankozuszek
+```
+
+Potem skopiuj [`compose.yaml`](compose.yaml) do pustego katalogu na serwerze i w nim uruchom:
+
+```bash
 docker compose up -d
 docker compose exec broccolino cat /data/key.txt
 ```
