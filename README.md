@@ -94,7 +94,7 @@ Po skoku zegara o ponad tydzień jedno czyszczenie historii jest pomijane.
 - Plik jest podmieniany atomowo, po sprawdzeniu hashy wszystkich bloków.
 - Nieczytelny katalog lub plik nigdy nie jest traktowany jako usunięty.
 - Klient odmawia pracy, gdy serwer ma starsze dane albo jest inną biblioteką.
-- Ścieżki nie mogą różnić się samą wielkością liter; każdy wpis leży w istniejącym katalogu.
+- Ścieżki nie mogą różnić się samą wielkością liter (na Linuksie druga dostaje nazwę jak przy konflikcie); każdy wpis leży w istniejącym katalogu.
 
 ### Czego nie synchronizuje
 

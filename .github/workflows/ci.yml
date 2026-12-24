@@ -8,6 +8,9 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 env:
   BROC_BUILD: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 
@@ -27,6 +30,9 @@ jobs:
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked
+      - name: Szerszy przebieg losowy
+        if: runner.os == 'Linux'
+        run: cargo test --release --locked --test sync chaos_many -- --ignored
       - run: cargo build --release --locked --bins
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'

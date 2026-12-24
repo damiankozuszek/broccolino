@@ -631,7 +631,7 @@ impl Client {
     }
 
     /// Zachowuje lokalną wersję pod nową nazwą, żeby zrobić miejsce wersji z serwera.
-    fn move_aside(&mut self, path: &str) -> Result<()> {
+    pub(super) fn move_aside(&mut self, path: &str) -> Result<()> {
         let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
         let (stem, ext) = match name.rsplit_once('.') {
             Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),

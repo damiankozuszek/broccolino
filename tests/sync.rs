@@ -399,6 +399,31 @@ fn space_is_reclaimed_and_forgotten_blocks_are_resent() {
     assert_eq!(tree(&ra).len(), 2);
 }
 
+/// Nazwy różniące się tylko wielkością liter: na Linuksie możliwe, na Windowsie nie.
+#[test]
+#[cfg(target_os = "linux")]
+fn case_twins_are_separated() {
+    let e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a"), e.client("b"));
+    fs::create_dir_all(ra.join("Dok")).unwrap();
+    fs::write(ra.join("Dok/x"), "duże").unwrap();
+    a.sync().unwrap();
+    fs::create_dir_all(rb.join("dok")).unwrap();
+    fs::write(rb.join("dok/x"), "małe").unwrap();
+    b.sync().unwrap();
+    a.sync().unwrap();
+    assert!(b.pending().is_empty());
+    let t = tree(&ra);
+    assert_eq!(t, tree(&rb));
+    assert_eq!(t["Dok/x"].as_deref(), Some("duże".as_bytes()));
+    assert!(t.iter().any(|(p, c)| p.starts_with("dok (konflikt b") && c.as_deref() == Some("małe".as_bytes())));
+    // Sama zmiana wielkości liter to zwykła zmiana nazwy.
+    fs::rename(ra.join("Dok"), ra.join("DOK")).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert!(rb.join("DOK/x").exists() && !rb.join("Dok").exists());
+}
+
 /// Trzy urządzenia losowo zmieniają te same ścieżki. Na końcu muszą mieć
 /// identyczne drzewa, a żadna treść nie może zniknąć bez jawnej zmiany.
 fn chaos(seed: u64) {

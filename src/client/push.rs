@@ -132,6 +132,7 @@ impl Client {
     fn commit(&mut self, r: Ready) -> Result<bool> {
         let Ready { ops, mut locals, mut up, inline, .. } = r;
         let mut conflict = false;
+        let mut refused = Vec::new();
         if !ops.is_empty() {
             let paths: Vec<(String, bool)> = ops.iter().map(|o| (o.path.clone(), o.content.is_none())).collect();
             let (before, after, results) = match self.net.call(&inline, &Req::Commit(ops))? {
@@ -165,6 +166,9 @@ impl Client {
                     }
                     OpResult::Conflict => {
                         conflict = true;
+                        if !deleted {
+                            refused.push(path.clone());
+                        }
                         self.dirty.insert(path);
                     }
                 }
@@ -175,7 +179,27 @@ impl Client {
         }
         self.st.apply(up)?;
         util::trace("wysyłanie: zapis stanu");
+        if !CASE_INSENSITIVE && !refused.is_empty() {
+            self.separate_twins(refused)?;
+        }
         Ok(conflict)
+    }
+
+    /// Linux pozwala mieć obok siebie `Plik` i `plik`, serwer nie, bo Windows by ich nie
+    /// przechował. Pierwszy zostaje, a drugi dostaje nazwę jak przy konflikcie.
+    fn separate_twins(&mut self, refused: Vec<String>) -> Result<()> {
+        let live: HashMap<String, &String> = self.st.map.keys().map(|p| (p.to_lowercase(), p)).collect();
+        let dir = |p: &str| p.rfind('/').map_or(0, |i| i);
+        let twins: Vec<String> = refused
+            .into_iter()
+            .filter(|p| live.get(&p.to_lowercase()).is_some_and(|t| *t != p && t[..dir(t)] == p[..dir(p)]))
+            .collect();
+        for p in twins {
+            if lstat(&self.abs(&p))?.is_some() {
+                self.move_aside(&p)?;
+            }
+        }
+        Ok(())
     }
 }
 
