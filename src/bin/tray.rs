@@ -1,0 +1,315 @@
+//! Synchronizacja w tle z ikoną przy zegarze (Windows). Foldery ustawia `broc autostart`.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("broc-tray działa tylko w Windows; na Linuksie użyj usługi systemd z README");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
+fn main() {
+    tray::main();
+}
+
+#[cfg(windows)]
+mod tray {
+    use broccolino::client::autostart::{folders, wide, window, WINDOW};
+    use broccolino::client::Client;
+    use broccolino::proto::META_DIR;
+    use std::io::Write;
+    use std::mem::{size_of, zeroed};
+    use std::path::{Path, PathBuf};
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::*;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    const ON_ICON: u32 = WM_APP + 1;
+    const REFRESH: u32 = WM_APP + 2;
+    const LOG_LIMIT: u64 = 1 << 20;
+    const QUIT: usize = 1;
+    const FOLDER: usize = 100;
+    const LOG: usize = 10_000;
+
+    #[derive(Clone, PartialEq)]
+    enum State {
+        Starting,
+        Fine(usize),
+        Trouble(String),
+    }
+
+    struct Folder {
+        root: PathBuf,
+        state: Mutex<State>,
+    }
+
+    static FOLDERS: OnceLock<Vec<Folder>> = OnceLock::new();
+    static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static HWND_: AtomicIsize = AtomicIsize::new(0);
+    static TASKBAR: AtomicU32 = AtomicU32::new(0);
+
+    fn all() -> &'static [Folder] {
+        FOLDERS.get().map_or(&[], |v| v)
+    }
+
+    fn log_path(root: &Path) -> PathBuf {
+        root.join(META_DIR).join("dziennik.txt")
+    }
+
+    fn log(root: &Path, text: &str) {
+        let p = log_path(root);
+        if p.metadata().is_ok_and(|m| m.len() > LOG_LIMIT) {
+            let _ = std::fs::rename(&p, p.with_file_name("dziennik-poprzedni.txt"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{}  {text}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+        }
+    }
+
+    impl Folder {
+        fn set(&self, s: State) {
+            let mut old = self.state.lock().unwrap();
+            if *old == s {
+                return;
+            }
+            match &s {
+                State::Trouble(e) => log(&self.root, e),
+                State::Fine(_) if !matches!(*old, State::Fine(_)) => log(&self.root, "synchronizacja działa"),
+                _ => {}
+            }
+            *old = s;
+            drop(old);
+            refresh();
+        }
+
+        fn run(&self) {
+            loop {
+                let mut before: Vec<String> = Vec::new();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Client::open(&self.root)?.watch(|r, pending| {
+                        match r {
+                            Ok(s) => {
+                                if let Some(t) = s.summary() {
+                                    log(&self.root, &t);
+                                }
+                                if s.conflicts > 0 {
+                                    NOTES.lock().unwrap().push(format!("Konflikt w {}: obie wersje pliku zostały zachowane.", self.root.display()));
+                                    refresh();
+                                }
+                                if pending != before {
+                                    pending.iter().for_each(|p| log(&self.root, &format!("oczekuje: {p}")));
+                                    before = pending.iter().map(|p| p.to_string()).collect();
+                                }
+                                self.set(State::Fine(pending.len()));
+                            }
+                            Err(e) => self.set(State::Trouble(format!("{e:#}"))),
+                        }
+                        true
+                    })
+                }));
+                self.set(State::Trouble(match r {
+                    Ok(Ok(())) => "synchronizacja została przerwana".into(),
+                    Ok(Err(e)) => format!("{e:#}"),
+                    Err(_) => "błąd wewnętrzny; synchronizacja zostanie wznowiona".into(),
+                }));
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
+
+        fn label(&self) -> String {
+            let s = match &*self.state.lock().unwrap() {
+                State::Starting => "sprawdzanie zmian…".into(),
+                State::Fine(0) => "aktualne".into(),
+                State::Fine(n) => format!("oczekujących plików: {n}"),
+                State::Trouble(e) => e.chars().take(90).collect(),
+            };
+            format!("{}  –  {s}", self.root.display())
+        }
+    }
+
+    fn refresh() {
+        let w = HWND_.load(Relaxed);
+        if w != 0 {
+            unsafe { PostMessageW(w as HWND, REFRESH, 0, 0) };
+        }
+    }
+
+    /// Brokuł narysowany z kół; kropka w rogu oznacza kłopot albo trwające sprawdzanie.
+    pub fn picture(size: usize, dot: Option<[u8; 3]>) -> Vec<u8> {
+        const SUB: usize = 4;
+        let shape = |x: f32, y: f32| -> Option<[u8; 3]> {
+            let hit = |cx: f32, cy: f32, r: f32| (x - cx).powi(2) + (y - cy).powi(2) <= r * r;
+            if let Some(c) = dot {
+                if hit(24.5, 24.5, 7.0) {
+                    return Some(c);
+                }
+            }
+            if hit(8.0, 11.0, 2.6) || hit(15.0, 6.0, 3.2) || hit(24.0, 11.0, 2.6) {
+                return Some([102, 187, 106]);
+            }
+            if hit(8.0, 13.0, 7.0) || hit(24.0, 13.0, 7.0) || hit(16.0, 8.5, 8.0) || hit(16.0, 16.0, 6.0) {
+                return Some([46, 125, 50]);
+            }
+            ((12.0..20.0).contains(&x) && (18.0..31.0).contains(&y)).then_some([174, 213, 129])
+        };
+        let mut out = Vec::with_capacity(size * size * 4);
+        for y in 0..size {
+            for x in 0..size {
+                let (mut sum, mut n) = ([0u32; 3], 0u32);
+                for i in 0..SUB * SUB {
+                    let at = |p: usize, s: usize| (p as f32 + (s as f32 + 0.5) / SUB as f32) * 32.0 / size as f32;
+                    if let Some(c) = shape(at(x, i % SUB), at(y, i / SUB)) {
+                        n += 1;
+                        (0..3).for_each(|k| sum[k] += c[k] as u32);
+                    }
+                }
+                let c = |k: usize| sum[k].checked_div(n).unwrap_or(0) as u8;
+                out.extend([c(2), c(1), c(0), (n * 255 / (SUB * SUB) as u32) as u8]);
+            }
+        }
+        out
+    }
+
+    /// Ikona w postaci zasobu Windows: nagłówek BMP, wiersze od dołu i pusta maska.
+    unsafe fn icon(dot: Option<[u8; 3]>) -> HICON {
+        let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 64) as usize;
+        let px = picture(size, dot);
+        let mut b = Vec::new();
+        for v in [40u32, size as u32, size as u32 * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+            b.extend(v.to_le_bytes());
+        }
+        px.chunks(size * 4).rev().for_each(|r| b.extend(r));
+        b.resize(b.len() + size.div_ceil(32) * 4 * size, 0);
+        CreateIconFromResourceEx(b.as_ptr(), b.len() as u32, 1, 0x30000, size as i32, size as i32, 0)
+    }
+
+    fn copy(to: &mut [u16], s: &str) {
+        let v: Vec<u16> = s.encode_utf16().take(to.len() - 1).collect();
+        to[..v.len()].copy_from_slice(&v);
+    }
+
+    unsafe fn update(w: HWND, action: NOTIFY_ICON_MESSAGE) {
+        let states: Vec<State> = all().iter().map(|f| f.state.lock().unwrap().clone()).collect();
+        let bad = states.iter().filter(|s| matches!(s, State::Trouble(_))).count();
+        let (dot, tip) = if bad > 0 {
+            (Some([229, 57, 53]), "Broccolino: problem z synchronizacją, kliknij".to_string())
+        } else if states.contains(&State::Starting) {
+            (Some([255, 179, 0]), "Broccolino: sprawdzanie zmian…".into())
+        } else {
+            let n: usize = states.iter().map(|s| if let State::Fine(n) = s { *n } else { 0 }).sum();
+            (None, if n > 0 { format!("Broccolino: oczekujących plików: {n}") } else { "Broccolino: wszystko aktualne".into() })
+        };
+        let mut d: NOTIFYICONDATAW = zeroed();
+        d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        (d.hWnd, d.uID, d.uFlags, d.uCallbackMessage) = (w, 1, NIF_MESSAGE | NIF_ICON | NIF_TIP, ON_ICON);
+        d.hIcon = icon(dot);
+        copy(&mut d.szTip, &tip);
+        if let Some(n) = NOTES.lock().unwrap().pop() {
+            d.uFlags |= NIF_INFO;
+            d.dwInfoFlags = NIIF_WARNING;
+            copy(&mut d.szInfoTitle, "Broccolino");
+            copy(&mut d.szInfo, &n);
+        }
+        if Shell_NotifyIconW(action, &d) == 0 && action == NIM_MODIFY {
+            // np. pasek zadań nie był jeszcze gotowy przy starcie systemu
+            Shell_NotifyIconW(NIM_ADD, &d);
+        }
+        DestroyIcon(d.hIcon);
+    }
+
+    unsafe fn menu(w: HWND) {
+        let m = CreatePopupMenu();
+        let add = |id: usize, text: &str| AppendMenuW(m, MF_STRING, id, wide(&text.replace('&', "&&")).as_ptr());
+        for (i, f) in all().iter().enumerate() {
+            add(FOLDER + i, &f.label());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        for (i, f) in all().iter().enumerate() {
+            add(LOG + i, &format!("Dziennik: {}", f.root.display()));
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        add(QUIT, "Zakończ synchronizację");
+        let mut p: POINT = zeroed();
+        GetCursorPos(&mut p);
+        SetForegroundWindow(w); // inaczej menu nie zniknie po kliknięciu obok
+        let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, w, null()) as usize;
+        PostMessageW(w, WM_NULL, 0, 0);
+        DestroyMenu(m);
+        let target = match id {
+            QUIT => {
+                DestroyWindow(w);
+                return;
+            }
+            LOG.. => all().get(id - LOG).map(|f| log_path(&f.root)),
+            FOLDER.. => all().get(id - FOLDER).map(|f| f.root.clone()),
+            _ => None,
+        };
+        if let Some(t) = target.as_deref().and_then(Path::to_str) {
+            ShellExecuteW(w, null(), wide(t).as_ptr(), null(), null(), SW_SHOWNORMAL);
+        }
+    }
+
+    unsafe extern "system" fn on_message(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            ON_ICON if [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(lp as u32)) => menu(w),
+            REFRESH => update(w, NIM_MODIFY),
+            WM_DESTROY => {
+                let mut d: NOTIFYICONDATAW = zeroed();
+                (d.cbSize, d.hWnd, d.uID) = (size_of::<NOTIFYICONDATAW>() as u32, w, 1);
+                Shell_NotifyIconW(NIM_DELETE, &d);
+                PostQuitMessage(0);
+            }
+            m if m == TASKBAR.load(Relaxed) && m != 0 => update(w, NIM_ADD), // Eksplorator uruchomił się ponownie
+            _ => return DefWindowProcW(w, msg, wp, lp),
+        }
+        0
+    }
+
+    pub fn main() {
+        let list = folders().unwrap_or_default();
+        if list.is_empty() || !window().is_null() {
+            return;
+        }
+        unsafe {
+            let class = wide(WINDOW);
+            let mut c: WNDCLASSW = zeroed();
+            c.lpfnWndProc = Some(on_message);
+            c.hInstance = GetModuleHandleW(null());
+            c.lpszClassName = class.as_ptr();
+            RegisterClassW(&c);
+            TASKBAR.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Relaxed);
+            let w = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), c.hInstance, null());
+            if w.is_null() {
+                return;
+            }
+            let _ = FOLDERS.set(list.into_iter().map(|root| Folder { root, state: Mutex::new(State::Starting) }).collect());
+            HWND_.store(w as isize, Relaxed);
+            update(w, NIM_ADD);
+            for f in all() {
+                std::thread::spawn(|| f.run());
+            }
+            let mut m: MSG = zeroed();
+            while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&m);
+            }
+        }
+        // Przerwanie w dowolnej chwili jest bezpieczne: następny start dokończy pracę.
+        std::process::exit(0);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn picture_has_shape_and_dot() {
+            let at = |p: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&p[(y * 32 + x) * 4..][..4]).unwrap();
+            let p = super::picture(32, None);
+            assert_eq!((p.len(), at(&p, 0, 0)[3], at(&p, 16, 16)), (4096, 0, [50, 125, 46, 255]));
+            assert_eq!(at(&super::picture(32, Some([1, 2, 3])), 24, 24), [3, 2, 1, 255]);
+        }
+    }
+}

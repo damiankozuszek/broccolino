@@ -68,6 +68,18 @@ pub fn random<const N: usize>() -> [u8; N] {
     b
 }
 
+/// Tworzy plik, który na Uniksie czyta tylko właściciel.
+pub fn write_private(p: &std::path::Path, b: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(p)?;
+    f.write_all(b)?;
+    f.sync_all()
+}
+
 pub fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

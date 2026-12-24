@@ -36,6 +36,13 @@ enum Cmd {
     Sync { folder: PathBuf },
     /// Synchronizuj na bieżąco
     Watch { folder: PathBuf },
+    /// Synchronizuj folder w tle, także po ponownym uruchomieniu komputera (bez folderu: pokaż listę)
+    Autostart {
+        folder: Option<PathBuf>,
+        /// Przestań synchronizować ten folder w tle
+        #[arg(long, requires = "folder")]
+        off: bool,
+    },
     /// Pokaż zapisane wersje pliku
     Versions { file: PathBuf },
     /// Pokaż usunięte pliki
@@ -87,12 +94,8 @@ fn show_trash(r: &Remote, items: &[Version], keep: u64, all: bool) {
 }
 
 fn show(s: &Stats, pending: &[&str]) {
-    if *s != Stats::default() {
-        let mb = |b: u64| b as f64 / 1e6;
-        println!(
-            "wysłano {} plików ({:.1} MB), pobrano {} ({:.1} MB), usunięto lokalnie {}, na serwerze {}, konflikty {}",
-            s.uploaded_files, mb(s.bytes_up), s.downloaded_files, mb(s.bytes_down), s.deleted_local, s.deleted_remote, s.conflicts
-        );
+    if let Some(t) = s.summary() {
+        println!("{t}");
     }
     for p in pending {
         println!("  oczekuje: {p}");
@@ -133,6 +136,22 @@ fn main() -> Result<()> {
                 true
             })?;
         }
+        #[cfg(windows)]
+        Cmd::Autostart { folder, off } => {
+            use broccolino::client::autostart;
+            if let Some(f) = &folder {
+                autostart::set(f, !off)?;
+            }
+            match autostart::folders()? {
+                v if v.is_empty() => println!("Żaden folder nie jest synchronizowany w tle."),
+                v => {
+                    println!("Synchronizowane w tle{}:", if autostart::window().is_null() { " (program jest teraz zatrzymany)" } else { "" });
+                    v.iter().for_each(|f| println!("  {}", f.display()));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        Cmd::Autostart { .. } => anyhow::bail!("na Linuksie użyj usługi systemd opisanej w README"),
         Cmd::Versions { file } => {
             let mut r = Remote::open(&file)?;
             let (items, keep) = r.versions()?;

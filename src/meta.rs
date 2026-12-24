@@ -28,6 +28,17 @@ fn backup(c: &Connection, p: &Path, version: i64) -> Result<()> {
     Ok(())
 }
 
+/// Zmiana pliku pokazywana w panelu.
+pub struct Recent {
+    pub path: String,
+    pub time: i64,
+    pub device: String,
+    /// `None` oznacza usunięcie.
+    pub size: Option<u64>,
+    /// Poprzednia nazwa, jeśli plik został przeniesiony.
+    pub from: Option<String>,
+}
+
 pub struct Committed {
     pub before: u64,
     pub after: u64,
@@ -87,8 +98,10 @@ impl Meta {
     /// Otwiera bibliotekę, tworząc ją przy pierwszym użyciu.
     pub fn library(&self, name: &str) -> Result<(i64, [u8; 16], u64)> {
         let c = self.0.lock().unwrap();
+        // Numer usuniętej biblioteki nie może wrócić: otwarte połączenie trafiłoby do cudzych plików.
         c.execute(
-            "INSERT OR IGNORE INTO libraries(name, uid, rev) VALUES(?, ?, 0)",
+            "INSERT OR IGNORE INTO libraries(id, name, uid, rev) VALUES(
+                MAX((SELECT COALESCE(MAX(id), 0) FROM libraries), (SELECT COALESCE(MAX(v), 0) FROM kv WHERE k='last_lib')) + 1, ?, ?, 0)",
             params![name, crate::util::random::<16>()],
         )?;
         Ok(c.query_row("SELECT id, uid, rev FROM libraries WHERE name=?", [name], |r| {
@@ -133,7 +146,8 @@ impl Meta {
         }
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
-        let before: u64 = tx.query_row("SELECT rev FROM libraries WHERE id=?", [lib], |r| r.get(0))?;
+        let before: Option<u64> = tx.query_row("SELECT rev FROM libraries WHERE id=?", [lib], |r| r.get(0)).optional()?;
+        let before = before.context("ta biblioteka została usunięta z serwera")?;
         let now = chrono::Utc::now().timestamp();
         let mut rev = before;
         let mut results = Vec::with_capacity(ops.len());
@@ -319,24 +333,144 @@ impl Meta {
         Ok(found.unwrap_or_else(|| path.into()))
     }
 
-    /// Trwale zapomina całą historię plików, które są w koszu.
+    /// Trwale zapomina całą historię plików, które są w koszu, także sprzed zmian nazwy.
     pub fn empty_trash(&self, lib: i64) -> Result<u64> {
         let paths: Vec<String> = self.trash(lib)?.into_iter().map(|v| v.path).collect();
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
         {
-            // Warunek powtórzony: ktoś mógł właśnie coś przywrócić.
-            let mut del = tx.prepare_cached(&format!(
-                // bez INDEXED BY każdy plik to przegląd całej historii: przy 10 000 plików serwer stał ponad minutę
-                "DELETE FROM history INDEXED BY history_path WHERE lib=?1 AND path=?2 AND {IS_FILE} AND NOT EXISTS(
-                    SELECT 1 FROM entries WHERE lib=?1 AND path=?2 AND {IS_FILE})"
+            // bez INDEXED BY każdy plik to przegląd całej historii: przy 10 000 plików serwer stał ponad minutę
+            let del = format!("DELETE FROM history INDEXED BY history_path WHERE lib=?1 AND path=?2 AND {IS_FILE}");
+            let mut here = tx.prepare_cached(&format!(
+                // Warunek powtórzony: ktoś mógł właśnie coś przywrócić.
+                "{del} AND NOT EXISTS(SELECT 1 FROM entries WHERE lib=?1 AND path=?2 AND {IS_FILE}) RETURNING src"
             ))?;
+            // Pod dawną nazwą może już być inny plik; jego wersje są nowsze niż `src`.
+            let mut earlier = tx.prepare_cached(&format!("{del} AND rev<=?3 AND until IS NOT NULL RETURNING src"))?;
+            let mut origin = tx.prepare_cached("SELECT path FROM history WHERE lib=? AND rev=?")?;
             for p in &paths {
-                del.execute(params![lib, p])?;
+                let mut srcs: Vec<u64> = here.query_map(params![lib, p], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                while let Some(src) = srcs.pop() {
+                    if src == 0 {
+                        continue;
+                    }
+                    let from: Option<String> = origin.query_row(params![lib, src], |r| r.get(0)).optional()?;
+                    if let Some(from) = from {
+                        for x in earlier.query_map(params![lib, from, src], |r| r.get(0))? {
+                            srcs.push(x?);
+                        }
+                    }
+                }
             }
         }
         tx.commit()?;
         Ok(paths.len() as u64)
+    }
+
+    /// Numer, nazwa i rewizja każdej biblioteki.
+    pub fn libraries(&self) -> Result<Vec<(i64, String, u64)>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare_cached("SELECT id, name, rev FROM libraries ORDER BY name")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Usuwa bibliotekę razem z historią. Nazwa musi się zgadzać, żeby pomyłka w numerze nic nie skasowała.
+    pub fn delete_library(&self, lib: i64, name: &str) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        if tx.execute("DELETE FROM libraries WHERE id=? AND name=?", params![lib, name])? == 0 {
+            bail!("nazwa biblioteki się nie zgadza");
+        }
+        tx.execute("DELETE FROM entries WHERE lib=?", [lib])?;
+        tx.execute("DELETE FROM history WHERE lib=?", [lib])?;
+        tx.execute("INSERT INTO kv VALUES('last_lib', ?1) ON CONFLICT(k) DO UPDATE SET v=MAX(v, ?1)", [lib])?;
+        Ok(tx.commit()?)
+    }
+
+    /// Liczba i rozmiar bieżących plików. Czyta osobnym połączeniem, bo przegląda całą bibliotekę.
+    pub fn totals(&self, lib: i64) -> Result<(u64, u64)> {
+        let c = Connection::open(&self.1)?;
+        let mut q = c.prepare(&format!("SELECT content FROM entries WHERE lib=? AND {IS_FILE}"))?;
+        let mut rows = q.query([lib])?;
+        let (mut files, mut bytes) = (0, 0);
+        while let Some(r) = rows.next()? {
+            files += 1;
+            bytes += postcard::from_bytes::<Content>(r.get_ref(0)?.as_blob()?)?.size;
+        }
+        Ok((files, bytes))
+    }
+
+    /// Bezpośrednia zawartość folderu (pusta ścieżka to cała biblioteka), bez przeglądania
+    /// podfolderów. `None`: nie ma takiego folderu.
+    pub fn list(&self, lib: i64, dir: &str) -> Result<Option<Vec<(String, Content)>>> {
+        if !dir.is_empty() && !self.content(lib, dir, None)?.is_some_and(|c| c.kind == Kind::Dir) {
+            return Ok(None);
+        }
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare_cached("SELECT path, content FROM entries WHERE lib=? AND path>=? AND content IS NOT NULL ORDER BY path LIMIT 1")?;
+        let inside = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let (mut out, mut from) = (Vec::new(), inside.clone());
+        loop {
+            let row: Option<(String, Vec<u8>)> = q.query_row(params![lib, from], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((path, blob)) = row else { break };
+            let Some(name) = path.strip_prefix(&inside) else { break };
+            from = match name.split_once('/') {
+                // Wnętrze podfolderu pomijamy jednym skokiem; '0' następuje zaraz po '/'.
+                Some((sub, _)) => format!("{inside}{sub}0"),
+                None => {
+                    out.push((name.to_string(), postcard::from_bytes(&blob)?));
+                    format!("{path}\0")
+                }
+            };
+        }
+        Ok(Some(out))
+    }
+
+    /// Bieżąca treść ścieżki albo jej wersja z historii.
+    pub fn content(&self, lib: i64, path: &str, rev: Option<u64>) -> Result<Option<Content>> {
+        if let Some(rev) = rev {
+            if !self.versions(lib, path)?.iter().any(|v| v.rev == rev) {
+                return Ok(None);
+            }
+        }
+        let c = self.0.lock().unwrap();
+        let blob: Option<Option<Vec<u8>>> = match rev {
+            None => c.prepare_cached("SELECT content FROM entries WHERE lib=? AND path=?")?.query_row(params![lib, path], |r| r.get(0)).optional()?,
+            Some(rev) => c.prepare_cached("SELECT content FROM history WHERE lib=? AND rev=?")?.query_row(params![lib, rev], |r| r.get(0)).optional()?,
+        };
+        Ok(blob.flatten().map(|b| postcard::from_bytes(&b)).transpose()?)
+    }
+
+    /// Ostatnie zmiany plików od najnowszej.
+    pub fn recent(&self, lib: i64, n: usize) -> Result<Vec<Recent>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare_cached(&format!(
+            "SELECT h.path, h.time, h.device, h.content, (SELECT path FROM history WHERE lib=h.lib AND rev=h.src)
+             FROM history h WHERE lib=?1 AND (content IS NULL OR {IS_FILE}) ORDER BY rev DESC LIMIT ?2"
+        ))?;
+        // Usunięcie, które jest połową zmiany nazwy, tylko by myliło.
+        let mut moved = c.prepare_cached("SELECT 1 FROM history INDEXED BY history_path WHERE lib=? AND path=? AND how=3 AND until=?")?;
+        let mut rows = q.query(params![lib, n as i64 * 2])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let blob: Option<Vec<u8>> = r.get(3)?;
+            let x = Recent {
+                path: r.get(0)?,
+                time: r.get(1)?,
+                device: r.get(2)?,
+                size: blob.map(|b| postcard::from_bytes::<Content>(&b)).transpose()?.map(|c| c.size),
+                from: r.get(4)?,
+            };
+            if x.size.is_none() && moved.exists(params![lib, x.path, x.time])? {
+                continue;
+            }
+            out.push(x);
+            if out.len() == n {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Zapomina wersje, których czas przechowywania minął. Zwraca ich liczbę.
@@ -467,6 +601,65 @@ mod tests {
         c("b", 8, dir());
         c("b", 9, None);
         assert_eq!(ops("b"), [("b".into(), Kind::File)]);
+    }
+
+    #[test]
+    fn emptied_trash_forgets_earlier_names() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Meta::open(&d.path().join("m.db")).unwrap();
+        let (lib, ..) = m.library("x").unwrap();
+        let op = |p: &str, base, content| Op { path: p.into(), base, content };
+        let c = |ops: &[Op]| assert!(m.commit(lib, "t", ops).unwrap().results.iter().all(|r| *r != Conflict));
+        c(&[op("a", 0, file(1))]); // 1
+        c(&[op("a", 1, file(2))]); // 2
+        c(&[op("a", 2, None), op("b", 0, file(2))]); // 3, 4
+        c(&[op("b", 4, None), op("c", 0, file(2))]); // 5, 6
+        c(&[op("a", 0, file(9))]); // 7: inny plik pod dawną nazwą
+        c(&[op("a", 7, file(8))]); // 8
+        c(&[op("z", 0, file(5))]); // 9
+        c(&[op("z", 9, None), op("y", 0, file(5))]); // 10, 11: przeniesiony, ale wciąż istnieje
+        assert_eq!(m.versions(lib, "c").unwrap().iter().map(|v| v.rev).collect::<Vec<_>>(), [6, 4, 2, 1]);
+        let r = m.recent(lib, 2).unwrap();
+        assert_eq!((r[0].path.as_str(), r[0].from.as_deref(), r[1].path.as_str()), ("y", Some("z"), "z"));
+        c(&[op("c", 6, None)]); // 12
+        assert_eq!(m.empty_trash(lib).unwrap(), 1);
+        assert_eq!(m.live_blocks().unwrap(), HashSet::from([[9; 32], [8; 32], [5; 32]]));
+        assert_eq!(m.versions(lib, "a").unwrap().iter().map(|v| v.rev).collect::<Vec<_>>(), [8, 7]);
+        assert_eq!(m.versions(lib, "y").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn listing_and_deleting_libraries() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Meta::open(&d.path().join("m.db")).unwrap();
+        let (one, ..) = m.library("jeden").unwrap();
+        let (two, uid, _) = m.library("dwa").unwrap();
+        let c = |lib, p: &str, base, content| m.commit(lib, "t", &[Op { path: p.into(), base, content }]);
+        // Nazwy sortujące się między "d" a "d/x" nie mogą ukryć ani powtórzyć folderu.
+        for (p, x) in [("d", dir()), ("d-1", file(1)), ("d.txt", file(1)), ("d0", file(1)), ("ż", dir())] {
+            c(two, p, 0, x).unwrap();
+        }
+        for i in 0..50 {
+            c(two, &format!("d/{i:02}"), 0, file(2)).unwrap();
+        }
+        c(two, "d/sub", 0, dir()).unwrap();
+        c(two, "d/sub/x", 0, file(3)).unwrap();
+        c(one, "a", 0, file(4)).unwrap();
+        let names = |p: &str| m.list(two, p).unwrap().map(|v| v.into_iter().map(|x| x.0).collect::<Vec<_>>());
+        assert_eq!(names("").unwrap(), ["d", "d-1", "d.txt", "d0", "ż"]);
+        assert_eq!(names("d").unwrap().len(), 51);
+        assert_eq!(names("d/sub").unwrap(), ["x"]);
+        assert_eq!(names("ż").unwrap().len(), 0);
+        assert!(names("d.txt").is_none() && names("brak").is_none());
+        assert_eq!(m.totals(two).unwrap(), (54, 54));
+
+        assert!(m.delete_library(two, "jeden").is_err());
+        m.delete_library(two, "dwa").unwrap();
+        assert_eq!(m.live_blocks().unwrap(), HashSet::from([[4; 32]]));
+        assert!(c(two, "n", 0, file(1)).is_err(), "otwarte połączenie nie wskrzesza biblioteki");
+        let (again, new_uid, rev) = m.library("dwa").unwrap();
+        assert!(again > two && new_uid != uid && rev == 0);
+        assert_eq!(m.libraries().unwrap().len(), 2);
     }
 
     #[test]

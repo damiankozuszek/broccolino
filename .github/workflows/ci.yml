@@ -43,6 +43,7 @@ jobs:
             target/release/broc-server
             target/release/broc.exe
             target/release/broc-server.exe
+            target/release/broc-tray.exe
 
   image:
     needs: test

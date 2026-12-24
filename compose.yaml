@@ -1,11 +1,13 @@
 services:
   broccolino:
-    image: ghcr.io/damiankozuszek/broccolino:0.1
+    image: ghcr.io/damiankozuszek/broccolino:0.2
     container_name: broccolino
     restart: unless-stopped
     init: true
     ports:
       - "7420:7420"
+      # Panel WWW
+      - "7421:7421"
     volumes:
       - ./data:/data
     # Ile dni trzymać usunięte pliki i poprzednie wersje

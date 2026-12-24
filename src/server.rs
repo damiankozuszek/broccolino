@@ -1,3 +1,5 @@
+mod web;
+
 use crate::meta::Meta;
 use crate::net::{Conn, Frame};
 use crate::proto::*;
@@ -7,7 +9,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +24,8 @@ struct Shared {
     keep: Keep,
     started: Instant,
     clean: Sender<()>,
+    /// Otwarte połączenia: biblioteka i nazwa urządzenia.
+    online: Mutex<HashMap<u64, (i64, String)>>,
     _lock: File,
 }
 
@@ -55,19 +60,13 @@ pub struct Server {
     listener: TcpListener,
     sh: Arc<Shared>,
     clean: Receiver<()>,
+    data: PathBuf,
 }
 
 /// Wczytuje klucz dostępu, a przy pierwszym uruchomieniu go tworzy.
 fn load_key(p: &Path) -> Result<[u8; 32]> {
     if !p.exists() {
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        use std::io::Write;
-        let mut f = o.open(p)?;
-        f.write_all(util::to_hex(&util::random::<32>()).as_bytes())?;
-        f.sync_all()?;
+        util::write_private(p, util::to_hex(&util::random::<32>()).as_bytes())?;
     }
     util::parse_key(&std::fs::read_to_string(p)?)
 }
@@ -87,10 +86,11 @@ impl Server {
             keep,
             started: Instant::now(),
             clean: tx,
+            online: Mutex::default(),
             _lock: lock,
         };
         let listener = TcpListener::bind(addr).with_context(|| format!("nie można nasłuchiwać na {addr}"))?;
-        Ok(Server { listener, sh: Arc::new(sh), clean })
+        Ok(Server { listener, sh: Arc::new(sh), clean, data: data.into() })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -104,6 +104,15 @@ impl Server {
     /// Zleca czyszczenie od razu po starcie.
     pub fn clean_now(&self) {
         let _ = self.sh.clean.send(());
+    }
+
+    /// Uruchamia panel WWW pod podanym adresem.
+    pub fn web(&self, addr: &str) -> Result<SocketAddr> {
+        let http = tiny_http::Server::http(addr).map_err(|e| anyhow!("panel nie może nasłuchiwać na {addr}: {e}"))?;
+        let at = http.server_addr().to_ip().context("nieobsługiwany adres")?;
+        let panel = Arc::new(web::Panel::new(self.sh.clone(), &self.data));
+        std::thread::spawn(move || panel.run(http));
+        Ok(at)
     }
 
     pub fn run(self) -> Result<()> {
@@ -168,7 +177,11 @@ impl Shared {
 
     fn serve(&self, s: TcpStream) -> Result<()> {
         let (mut c, hello) = Conn::server(s, &self.key, |r| self.greet(r))?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Relaxed);
+        self.online.lock().unwrap().insert(id, (hello.lib, hello.device.clone()));
         let r = self.session(&mut c, hello);
+        self.online.lock().unwrap().remove(&id);
         if let Err(e) = &r {
             if e.downcast_ref::<std::io::Error>().is_none() {
                 let _ = c.finish(&Resp::Err(format!("{e:#}")));
@@ -229,7 +242,7 @@ impl Shared {
                 }
                 Req::Trash => c.msg(&Resp::Versions { items: self.meta.trash(s.lib)?, keep_secs: self.keep.deleted.as_secs() })?,
                 Req::Restore { path, rev } => {
-                    let n = self.restore(&s, &self.meta.resolve(s.lib, &path)?, rev)?;
+                    let n = self.restore(s.lib, &s.device, &self.meta.resolve(s.lib, &path)?, rev)?;
                     c.msg(&Resp::Count(n))?;
                 }
                 Req::EmptyTrash => {
@@ -267,12 +280,12 @@ impl Shared {
     }
 
     /// Przywrócenie to zwykła zmiana: trafia do historii i na wszystkie urządzenia.
-    fn restore(&self, s: &Session, path: &str, rev: Option<u64>) -> Result<u64> {
-        let ops = self.meta.restore_ops(s.lib, path, rev)?;
+    fn restore(&self, lib: i64, device: &str, path: &str, rev: Option<u64>) -> Result<u64> {
+        let ops = self.meta.restore_ops(lib, path, rev)?;
         if ops.is_empty() {
             return Ok(0);
         }
-        match self.commit(s.lib, &s.device, &ops)? {
+        match self.commit(lib, device, &ops)? {
             Resp::Committed { results, .. } => {
                 let done = |(o, r): &(&Op, &OpResult)| matches!(r, OpResult::Accepted(_)) && o.content.as_ref().unwrap().kind == Kind::File;
                 if results.iter().all(|r| *r == OpResult::Conflict) {

@@ -14,6 +14,9 @@ struct Args {
     data: Option<PathBuf>,
     #[arg(long, default_value = "0.0.0.0:7420")]
     listen: String,
+    /// Adres panelu WWW, np. 0.0.0.0:7421 (domyślnie wyłączony)
+    #[arg(long)]
+    web: Option<String>,
     /// Ile dni trzymać usunięte pliki w koszu
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=36500))]
     keep_deleted: u32,
@@ -43,5 +46,8 @@ fn main() -> Result<()> {
     }
     println!("Broccolino {} działa na {}", broccolino::VERSION, s.addr());
     println!("Klucz dostępu dla klientów: {}", data.join("key.txt").display());
+    if let Some(w) = &a.web {
+        println!("Panel WWW: http://{}", s.web(w)?);
+    }
     s.run()
 }

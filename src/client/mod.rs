@@ -1,4 +1,6 @@
 //! Klient: wykrywa zmiany lokalne, wysyła je i nanosi zmiany z serwera.
+#[cfg(windows)]
+pub mod autostart;
 mod pull;
 mod push;
 pub mod remote;
@@ -39,6 +41,20 @@ pub struct Stats {
     pub bytes_down: u64,
     /// Bajty lokalnych plików przeczytane, żeby ustalić, co wysłać.
     pub bytes_read: u64,
+}
+
+impl Stats {
+    /// Opis dla użytkownika; `None`, gdy nic się nie zmieniło.
+    pub fn summary(&self) -> Option<String> {
+        if *self == Stats::default() {
+            return None;
+        }
+        let mb = |b: u64| b as f64 / 1e6;
+        Some(format!(
+            "wysłano {} plików ({:.1} MB), pobrano {} ({:.1} MB), usunięto lokalnie {}, na serwerze {}, konflikty {}",
+            self.uploaded_files, mb(self.bytes_up), self.downloaded_files, mb(self.bytes_down), self.deleted_local, self.deleted_remote, self.conflicts
+        ))
+    }
 }
 
 pub struct Client {

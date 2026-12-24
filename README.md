@@ -25,10 +25,23 @@ Ostatnie polecenie pokazuje klucz dostępu. Zapisz go na swoim urządzeniu w pli
 w bezpiecznym miejscu. Kto ma klucz, ma dostęp do wszystkich plików.
 
 - **Aktualizacja:** `docker compose pull && docker compose up -d`
-- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.1.1`, i ponownie `docker compose up -d`.
+- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.2.0`, i ponownie `docker compose up -d`.
 - **Dane** leżą w `./data`. Inne miejsce ustawia się w `volumes`.
 - **Zapora:** porty otwarte przez Dockera omijają `ufw`. Żeby słuchać tylko w jednej sieci, wpisz w `ports`
   np. `"192.168.1.10:7420:7420"`.
+
+### Panel WWW
+
+Panel działa pod adresem `http://ADRES_SERWERA:7421`. Przy pierwszym wejściu ustawia się hasło, potwierdzając je kluczem
+dostępu. Panel pokazuje biblioteki, pliki, ostatnie zmiany i połączone urządzenia. Pozwala pobierać pliki, przywracać
+wersje, zarządzać koszem i usuwać biblioteki. Nie służy do wysyłania plików.
+
+- Port 7421 nie szyfruje ruchu, więc hasło jest widoczne w sieci. Nie wystawiaj go do internetu. Do dostępu spoza domu użyj
+  VPN albo proxy z HTTPS, które przekazuje nagłówek `X-Forwarded-Proto`.
+- Zapomniane hasło ustawia się ponownie przyciskiem „Nie pamiętam hasła” i kluczem dostępu.
+- Po restarcie serwera trzeba zalogować się ponownie. Panel wyłącza usunięcie portu 7421 z `ports`.
+- Przed usunięciem biblioteki wyłącz jej synchronizację na urządzeniach. Inaczej łączący się klient założy na serwerze
+  nową, pustą bibliotekę o tej nazwie i zgłosi błąd; jego pliki zostają na miejscu.
 
 ### Kolejność aktualizacji
 
@@ -44,6 +57,33 @@ Program `broc` dla Windows i Linuksa jest w [wydaniach](https://github.com/damia
 ```powershell
 broc init C:\Pliki --server 192.168.1.10:7420 --library dom --key-file key.txt
 broc watch C:\Pliki
+```
+
+### Synchronizacja w tle
+
+Windows, polecenie z folderu, w którym programy mają zostać na stałe:
+
+```powershell
+broc autostart C:\Pliki
+```
+
+Folder synchronizuje się odtąd bez otwartego okna, także po ponownym zalogowaniu. Ikona przy zegarze pokazuje stan: żółta kropka
+to sprawdzanie zmian, czerwona to problem. Kliknięcie otwiera listę folderów i dzienniki. Można dodać kilka folderów.
+`broc autostart` pokazuje listę, a `broc autostart C:\Pliki --off` wyłącza folder.
+
+Przed podmianą programów na nowsze wybierz z ikony „Zakończ synchronizację”, a potem uruchom `broc-tray.exe`.
+
+Linux: usługa użytkownika w `~/.config/systemd/user/broccolino.service`, włączana przez
+`systemctl --user enable --now broccolino` (bez zalogowania działa po `loginctl enable-linger`):
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/broc watch %h/Pliki
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
 ```
 
 `broc sync FOLDER` synchronizuje raz. Bez Dockera serwer uruchamia `broc-server --data D:\broccolino`.
@@ -63,7 +103,8 @@ broc empty-trash C:\Pliki
 - Przywrócenie starszej wersji nie kasuje obecnej: ona też zostaje w historii.
 - Zmiana nazwy lub przeniesienie nie trafia do kosza, a historia idzie za plikiem.
 - `broc restore FOLDER` przywraca wszystko, co jest w koszu pod tą ścieżką. Pustych folderów kosz nie pamięta.
-- Kosz jest wspólny dla całej biblioteki; opróżnia go każdy, kto ma klucz.
+- Kosz jest wspólny dla całej biblioteki; opróżnia go każdy, kto ma klucz. Opróżnienie kasuje też wersje tych plików
+  sprzed zmian nazwy.
 
 Serwer zwalnia miejsce godzinę po starcie i potem raz na dobę (`--clean-now`: od razu). Paczka jest przepisywana,
 gdy co najmniej 1/4 jej zawartości to śmieci. Bloki wysłane w ciągu ostatnich 48 godzin są chronione do restartu serwera.
@@ -105,12 +146,13 @@ Zmiana samego czasu modyfikacji nie jest przesyłana.
 ## Czego brakuje
 
 - **Sprawdzanie spójności** danych serwera i ich kopia zapasowa.
-- Konta i osobne uprawnienia, szyfrowanie na dysku serwera, dysk wirtualny, aplikacje, WWW.
+- Konta i osobne uprawnienia, szyfrowanie na dysku serwera, dysk wirtualny, aplikacje mobilne, wysyłanie plików przez panel.
 
 ## Kod
 
-`chunk` bloki · `store` paczki · `meta` rewizje i reguły konfliktów · `net` szyfrowanie i ramki · `server` ·
-`client/scan` wykrywanie zmian · `client/push` · `client/pull` · `client/transfer` równoległość · `client/watch`
+`chunk` bloki · `store` paczki · `meta` rewizje i reguły konfliktów · `net` szyfrowanie i ramki · `server` · `server/web` panel ·
+`client/scan` wykrywanie zmian · `client/push` · `client/pull` · `client/transfer` równoległość · `client/watch` ·
+`bin/tray` ikona w Windows
 
 ```powershell
 cargo test

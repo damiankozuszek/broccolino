@@ -1,6 +1,6 @@
 [package]
 name = "broccolino"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Szybki silnik synchronizacji plików"
 
@@ -15,6 +15,10 @@ path = "src/bin/server.rs"
 name = "broc"
 path = "src/bin/client.rs"
 
+[[bin]]
+name = "broc-tray"
+path = "src/bin/tray.rs"
+
 [dependencies]
 anyhow = "1"
 blake3 = "1"
@@ -25,10 +29,16 @@ getrandom = "0.2"
 notify = "6"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rayon = "1"
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 snow = { version = "0.9", features = ["ring-resolver"] }
+tiny_http = { version = "0.12", default-features = false }
 zstd = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"
