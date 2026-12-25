@@ -476,7 +476,10 @@ impl Cloud {
                 p
             })
             .collect();
-        for part in v.chunks_mut(1000) {
+        // Gdy w jednym wywołaniu po dłuższym opisie następuje krótszy, Windows uszkadza ten drugi
+        // plik (błąd 363), więc w każdym wywołaniu wszystkie opisy mają równą długość.
+        v.sort_by_key(|p| p.FileIdentityLength);
+        for part in v.chunk_by_mut(|a, b| a.FileIdentityLength == b.FileIdentityLength).flat_map(|g| g.chunks_mut(1000)) {
             let mut done = 0;
             let r = unsafe { CfCreatePlaceholders(wide(dir).as_ptr(), part.as_mut_ptr(), part.len() as u32, CF_CREATE_FLAG_NONE, &mut done) };
             ok(r).and_then(|_| part.iter().try_for_each(|p| ok(p.Result))).context("nie można utworzyć pliku na dysku wirtualnym")?;
@@ -531,15 +534,16 @@ impl Cloud {
         unsafe {
             let mut h = null_mut();
             ok(CfOpenFileWithOplock(wide(p).as_ptr(), CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS, &mut h))?;
-            let r = ok(CfDehydratePlaceholder(CfGetWin32HandleFromProtectedHandle(h), 0, -1, CF_DEHYDRATE_FLAG_NONE, null_mut()));
+            let f = CfGetWin32HandleFromProtectedHandle(h);
+            let mut r = ok(CfDehydratePlaceholder(f, 0, -1, CF_DEHYDRATE_FLAG_NONE, null_mut()));
+            // Życzenie spełnione, więc zdejmujemy je, póki nikt inny nie ma dostępu do pliku. Inaczej
+            // otwarty później znikałby z dysku zaraz po pobraniu. Gdy trzymamy wszystko, zostaje jako wyjątek.
+            if r.is_ok() && !self.inner.keep.load(Relaxed) {
+                r = ok(CfSetPinState(f, CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAG_NONE, null_mut()));
+            }
             CfCloseHandle(h);
-            r?;
+            Ok(r?)
         }
-        if self.inner.keep.load(Relaxed) {
-            return Ok(()); // oznaczenie zostaje: to wyjątek od trzymania wszystkiego
-        }
-        // Życzenie spełnione. Inaczej plik otwarty później znikałby z dysku zaraz po pobraniu.
-        self.set_pin(p, None)
     }
 
     /// Pobiera treść w tle.

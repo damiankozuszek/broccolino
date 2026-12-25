@@ -115,6 +115,9 @@ Usunięcie pliku z chmurką usuwa go także z serwera (trafia tam do kosza), tak
 Program `broc` dla Windows i Linuksa jest w [wydaniach](https://github.com/damiankozuszek/broccolino/releases). Domyślnie trzyma
 wszystkie pliki na dysku; dysk wirtualny w Windows włącza opcja `--virtual` przy `broc init`.
 
+Znane ograniczenie Windows: jeśli program od razu dopisuje na koniec pliku, którego treści nie ma jeszcze na dysku
+(np. dziennika), pierwsza próba kończy się błędem 1450. Plik się wtedy pobiera, a następna próba już się udaje.
+
 ```powershell
 broc init C:\Pliki --server 192.168.1.10:7420 --email ja@example.com
 broc watch C:\Pliki

@@ -78,7 +78,14 @@ fn other_process() {
             std::io::Read::read_to_end(&mut f, &mut b).unwrap();
             fs::write(out, b).unwrap();
         }
-        ("dopisz", t) => std::io::Write::write_all(&mut fs::File::options().read(true).append(true).open(p).unwrap(), t.as_bytes()).unwrap(),
+        ("dopisz", t) => {
+            let mut f = fs::File::options().append(true).open(p).unwrap();
+            // Windows odrzuca pierwsze dopisanie do pliku, którego treść dopiero przy nim pobiera.
+            if let Err(e) = std::io::Write::write_all(&mut f, t.as_bytes()) {
+                assert_eq!(e.raw_os_error(), Some(1450));
+                std::io::Write::write_all(&mut f, t.as_bytes()).unwrap();
+            }
+        }
         ("zapisz", t) => fs::write(p, t).unwrap(),
         ("drzewo", _) => fs::write(out, serde_json::to_vec(&tree(&p)).unwrap()).unwrap(),
         x => panic!("{x:?}"),
@@ -162,6 +169,24 @@ fn files_arrive_when_opened() {
     // Samo pobranie treści to nie zmiana.
     assert_eq!(b.sync().unwrap(), Stats::default());
     assert_eq!(a.sync().unwrap(), Stats::default());
+}
+
+/// Pliki o różnych rozmiarach w jednym folderze: ich opisy mają różną długość.
+#[test]
+fn mixed_sizes_in_one_folder() {
+    let mut e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a", false), e.client("b", true));
+    fs::create_dir(ra.join("d")).unwrap();
+    for i in 0..60 {
+        let n = [10, 5_000, 6_000_000, 300, 1_500_000, 100_000, 3_000_000][i as usize % 7];
+        fs::write(ra.join(format!("{i:02}")), bytes(i % 20, n)).unwrap();
+        fs::write(ra.join(format!("d/{i:02}")), bytes(i, n)).unwrap();
+    }
+    a.sync().unwrap();
+    assert_eq!(b.sync().unwrap().downloaded_files, 120);
+    assert!(b.pending().is_empty());
+    assert_eq!(tree(&ra), seen(&rb));
+    assert_eq!(b.sync().unwrap(), Stats::default());
 }
 
 #[test]
@@ -445,6 +470,8 @@ fn explorer_entry_comes_and_goes() {
     let e = Env::new();
     let root = e.dir.path().join("Broccolino-test");
     fs::create_dir(&root).unwrap();
+    // Na serwerze GitHuba folder tymczasowy ma skróconą nazwę, a w rejestrze jest pełna.
+    let root = PathBuf::from(fs::canonicalize(&root).unwrap().to_str().unwrap().trim_start_matches(r"\\?\"));
     let cfg = Config { server: e.addr.clone(), remote: "/".into(), device: "x".into(), key: e.key.into() };
     let listed = || {
         let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
