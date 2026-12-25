@@ -1,23 +1,45 @@
-# Każda zmiana: testy na Linuksie i Windowsie oraz próbny start obrazu.
-# Znacznik v1.2.3: dodatkowo obraz w ghcr.io i wydanie z programem dla Windows i Linuksa.
+# Każda zmiana: testy na Linuksie i Windowsie, budowa programów i próbny start obrazu, wszystko naraz.
+# Znacznik v1.2.3: gdy całość przejdzie, dodatkowo obraz w ghcr.io i wydanie z programem dla Windows i Linuksa.
+# Uruchomienie ręczne: próba wydania, która niczego nie publikuje.
+# Przed wydaniem szerszy test losowy w Windows robimy u siebie: cargo test --release chaos_many -- --ignored
 name: CI
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.ref }}
+  group: ${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 env:
   BROC_BUILD: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  RELEASE: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
 
 jobs:
   test:
     strategy:
       fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      # Tylko w testach: krótsze budowanie bez końcowej optymalizacji całości.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked
+      - name: Szerszy przebieg losowy
+        if: runner.os == 'Linux'
+        run: cargo test --release --locked --test sync chaos_many -- --ignored
+
+  programs:
+    strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -29,15 +51,12 @@ jobs:
         shell: bash
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release --locked
-      - name: Szerszy przebieg losowy
-        if: runner.os == 'Linux' || github.ref_type == 'tag'
-        run: cargo test --release --locked --test sync chaos_many -- --ignored
       - run: cargo build --release --locked --bins
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
+        if: env.RELEASE == 'true'
         with:
           name: broccolino-${{ runner.os }}
+          retention-days: 3
           path: |
             target/release/broc
             target/release/broc-server
@@ -46,12 +65,8 @@ jobs:
             target/release/broc-tray.exe
 
   image:
-    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -65,6 +80,37 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Start z prawdziwym compose.yaml, wysłanie pliku i odczyt po restarcie
         run: bash tools/smoke.sh broccolino:test
+      - name: Zachowanie obrazu do publikacji
+        if: env.RELEASE == 'true'
+        run: docker save broccolino:test | gzip -1 > image.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: env.RELEASE == 'true'
+        with:
+          name: image
+          retention-days: 3
+          path: image.tar.gz
+
+  release:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: [test, programs, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+      - name: Paczki z programami i sprawdzony obraz
+        run: |
+          chmod +x out/broccolino-Linux/broc out/broccolino-Linux/broc-server
+          out/broccolino-Linux/broc --version
+          tar -czf broccolino-linux-x86_64.tar.gz -C out/broccolino-Linux .
+          (cd out/broccolino-Windows && ls broc.exe broc-server.exe broc-tray.exe && zip -q ../../broccolino-windows-x86_64.zip *)
+          docker load < out/image/image.tar.gz
+          docker run --rm --entrypoint broc broccolino:test --version
       - uses: docker/login-action@v4
         if: github.ref_type == 'tag'
         with:
@@ -80,23 +126,10 @@ jobs:
             docker tag broccolino:test "$image:$tag"
             docker push "$image:$tag"
           done
-
-  release:
-    if: github.ref_type == 'tag'
-    needs: image
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          path: out
-      - env:
+      - name: Wydanie
+        if: github.ref_type == 'tag'
+        env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          chmod +x out/broccolino-Linux/broc out/broccolino-Linux/broc-server
-          tar -czf broccolino-linux-x86_64.tar.gz -C out/broccolino-Linux .
-          (cd out/broccolino-Windows && zip -q ../../broccolino-windows-x86_64.zip *)
           gh release create "$GITHUB_REF_NAME" --title "Broccolino $GITHUB_REF_NAME" --generate-notes \
             broccolino-linux-x86_64.tar.gz broccolino-windows-x86_64.zip compose.yaml
