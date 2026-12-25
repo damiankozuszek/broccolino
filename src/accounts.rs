@@ -25,10 +25,52 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS members(
         share INTEGER NOT NULL, user INTEGER NOT NULL, path TEXT NOT NULL, owner INTEGER NOT NULL,
         write INTEGER NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(share, user)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS links(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE NOT NULL, owner INTEGER NOT NULL, maker INTEGER NOT NULL,
+        parent INTEGER, guest INTEGER, paths TEXT NOT NULL, perms INTEGER NOT NULL, salt BLOB, hash BLOB, until INTEGER,
+        created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
-    PRAGMA user_version=1;";
+";
 // users.space: katalog z danymi konta; pusty oznacza właściciela serwera i dane sprzed wprowadzenia kont.
 // codes: jednorazowe linki do ustawienia hasła; zapisany jest tylko ich skrót.
+
+/// Uprawnienia do udostępnionych plików, składane z bitów.
+pub mod may {
+    pub const VIEW: i64 = 1;
+    pub const DOWNLOAD: i64 = 2;
+    /// Zmieniać i usuwać to, co jest. W folderze obejmuje też `UPLOAD`: zmiana nazwy to usunięcie
+    /// i nowy plik, więc sama połowa tych praw gubiłaby pliki.
+    pub const EDIT: i64 = 4;
+    pub const SHARE: i64 = 8;
+    /// Dodawać do folderu nowe pliki.
+    pub const UPLOAD: i64 = 16;
+    pub const ALL: i64 = 31;
+
+    /// Dokłada prawa, bez których wybrane nie miałyby sensu.
+    pub fn tidy(p: i64) -> i64 {
+        let p = p & ALL;
+        p | if p & (DOWNLOAD | EDIT) != 0 { VIEW } else { 0 } | if p & EDIT != 0 { UPLOAD } else { 0 }
+    }
+}
+
+/// Dostęp do wybranych plików bez kopiowania ich do czyjegoś drzewa: link publiczny albo,
+/// z `guest`, udostępnienie jednej osobie widoczne tylko w panelu.
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub id: i64,
+    pub token: String,
+    /// W czyim drzewie leżą pliki.
+    pub owner: i64,
+    /// Kto udostępnił: właściciel albo osoba, której pozwolił udostępniać dalej.
+    pub maker: i64,
+    pub parent: Option<i64>,
+    pub guest: Option<i64>,
+    pub paths: Vec<String>,
+    pub perms: i64,
+    pub password: Option<([u8; 16], [u8; 32])>,
+    pub until: Option<i64>,
+    pub created: i64,
+}
 
 /// Udział w udostępnionym folderze: czyj, gdzie leży w drzewie tego konta i co wolno.
 #[derive(Clone, Debug)]
@@ -38,7 +80,9 @@ pub struct Member {
     pub space: String,
     pub path: String,
     pub owner: bool,
-    pub write: bool,
+    pub perms: i64,
+    /// Kto dodał tę osobę; zero w udostępnieniach sprzed wersji 0.4.1.
+    pub maker: i64,
     /// Rewizja w drzewie tego konta, do której zmiany dotarły już do pozostałych.
     pub seen: u64,
 }
@@ -109,7 +153,7 @@ fn user(r: &Row) -> rusqlite::Result<User> {
     })
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
@@ -149,12 +193,26 @@ impl Accounts {
         }
         let db = Connection::open(p)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 1 {
+        if version > 2 {
             bail!("konta pochodzą z nowszej wersji serwera");
+        }
+        let old = version == 1;
+        if old {
+            let to = p.with_extension("db.uklad1");
+            let _ = std::fs::remove_file(&to);
+            db.execute("VACUUM INTO ?", [to.to_str().context("ścieżka spoza Unicode")?])?;
         }
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
-        db.execute_batch(TABLES)?;
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(TABLES)?;
+        if version < 2 {
+            tx.execute_batch("ALTER TABLE members ADD COLUMN perms INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE members ADD COLUMN maker INTEGER NOT NULL DEFAULT 0;
+                UPDATE members SET perms=CASE WHEN owner THEN 31 WHEN write THEN 23 ELSE 3 END;
+                PRAGMA user_version=2;")?;
+        }
+        tx.commit()?;
         db.execute("INSERT OR IGNORE INTO settings VALUES('secret', ?)", [util::random::<32>()])?;
         Ok(Accounts { db: Mutex::new(db) })
     }
@@ -238,7 +296,7 @@ impl Accounts {
     pub fn delete(&self, id: i64) -> Result<()> {
         let mut c = self.db.lock().unwrap();
         let tx = c.transaction()?;
-        for t in ["DELETE FROM members WHERE user=?", "DELETE FROM codes WHERE user=?", "DELETE FROM devices WHERE user=?", "DELETE FROM users WHERE id=?"] {
+        for t in ["DELETE FROM links WHERE ?1 IN (owner, maker, guest)", "DELETE FROM members WHERE user=?", "DELETE FROM codes WHERE user=?", "DELETE FROM devices WHERE user=?", "DELETE FROM users WHERE id=?"] {
             tx.execute(t, [id])?;
         }
         Ok(tx.commit()?)
@@ -324,14 +382,14 @@ impl Accounts {
 
     pub fn members(&self) -> Result<Vec<Member>> {
         let c = self.db.lock().unwrap();
-        let get = |r: &Row| Ok(Member { share: r.get(0)?, user: r.get(1)?, space: r.get(2)?, path: r.get(3)?, owner: r.get(4)?, write: r.get(5)?, seen: r.get(6)? });
-        let v = c.prepare("SELECT share, user, space, path, owner, write, seen FROM members JOIN users ON id=user ORDER BY share, owner DESC")?.query_map([], get)?.collect::<Result<_, _>>()?;
+        let get = |r: &Row| Ok(Member { share: r.get(0)?, user: r.get(1)?, space: r.get(2)?, path: r.get(3)?, owner: r.get(4)?, perms: r.get(5)?, seen: r.get(6)?, maker: r.get(7)? });
+        let v = c.prepare("SELECT share, user, space, path, owner, perms, seen, maker FROM members JOIN users ON id=user ORDER BY share, owner DESC")?.query_map([], get)?.collect::<Result<_, _>>()?;
         Ok(v)
     }
 
     pub fn save_member(&self, m: &Member) -> Result<()> {
         let c = self.db.lock().unwrap();
-        c.prepare_cached("INSERT OR REPLACE INTO members VALUES(?, ?, ?, ?, ?, ?)")?.execute(params![m.share, m.user, m.path, m.owner, m.write, m.seen])?;
+        c.prepare_cached("INSERT OR REPLACE INTO members(share, user, path, owner, write, seen, perms, maker) VALUES(?, ?, ?, ?, ?, ?, ?, ?)")?.execute(params![m.share, m.user, m.path, m.owner, m.perms & may::EDIT != 0, m.seen, m.perms, m.maker])?;
         Ok(())
     }
 
@@ -342,6 +400,73 @@ impl Accounts {
 
     pub fn remove_share(&self, share: i64) -> Result<()> {
         self.db.lock().unwrap().execute("DELETE FROM members WHERE share=?", [share])?;
+        Ok(())
+    }
+
+    /// Linki i udostępnienia panelowe spełniające warunek.
+    fn links_where(&self, filter: &str, p: impl rusqlite::Params) -> Result<Vec<Link>> {
+        let c = self.db.lock().unwrap();
+        let get = |r: &Row| {
+            let (salt, hash): (Option<[u8; 16]>, Option<[u8; 32]>) = (r.get(8)?, r.get(9)?);
+            let paths: String = r.get(6)?;
+            Ok(Link {
+                id: r.get(0)?, token: r.get(1)?, owner: r.get(2)?, maker: r.get(3)?, parent: r.get(4)?, guest: r.get(5)?,
+                paths: serde_json::from_str(&paths).unwrap_or_default(), perms: r.get(7)?, password: salt.zip(hash), until: r.get(10)?, created: r.get(11)?,
+            })
+        };
+        let q = format!("SELECT id, token, owner, maker, parent, guest, paths, perms, salt, hash, until, created FROM links WHERE {filter} ORDER BY id DESC");
+        let v = c.prepare_cached(&q)?.query_map(p, get)?.collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
+    /// Wszystko, co ta osoba udostępniła albo co udostępniono jej.
+    pub fn links_of(&self, user: i64) -> Result<Vec<Link>> {
+        self.links_where("?1 IN (owner, maker, guest)", [user])
+    }
+
+    pub fn link(&self, id: i64) -> Result<Option<Link>> {
+        Ok(self.links_where("id=?", [id])?.pop())
+    }
+
+    pub fn link_by_token(&self, token: &str) -> Result<Option<Link>> {
+        Ok(self.links_where("token=?", [token])?.pop())
+    }
+
+    /// Zapisuje link; z zerowym `id` zakłada nowy i nadaje mu adres.
+    pub fn save_link(&self, l: &Link) -> Result<Link> {
+        let paths = serde_json::to_string(&l.paths)?;
+        let (salt, hash) = l.password.unzip();
+        let mut l = l.clone();
+        let c = self.db.lock().unwrap();
+        if l.id > 0 {
+            c.execute("UPDATE links SET perms=?, salt=?, hash=?, until=? WHERE id=?", params![l.perms, salt, hash, l.until, l.id])?;
+            return Ok(l);
+        }
+        l.token = util::to_hex(&util::random::<12>());
+        l.created = now();
+        c.execute(
+            "INSERT INTO links(token, owner, maker, parent, guest, paths, perms, salt, hash, until, created) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![l.token, l.owner, l.maker, l.parent, l.guest, paths, l.perms, salt, hash, l.until, l.created],
+        )?;
+        l.id = c.last_insert_rowid();
+        Ok(l)
+    }
+
+    pub fn links_in(&self, space: &str) -> Result<Vec<Link>> {
+        self.links_where("owner=(SELECT id FROM users WHERE space=?)", [space])
+    }
+
+    pub fn move_link(&self, id: i64, paths: &[String]) -> Result<()> {
+        self.db.lock().unwrap().execute("UPDATE links SET paths=? WHERE id=?", params![serde_json::to_string(paths)?, id])?;
+        Ok(())
+    }
+
+    /// Usuwa link razem z tymi, które powstały na jego podstawie.
+    pub fn remove_link(&self, id: i64) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "WITH RECURSIVE x(id) AS (VALUES(?) UNION SELECT l.id FROM links l JOIN x ON l.parent=x.id) DELETE FROM links WHERE id IN (SELECT id FROM x)",
+            [id],
+        )?;
         Ok(())
     }
 

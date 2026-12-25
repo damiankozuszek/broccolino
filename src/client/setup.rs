@@ -52,12 +52,6 @@ pub fn device_name(s: &str) -> String {
     s.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
 }
 
-/// Sama nazwa albo adres IP oznacza zwykły port serwera.
-fn server_address(s: &str) -> String {
-    let s = s.trim().trim_start_matches("http://").trim_end_matches('/');
-    if s.contains(':') { s.into() } else { format!("{s}:7420") }
-}
-
 /// Najczęstszy błąd prościej; reszta bez zmian.
 fn explain(e: &str) -> String {
     if e.contains("brak połączenia") {
@@ -148,7 +142,7 @@ unsafe fn build(w: HWND) {
     let home = std::env::var("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Broccolino");
     let mut y = 152;
     for (id, label, value, extra) in [
-        (SERVER, "Adres serwera, np. 192.168.0.100", String::new(), 0),
+        (SERVER, "Adres serwera, np. 192.168.0.100 albo pliki.example.com", String::new(), 0),
         (EMAIL, "E-mail", String::new(), 0),
         (PASSWORD, "Hasło", String::new(), ES_PASSWORD as u32),
         (DEVICE, "Nazwa tego komputera", device, 0),
@@ -206,7 +200,7 @@ unsafe fn connect(w: HWND) {
             if state_path(&folder).exists() && !half_left(&folder) {
                 bail!("ten folder jest już połączony z serwerem");
             }
-            let server = server_address(&server);
+            let server = find_server(&server)?;
             let key = login(&server, &email, &password, &device)?;
             let cfg = Config { server, remote: "/".into(), device, key };
             if let Err(e) = init_virtual(&folder, &cfg, true).and_then(|_| set_keep_all(&folder, keep)) {
@@ -318,8 +312,6 @@ unsafe extern "system" fn on_message(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 mod tests {
     #[test]
     fn typed_values_are_tidied() {
-        assert_eq!(super::server_address(" 192.168.0.100 "), "192.168.0.100:7420");
-        assert_eq!(super::server_address("http://dom:9000/"), "dom:9000");
         assert_eq!(super::device_name("Mój komputer/1"), "Mój_komputer_1");
     }
 }

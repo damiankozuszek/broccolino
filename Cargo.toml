@@ -1,6 +1,6 @@
 [package]
 name = "broccolino"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/damiankozuszek/broccolino"
@@ -35,10 +35,12 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 rayon = "1"
 ring = "0.17"
 rpassword = "8.0.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 snow = { version = "0.9", features = ["ring-resolver"] }
+webpki-roots = "1"
 tiny_http = { version = "0.12", default-features = false }
 zstd = "0.13"
 

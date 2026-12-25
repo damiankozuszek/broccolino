@@ -1,11 +1,10 @@
 //! Pula połączeń oraz równoległe wysyłanie i pobieranie bloków.
 use super::{AccessKey, Config};
 use crate::chunk::{self, Piece};
-use crate::net::{Conn, Frame};
+use crate::net::{open, Conn, Frame};
 use crate::proto::*;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -30,18 +29,6 @@ pub fn read_page(c: &mut Conn, r: Resp) -> Result<Page> {
         inline.insert(p.hash, chunk::unpack(p)?);
     }
     Ok(Page { items, more, inline })
-}
-
-fn open(server: &str) -> Result<TcpStream> {
-    let addrs = server.to_socket_addrs().with_context(|| format!("nieznany adres {server}"))?;
-    let mut err = None;
-    for a in addrs {
-        match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
-            Ok(s) => return Ok(s),
-            Err(e) => err = Some(e),
-        }
-    }
-    Err(err.context("adres nie wskazuje żadnego hosta")?).with_context(|| format!("brak połączenia z {server}"))
 }
 
 /// Loguje to urządzenie do konta i zwraca jego własny klucz. Hasło nie jest nigdzie zapisywane.

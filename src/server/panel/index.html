@@ -14,7 +14,6 @@
   <symbol id="folder" viewBox="0 0 24 24">
     <path class="back" d="M2 6a2 2 0 0 1 2-2h5.2l2.4 2.5H20a2 2 0 0 1 2 2V12H2z"/>
     <path class="front" d="M2 9.5h20V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/>
-    <path class="mark" d="M9.6 15.6a1.9 1.9 0 0 1-.3-3.7 2.8 2.8 0 0 1 5.4 0 1.9 1.9 0 0 1-.3 3.7h-1.2v2.2h-2.4v-2.2z"/>
   </symbol>
   <symbol id="folder-shared" viewBox="0 0 24 24">
     <path class="back" d="M2 6a2 2 0 0 1 2-2h5.2l2.4 2.5H20a2 2 0 0 1 2 2V12H2z"/>
@@ -22,6 +21,10 @@
     <path class="mark" d="M9 11a1.6 1.6 0 1 1 0 3.2A1.6 1.6 0 0 1 9 11zm6 0a1.6 1.6 0 1 1 0 3.2 1.6 1.6 0 0 1 0-3.2zM6 18c0-1.9 1.3-3 3-3s3 1.1 3 3zm6.8 0c0-1.1-.3-1.9-.8-2.5.7-.4 1.7-.5 3-.5 1.7 0 3 1.1 3 3z"/>
   </symbol>
   <symbol id="file" viewBox="0 0 24 24"><path class="line" d="M6 3.5h7.500L18.5 8.5v12H6zM13.5 3.5v5h5"/></symbol>
+  <symbol id="image" viewBox="0 0 24 24"><path class="line" d="M4 5h16v14H4zM4 16l4.500-4.500 3.500 3.500 2.500-2.500L20 17"/><circle cx="14.700" cy="9" r="1.300"/></symbol>
+  <symbol id="text" viewBox="0 0 24 24"><path class="line" d="M6 3.5h7.500L18.5 8.5v12H6zM13.5 3.5v5h5M9 12h6.500M9 15h6.500M9 18h4"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path class="line" d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path class="line" d="M6 6l12 12M18 6 6 18"/></symbol>
   <symbol id="arrow" viewBox="0 0 24 24"><path class="line" d="M9.5 6.5 15 12l-5.5 5.5"/></symbol>
   <symbol id="dots" viewBox="0 0 24 24"><circle cx="12" cy="5.5" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="18.5" r="1.7"/></symbol>
 </svg>
@@ -30,9 +33,10 @@
   <button id="me" type="button" aria-haspopup="menu" aria-label="Konto"></button>
 </header>
 <main id="main" tabindex="-1"></main>
+<div id="picked" role="toolbar" aria-label="Zaznaczone" hidden></div>
 <div id="menu" popover role="menu"></div>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
-<div id="toast" role="status"></div>
+<div id="toast" role="status" popover="manual"></div>
 <template id="big"><pre class="big-face" aria-hidden="true">                    <i class="c2">ocococ</i>
                  <i class="c2">oc</i><i class="c4">oOoO°O</i><i class="c3">0O</i><i class="c2">oc</i>
            <i class="c2">cccoco</i><i class="c4">OoOO°</i><i class="c3">O0O0OOO</i><i class="c2">oooooo</i>
@@ -58,5 +62,7 @@
                 <i class="c5">(____|  |____)</i></pre></template>
 <noscript>Panel wymaga włączonej obsługi JavaScript.</noscript>
 <script src="/app.js"></script>
+<script src="/share.js"></script>
+<script src="/view.js"></script>
 </body>
 </html>

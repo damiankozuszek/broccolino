@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use broccolino::client::{forget, init, init_virtual, login, remote::Remote, Client, Config, Stats};
+use broccolino::client::{find_server, forget, init, init_virtual, login, remote::Remote, Client, Config, Stats};
 use broccolino::face::{fail, line, say, warn, Mood};
 use broccolino::proto::Version;
 use std::collections::BTreeMap;
@@ -29,7 +29,7 @@ enum Cmd {
     /// Połącz folder z serwerem: z całym drzewem albo z wybranym folderem
     Init {
         folder: PathBuf,
-        /// Adres serwera, np. 192.168.1.10:7420
+        /// Adres serwera, np. 192.168.1.10 albo https://pliki.example.com
         #[arg(long)]
         server: String,
         /// Folder na serwerze, np. Dom/Zdjęcia (powstanie, jeśli go nie ma); bez tego całe drzewo
@@ -144,6 +144,7 @@ fn run() -> Result<()> {
                 .unwrap_or_else(|| "urządzenie".into());
             let device = device.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
             let device: String = device;
+            let server = find_server(&server)?;
             let key = match (&key_file, &email) {
                 (Some(f), _) => broccolino::util::parse_key(&read(f)?)?.into(),
                 (None, email) => {

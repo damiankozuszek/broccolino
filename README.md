@@ -36,13 +36,29 @@ administratora. Zrób jego kopię w bezpiecznym miejscu: pozwala odzyskać to ko
 
 Panel działa pod adresem `http://ADRES_SERWERA:7421`. Loguje się do niego e-mailem i hasłem. Po zalogowaniu widać jedno drzewo folderów i plików: strzałka rozwija folder na miejscu, a nazwa go otwiera.
 
-- **Trzy kropki** przy pliku lub folderze: pobieranie, poprzednie wersje, udostępnianie, ostatnie zmiany i usuwanie (do kosza).
-- **Awatar** w prawym górnym rogu: ostatnie zmiany, kosz, urządzenia, hasło, motyw jasny albo ciemny, a dla administratorów
-  także zarządzanie kontami.
-- Panel nie służy do wysyłania plików.
-- Port 7421 nie szyfruje ruchu, więc hasło jest widoczne w sieci. Nie wystawiaj go do internetu. Do dostępu spoza domu użyj
-  VPN albo proxy z HTTPS, które przekazuje nagłówek `X-Forwarded-Proto`.
+- **Zaznaczanie** działa jak w Windows: kliknięcie zaznacza, Ctrl i Shift zaznaczają więcej, a podwójne kliknięcie otwiera.
+  Na telefonie stuknięcie otwiera, przytrzymanie zaznacza, a przeciągnięcie bez odrywania palca obejmuje kolejne pozycje.
+  Zaznaczone można razem udostępnić, pobrać (jako ZIP) albo przenieść do kosza.
+- **Trzy kropki** albo prawy przycisk myszy: wszystkie czynności na pliku lub folderze, także poprzednie wersje.
+- **Plus**: nowy plik Markdown lub tekstowy, nowy folder i wysyłanie plików. Pliki można też przeciągnąć na stronę.
+- **Obrazy** otwierają się na stronie, a **pliki tekstowe** w edytorze z kolorowaniem składni, wyszukiwaniem i zamianą.
+  Markdown ma też podgląd, także obok tekstu. Ctrl+S zapisuje. Jeśli ktoś w tym czasie zmienił ten sam plik, panel o tym
+  uprzedza i niczego nie nadpisuje.
+- **Awatar** w prawym górnym rogu: ostatnie zmiany, udostępnione, kosz, urządzenia, hasło, motyw, a dla administratorów także
+  zarządzanie kontami.
 - Po restarcie serwera trzeba zalogować się ponownie. Panel wyłącza usunięcie portu 7421 z `ports`.
+
+### Dostęp z internetu
+
+Port 7421 sam nie szyfruje ruchu, więc do internetu wystawiaj go tylko przez proxy z HTTPS, np. Nginx Proxy Manager:
+
+- Przekazuj domenę na `http://ADRES_SERWERA:7421`.
+- Włącz „Websockets Support”. Tą samą drogą łączy się wtedy także program na komputerze i nie trzeba otwierać portu 7420.
+- Własna konfiguracja nginx potrzebuje `proxy_http_version 1.1`, nagłówków `Upgrade` i `Connection` oraz
+  `X-Forwarded-Proto`. Rozmiar plików wysyłanych z przeglądarki ogranicza `client_max_body_size`.
+
+W programie podaj wtedy adres domeny, np. `https://pliki.example.com`. Własny urząd certyfikacji wskazuje zmienna `SSL_CERT_FILE`.
+W domu szybszy jest adres lokalny `192.168.1.10`, bo omija proxy.
 
 ### Konta
 
@@ -63,19 +79,28 @@ Każde konto ma własne pliki, historię i kosz. Nikt, także administrator, nie
 
 ### Udostępnianie
 
-W panelu kliknij trzy kropki przy folderze, wybierz „Udostępnij…” i wpisz kilka liter imienia
-osoby, która ma konto na tym serwerze, albo cały jej e-mail. Wybierasz, czy może
-zmieniać pliki, czy tylko je oglądać.
+Zaznacz pliki lub foldery i wybierz „Udostępnij”. Najpierw decydujesz komu, a potem na co pozwalasz: wyświetlać, pobierać,
+edytować (razem z usuwaniem), udostępniać dalej, a w folderach także wysyłać nowe pliki.
 
-- Folder pojawia się od razu wśród plików tej osoby, w panelu i na jej komputerach. Może go u siebie przenieść albo zmienić
-  mu nazwę; u innych nic się wtedy nie zmienia.
+**Innej osobie z tego serwera** – wpisz kilka liter jej imienia albo cały e-mail.
+
+- Folder, który wolno wyświetlać i pobierać, pojawia się od razu wśród plików tej osoby, w panelu i na jej komputerach. Może go
+  u siebie przenieść albo zmienić mu nazwę; u innych nic się wtedy nie zmienia.
+- Pojedyncze pliki i foldery bez zgody na pobieranie są tylko w panelu, pod listą plików.
 - Miejsce zajmuje tylko u właściciela, także to, co dodadzą inni.
 - Usunięcie pliku w folderze usuwa go u wszystkich. Wraca z kosza, także z kosza właściciela.
 - Usunięcie całego folderu przez odbiorcę oznacza rezygnację i nie rusza plików pozostałych. Bezpieczniej zrobić to
   przyciskiem „Zrezygnuj z folderu…” w panelu.
 - Usunięcie folderu przez właściciela albo odebranie dostępu usuwa go u odbiorców.
-- Zmiany w folderze tylko do odczytu nie są wysyłane: zmienione pliki zostają na komputerze, a usunięte wracają.
-- Cudzego folderu nie można udostępnić dalej.
+- Zmiany, na które brakuje uprawnień, nie są wysyłane: zmienione pliki zostają na komputerze, a usunięte wracają.
+- Udostępniając dalej, można dać najwyżej tyle praw, ile się ma. Odebranie ich tej osobie odbiera je też wszystkim po niej.
+
+**Linkiem publicznym** – dla każdego, kto dostanie adres. Można dodać hasło i termin. Osobne adresy otwierają sam obraz
+w przeglądarce albo od razu pobierają plik. Link działa też po zmianie nazwy lub przeniesieniu pliku na komputerze. Z samym prawem do wysyłania
+folder staje się skrzynką, do której można wrzucać pliki, nie widząc jej zawartości.
+
+Bez prawa do pobierania panel nie daje przycisku ani oryginałów w ZIP, ale tego, co widać na ekranie, nie da się ochronić przed
+skopiowaniem. Wszystkie udostępnienia i linki są w menu awatara, w „Udostępnione”.
 
 ### Kolejność aktualizacji
 
@@ -83,6 +108,9 @@ Najpierw serwer, potem urządzenia. Nowszy serwer obsługuje klientów od wersji
 dostaje czytelny komunikat. Przed zmianą układu bazy serwer zapisuje jej kopię `meta.db.ukladN`. Starsza wersja programu
 nie uruchomi się na nowszej bazie, więc po takiej aktualizacji nie wystarczy wrócić do poprzedniego obrazu. Przywrócenie
 kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczność.
+
+**Z wersji 0.4.0 na 0.4.1:** konta i udostępnienia przechodzą same, a serwer zapisuje obok kopię `accounts.db.uklad1`. Dotychczasowe
+programy działają dalej; do łączenia się adresem `https://` potrzebny jest program 0.4.1.
 
 **Z wersji 0.3 na 0.4:** po aktualizacji serwera otwórz panel i załóż konto administratora, podając dotychczasowe hasło panelu
 albo klucz. Wszystkie obecne pliki należą do tego konta. Połączone urządzenia działają dalej bez zmian, także ze starszym
@@ -98,7 +126,7 @@ Pobierz `Broccolino-client-….exe` z [wydań](https://github.com/damiankozuszek
 uprawnień administratora; potrzebny jest Windows 10 1809 lub nowszy. Program nie ma podpisu cyfrowego, więc Windows może ostrzec
 przed nieznanym wydawcą („Więcej informacji” → „Uruchom mimo to”).
 
-W oknie połączenia podaj adres serwera, e-mail i hasło. W Eksploratorze pojawi się Broccolino ze wszystkimi plikami z serwera:
+W oknie połączenia podaj adres serwera (np. `192.168.1.10` albo `https://pliki.example.com`), e-mail i hasło. W Eksploratorze pojawi się Broccolino ze wszystkimi plikami z serwera:
 
 - **Chmurka:** plik jest tylko na serwerze i nie zajmuje miejsca. Pobiera się przy otwarciu, więc wymaga wtedy połączenia.
 - **Ptaszek:** plik jest też na dysku i otwiera się bez sieci. Zmiany wysyłają się same.
@@ -256,4 +284,5 @@ python tools/bench_wan.py target\release target\release\examples\netsim.exe 30 1
 Testy `chaos` losowo zmieniają pliki na trzech urządzeniach i sprawdzają, że drzewa się zeszły i żadna treść nie zginęła.
 Zmiana parametrów w `chunk.rs` psuje deduplikację z istniejącymi danymi.
 
-[MIT](LICENSE). Panel zawiera czcionkę [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) na licencji OFL 1.1 (`src/server/panel/OFL.txt`).
+[MIT](LICENSE). Panel zawiera czcionkę [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) na licencji OFL 1.1 (`src/server/panel/OFL.txt`) oraz edytor z bibliotek
+CodeMirror i markdown-it (`src/server/panel/LICENSES.txt`), który składa `python tools/editor/build.py`.

@@ -2,7 +2,6 @@
 use super::*;
 use crate::accounts::{self, Mail, User};
 use serde_json::{json, Value};
-use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tiny_http::{Header, Method, Request, Response};
 
@@ -14,17 +13,19 @@ const INVITE_SECS: i64 = 7 * 86400;
 const MAX_REQUESTS: usize = 64;
 
 pub struct Panel {
-    sh: Arc<Shared>,
+    pub(super) sh: Arc<Shared>,
     /// Skróty wydanych ciasteczek, konto i czas ostatniego użycia.
     sessions: Mutex<HashMap<blake3::Hash, (i64, Instant)>>,
     /// Kiedy ostatnio wysłano link na dany adres.
     mailed: Mutex<HashMap<String, Instant>>,
     busy: AtomicUsize,
+    /// Wybory plików przygotowane do pobrania.
+    pub(super) picks: Mutex<HashMap<String, files::Pick>>,
 }
 
 /// Odpowiedź odmowna: kod HTTP i komunikat dla użytkownika.
-struct Refuse(u16, String);
-type Reply = std::result::Result<Value, Refuse>;
+pub(super) struct Refuse(pub u16, pub String);
+pub(super) type Reply = std::result::Result<Value, Refuse>;
 
 impl<E: Into<anyhow::Error>> From<E> for Refuse {
     fn from(e: E) -> Refuse {
@@ -32,16 +33,16 @@ impl<E: Into<anyhow::Error>> From<E> for Refuse {
     }
 }
 
-fn refuse<T>(code: u16, text: &str) -> std::result::Result<T, Refuse> {
+pub(super) fn refuse<T>(code: u16, text: &str) -> std::result::Result<T, Refuse> {
     Err(Refuse(code, text.into()))
 }
 
-fn header(k: &str, v: &str) -> Header {
+pub(super) fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k, v).unwrap()
 }
 
 /// Nagłówki każdej odpowiedzi: przeglądarka nie uruchomi niczego spoza panelu.
-fn common() -> Vec<Header> {
+pub(super) fn common() -> Vec<Header> {
     vec![
         header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
         header("X-Content-Type-Options", "nosniff"),
@@ -50,7 +51,7 @@ fn common() -> Vec<Header> {
     ]
 }
 
-fn find<'a>(rq: &'a Request, name: &str) -> Option<&'a str> {
+pub(super) fn find<'a>(rq: &'a Request, name: &str) -> Option<&'a str> {
     rq.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str())
 }
 
@@ -69,16 +70,28 @@ fn decode(s: &str) -> Option<String> {
 }
 
 /// Nazwa w nagłówku pobierania, zapisana tak, by żaden znak nie wyszedł poza swoje pole.
-fn attachment(name: &str) -> String {
+pub(super) fn attachment(name: &str) -> String {
     let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     format!("attachment; filename*=UTF-8''{enc}")
 }
 
+fn send(rq: Request, f: files::File) -> std::io::Result<()> {
+    // Domyślnie duże odpowiedzi idą bez podanego rozmiaru: bez paska postępu i bez wykrycia urwania.
+    let r = Response::new(200.into(), f.head, f.body, usize::try_from(f.size).ok(), None);
+    rq.respond(r.with_chunked_threshold(usize::MAX))
+}
+
 /// Treść pliku czytana z paczek blok po bloku.
-struct Blocks {
+pub(super) struct Blocks {
     sh: Arc<Shared>,
     left: std::vec::IntoIter<ChunkRef>,
     cur: std::io::Cursor<Vec<u8>>,
+}
+
+impl Blocks {
+    pub fn new(sh: Arc<Shared>, chunks: Vec<ChunkRef>) -> Blocks {
+        Blocks { sh, left: chunks.into_iter(), cur: Default::default() }
+    }
 }
 
 impl Read for Blocks {
@@ -100,7 +113,7 @@ impl Read for Blocks {
 
 impl Panel {
     pub fn new(sh: Arc<Shared>) -> Panel {
-        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0) }
+        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default() }
     }
 
     pub fn run(self: Arc<Self>, http: tiny_http::Server) {
@@ -124,8 +137,12 @@ impl Panel {
         let asset: Option<(&str, &[u8])> = match path {
             "/" => Some(("text/html; charset=utf-8", include_bytes!("panel/index.html"))),
             "/app.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/app.js"))),
+            "/share.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/share.js"))),
+            "/view.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/view.js"))),
             "/theme.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/theme.js"))),
             "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("panel/app.css"))),
+            "/editor.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/editor.js.gz"))),
+            "/LICENSES.txt" => Some(("text/plain; charset=utf-8", include_bytes!("panel/LICENSES.txt"))),
             "/icon.svg" => Some(("image/svg+xml", include_bytes!("panel/icon.svg"))),
             "/mono.woff2" => Some(("font/woff2", include_bytes!("panel/mono.woff2"))),
             "/mono-ext.woff2" => Some(("font/woff2", include_bytes!("panel/mono-ext.woff2"))),
@@ -134,31 +151,61 @@ impl Panel {
         };
         if let (Some((kind, body)), Method::Get) = (asset, rq.method()) {
             let mut h = common();
-            if kind == "font/woff2" {
+            if kind == "font/woff2" || path == "/editor.js" {
                 h.retain(|x| !x.field.equiv("Cache-Control"));
-                h.push(header("Cache-Control", "max-age=604800"));
+                h.push(header("Cache-Control", if query.is_empty() { "max-age=604800" } else { "max-age=31536000, immutable" }));
+            }
+            if path == "/editor.js" {
+                h.push(header("Content-Encoding", "gzip")); // umie to każda przeglądarka, w której działa panel
             }
             h.push(header("Content-Type", kind));
             let r = Response::new(200.into(), h, body, Some(body.len()), None);
             return rq.respond(r.with_chunked_threshold(usize::MAX));
         }
-        let args: HashMap<String, String> =
-            query.split('&').filter_map(|p| p.split_once('=')).filter_map(|(k, v)| Some((decode(k)?, decode(v)?))).collect();
-        let mut extra = common();
-        let r = if path == "/api/download" && *rq.method() == Method::Get {
-            match self.download(&rq, &args) {
-                Ok((name, size, body)) => {
-                    extra.push(header("Content-Disposition", &attachment(&name)));
-                    // Nigdy typ zgadnięty z treści: cudzy HTML nie może działać jako część panelu.
-                    extra.push(header("Content-Type", "application/octet-stream"));
-                    // Domyślnie duże odpowiedzi idą bez podanego rozmiaru: bez paska postępu i bez wykrycia urwania.
-                    let r = Response::new(200.into(), extra, body, Some(size as usize), None);
-                    return rq.respond(r.with_chunked_threshold(usize::MAX));
-                }
-                Err(e) => Err(e),
+        let list: Vec<(String, String)> = query.split('&').filter_map(|p| p.split_once('=')).filter_map(|(k, v)| Some((decode(k)?, decode(v)?))).collect();
+        let args: HashMap<String, String> = list.iter().cloned().collect();
+        // Adres z linku: strona z plikami albo od razu sam plik.
+        if let (Some(rest), Method::Get) = (path.strip_prefix("/s/"), rq.method()) {
+            let mut parts = rest.splitn(3, '/');
+            let (token, what, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let direct = match what {
+                "get" | "open" => self.direct(&rq, token, what == "get", &decode(name).unwrap_or_default()).ok(),
+                _ => None,
+            };
+            if let Some(f) = direct {
+                return send(rq, f);
             }
-        } else {
-            self.api(&mut rq, path, &args, &mut extra)
+            let mut h = common();
+            if !what.is_empty() {
+                // Strona linku wyjaśni, co się stało, albo zapyta o hasło.
+                let token: String = token.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                h.push(header("Location", &format!("/s/{token}")));
+                return rq.respond(Response::new(303.into(), h, &b""[..], Some(0), None));
+            }
+            h.push(header("Content-Type", "text/html; charset=utf-8"));
+            let body: &[u8] = include_bytes!("panel/index.html");
+            return rq.respond(Response::new(200.into(), h, body, Some(body.len()), None).with_chunked_threshold(usize::MAX));
+        }
+        let mut extra = common();
+        let token = args.get("link").map_or("", String::as_str);
+        let file = match (path, rq.method()) {
+            ("/api/download", Method::Get) => Some(self.scope(&rq, token).and_then(|s| {
+                let paths = match args.get("pick") {
+                    Some(id) => self.picked(&s, id)?,
+                    None => vec![args.get("path").cloned().unwrap_or_default()],
+                };
+                self.download(&s, &paths, args.get("rev").map(|r| r.parse()).transpose()?)
+            })),
+            ("/api/view", Method::Get) => Some(self.scope(&rq, token).and_then(|s| self.view(&s, args.get("path").map_or("", String::as_str)))),
+            _ => None,
+        };
+        let r = match file {
+            Some(Ok(f)) => return send(rq, f),
+            Some(Err(e)) => Err(e),
+            None if path == "/api/put" && *rq.method() == Method::Put => {
+                if find(&rq, "X-Broccolino").is_none() { refuse(403, "żądanie spoza panelu") } else { self.scope(&rq, token).and_then(|s| self.put(&mut rq, &s, &args)) }
+            }
+            None => self.api(&mut rq, path, &args, &mut extra),
         };
         let (code, body) = match r {
             Ok(v) => (200, v),
@@ -176,7 +223,7 @@ impl Panel {
 
     /// Zalogowany użytkownik. Konto czytamy z bazy za każdym razem, więc zablokowanie albo
     /// odebranie uprawnień działa od razu.
-    fn user(&self, rq: &Request) -> Result<Option<User>> {
+    pub(super) fn user(&self, rq: &Request) -> Result<Option<User>> {
         let Some(t) = Self::token(rq) else { return Ok(None) };
         let id = match self.sessions.lock().unwrap().get_mut(&t) {
             Some((id, used)) if used.elapsed() < SESSION => {
@@ -312,7 +359,7 @@ impl Panel {
         }
         let mut body = Vec::new();
         if post {
-            rq.as_reader().take(64 << 10).read_to_end(&mut body)?;
+            rq.as_reader().take(4 << 20).read_to_end(&mut body)?;
         }
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let text = |k: &str| body[k].as_str().unwrap_or("");
@@ -332,11 +379,20 @@ impl Panel {
                 return Ok(v);
             }
         }
+        let token = args.get("link").map_or(text("link"), String::as_str);
+        match (post, path) {
+            (false, "/api/link") => return self.link_info(rq, token),
+            (true, "/api/unlock") => return self.unlock(rq, token, text("password"), extra),
+            _ => {}
+        }
+        let at = args.get("path").map_or(text("path"), String::as_str);
+        if let Some(v) = self.file_api(rq, post, path, token, at, &body)? {
+            return Ok(v);
+        }
         let Some(user) = user else { return refuse(401, "zaloguj się") };
         if let Some(p) = path.strip_prefix("/api/admin/") {
             return if user.admin { self.admin(&user, post, p, &body) } else { refuse(403, "to może zrobić tylko administrator") };
         }
-        let at = args.get("path").map_or(text("path"), String::as_str);
         let space = self.space(&user)?;
         let meta = &space.meta;
         match (post, path) {
@@ -375,10 +431,6 @@ impl Panel {
                 self.sh.hang_up(|o| o.device == Some(d.id));
                 Ok(json!({}))
             }
-            (false, "/api/list") => {
-                let Some(items) = meta.list(at)? else { return refuse(404, "nie ma takiego folderu") };
-                Ok(items.iter().map(|(n, c)| json!({ "name": n, "dir": c.kind == Kind::Dir, "size": c.size, "time": c.mtime / 1_000_000_000 })).collect())
-            }
             (false, "/api/recent") => Ok(meta.recent(at, 100)?.iter().map(|r| json!({ "path": r.path, "time": r.time, "device": r.device, "size": r.size, "from": r.from })).collect()),
             (false, "/api/versions") => Ok(versions(&meta.versions(at)?, self.sh.keep.versions)),
             (false, "/api/trash") => Ok(versions(&meta.trash(at)?, self.sh.keep.deleted)),
@@ -396,58 +448,18 @@ impl Panel {
                 let _ = self.sh.clean.send(());
                 Ok(json!({ "count": n }))
             }
-            (false, "/api/shares") => {
-                let g = self.sh.shares.read().unwrap().clone();
-                let person = |id: i64| anyhow::Ok(self.sh.accounts.get(id)?.map_or(json!({}), |u| json!({ "id": id, "name": u.name, "email": accounts::masked(&u.email), "avatar": accounts::avatar(&u) })));
-                let mut out = Vec::new();
-                for m in g.iter().filter(|m| m.user == user.id) {
-                    let mut v = json!({ "id": m.share, "path": m.path, "mine": m.owner, "write": m.write });
-                    if m.owner {
-                        let guests = g.iter().filter(|x| x.share == m.share && !x.owner).map(|x| {
-                            let mut p = person(x.user)?;
-                            p["write"] = json!(x.write);
-                            Ok(p)
-                        });
-                        v["guests"] = guests.collect::<Result<Vec<Value>>>()?.into();
-                    } else if let Some(o) = g.iter().find(|x| x.share == m.share && x.owner) {
-                        v["from"] = person(o.user)?;
-                    }
-                    out.push(v);
-                }
-                Ok(json!(out))
-            }
+            (false, "/api/shares") => self.shares(&user),
+            (false, "/api/links") => self.links(&user),
+            (true, "/api/unlink") => self.unlink(&user, body["id"].as_i64().unwrap_or(0)),
             (false, "/api/people") => {
                 let v = self.sh.accounts.find(args.get("q").map_or("", String::as_str), user.id)?;
                 Ok(v.iter().map(|u| json!({ "id": u.id, "name": u.name, "email": accounts::masked(&u.email), "avatar": accounts::avatar(u) })).collect())
-            }
-            (true, "/api/share") => {
-                if !valid_path(at) {
-                    return refuse(400, "wskaż folder do udostępnienia");
-                }
-                let guest = match body["user"].as_i64() {
-                    Some(id) => self.sh.accounts.get(id)?,
-                    None => self.sh.accounts.by_email(text("email"))?,
-                };
-                let Some(guest) = guest else { return refuse(404, "na tym serwerze nie ma takiej osoby") };
-                self.sh.share(&user, at, &guest, body["write"] == true).map_err(|e| Refuse(409, format!("{e:#}")))?;
-                Ok(json!({ "name": guest.name }))
             }
             (true, "/api/unshare") => {
                 // Bez `user`: rezygnacja z folderu, który udostępnił ktoś inny.
                 let guest = body["user"].as_i64().unwrap_or(user.id);
                 self.sh.unshare(&user, body["id"].as_i64().unwrap_or(0), guest).map_err(|e| Refuse(409, format!("{e:#}")))?;
                 Ok(json!({}))
-            }
-            (true, "/api/delete") => {
-                if !valid_path(at) {
-                    return refuse(400, "wskaż plik lub folder do usunięcia");
-                }
-                let ops = meta.delete_ops(at)?;
-                match self.sh.commit(&space, &Mount::default(), "Panel WWW", &ops, None)? {
-                    Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "ten folder jest udostępniony tylko do odczytu"),
-                    Resp::Committed { results, .. } if !results.contains(&OpResult::Conflict) => Ok(json!({})),
-                    _ => refuse(409, "coś się tu właśnie zmieniło; sprawdź zawartość i spróbuj ponownie"),
-                }
             }
             _ => refuse(404, "nie ma takiego adresu"),
         }
@@ -549,46 +561,11 @@ impl Panel {
     }
 
     fn overview(&self, user: &User, space: &Space) -> Reply {
-        let online: Vec<(String, String)> = self.sh.online.lock().unwrap().values().filter(|o| o.space == user.space).map(|o| (o.path.clone(), o.name.clone())).collect();
-        let names = |hit: &dyn Fn(&str) -> bool| {
-            let mut v: Vec<&str> = online.iter().filter(|o| hit(&o.0)).map(|o| o.1.as_str()).collect();
-            v.sort();
-            v.dedup();
-            v
-        };
-        let rev = space.meta.last("")?;
-        // Pod blokadą: dwie karty naraz nie liczą tego samego.
-        let mut known = space.totals.lock().unwrap();
-        if known.as_ref().is_none_or(|k| k.0 != rev) {
-            *known = Some((rev, space.meta.totals()?));
-        }
-        let folders: Vec<Value> = known.as_ref().unwrap().1.iter().map(|t| {
-            let last = t.last.as_ref().map(|(time, device)| json!({ "time": time, "device": device }));
-            let devices = names(&|p| p.is_empty() || p.split('/').next() == Some(&t.name));
-            json!({ "name": t.name, "files": t.files, "bytes": t.bytes, "last": last, "devices": devices })
-        }).collect();
         Ok(json!({
-            "folders": folders,
-            "devices": names(&|_| true),
             "used": space.meta.used()?,
             "limit": user.limit(),
             "keep": { "deleted": self.sh.keep.deleted.as_secs(), "versions": self.sh.keep.versions.as_secs() },
         }))
-    }
-
-    fn download(&self, rq: &Request, args: &HashMap<String, String>) -> std::result::Result<(String, u64, Blocks), Refuse> {
-        let Some(user) = self.user(rq)? else { return refuse(401, "zaloguj się") };
-        let path = args.get("path").map_or("", String::as_str);
-        let rev = args.get("rev").map(|r| r.parse()).transpose()?;
-        let ct = self.space(&user)?.meta.content(path, rev)?.filter(|c| c.kind == Kind::File);
-        let Some(ct) = ct else { return refuse(404, "nie ma takiego pliku") };
-        // Czyszczenie nie zabierze bloków w trakcie pobierania.
-        self.sh.store.touch(ct.chunks.iter().map(|c| &c.hash));
-        if !ct.chunks.iter().all(|c| self.sh.store.has(&c.hash)) {
-            return refuse(410, "serwer nie ma już danych tej wersji");
-        }
-        let name = path.rsplit('/').next().unwrap().to_string();
-        Ok((name, ct.size, Blocks { sh: self.sh.clone(), left: ct.chunks.into_iter(), cur: Default::default() }))
     }
 }
 

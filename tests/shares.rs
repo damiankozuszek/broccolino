@@ -48,7 +48,7 @@ impl Env {
         (Client::open(&root).unwrap(), root)
     }
     fn share(&self, by: usize, path: &str, to: usize, write: bool) -> (u16, Value) {
-        let r = self.users[by].post("/api/share", json!({ "path": path, "email": format!("{}@d.pl", NAMES[to]), "write": write }));
+        let r = self.users[by].post("/api/share", json!({ "path": path, "email": format!("{}@d.pl", NAMES[to]), "perms": if write { 23 } else { 3 } }));
         (r.0, r.1)
     }
     fn shares(&self, u: usize) -> Vec<Value> {
@@ -88,10 +88,10 @@ fn shared_folder_lives_in_both_trees() {
     fs::create_dir(rb.join("Zdjęcia")).unwrap(); // ta nazwa jest już u Boba zajęta
     b.sync().unwrap();
 
-    assert_eq!(e.share(0, "Dom/Brak", 1, true).0, 409);
+    assert_eq!(e.share(0, "Dom/Brak", 1, true).0, 404);
     let found = e.users[0].get("/api/people?q=bo").1;
     assert_eq!((&found[0]["name"], &found[0]["email"], found.as_array().unwrap().len()), (&json!("bob"), &json!("b…@d.pl"), 1));
-    assert_eq!(e.users[0].post("/api/share", json!({ "path": "Dom/Brak", "user": found[0]["id"] })).0, 409, "osoba z listy, zły folder");
+    assert_eq!(e.users[0].post("/api/share", json!({ "path": "Dom/Brak", "perms": 3, "user": found[0]["id"] })).0, 404, "osoba z listy, zły folder");
     assert_eq!(Http(e.web, String::new()).get("/api/people?q=bo").0, 401);
     assert_eq!(e.share(0, "Dom/Zdjęcia", 0, true).0, 409);
     assert_eq!(e.users[0].post("/api/share", json!({ "path": "Dom/Zdjęcia", "email": "nikt@d.pl" })).0, 404);
@@ -105,7 +105,7 @@ fn shared_folder_lives_in_both_trees() {
     assert_eq!(tree(&zc), tree(&zb));
     assert!(!tree(&rc).contains_key("tajne"));
     assert_eq!((e.used(0), e.used(1), e.used(2)), (400_001, 0, 0), "miejsce zajmuje tylko właściciel");
-    assert_eq!(e.share(1, "Zdjęcia (ala)", 2, true).0, 409, "cudzego nie udostępnia się dalej");
+    assert_eq!(e.share(1, "Zdjęcia (ala)", 2, true).0, 403, "bez prawa do tego cudzego nie udostępnia się dalej");
 
     // Zmiany w obie strony; plik większy niż limit Boba liczy się u Ali, a ta limitu nie ma.
     fs::write(zb.join("2"), vec![2; 1_500_000]).unwrap();
@@ -297,7 +297,7 @@ fn chaos(seed: u64) {
             let k = r.next(3);
             if k == 2 && r.next(2) == 0 {
                 // Cyd kasuje coś w folderze tylko do odczytu; ma wrócić.
-                let path = e.shares(2).iter().find(|s| s["write"] == false).unwrap()["path"].as_str().unwrap().to_string();
+                let path = e.shares(2).iter().find(|s| s["perms"] == 3).unwrap()["path"].as_str().unwrap().to_string();
                 let inside = fs::read_dir(c[2].1.join(path)).into_iter().flatten().flatten().next();
                 let _ = inside.map(|x| if x.path().is_dir() { fs::remove_dir_all(x.path()) } else { fs::remove_file(x.path()) });
             }

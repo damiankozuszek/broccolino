@@ -15,7 +15,7 @@ pub mod setup;
 mod transfer;
 mod watch;
 
-pub use crate::net::AccessKey;
+pub use crate::net::{find_server, AccessKey};
 use crate::proto::*;
 use crate::state::{Entry, State};
 use crate::util;

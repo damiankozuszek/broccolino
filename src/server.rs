@@ -1,19 +1,22 @@
 mod shares;
+mod files;
 mod web;
+mod zip;
 
 use crate::accounts::{Accounts, User};
 use crate::accounts::Member;
 use crate::meta::{Committed, Meta, Mount, Total};
-use crate::net::{Accepted, Conn, Frame};
+use crate::net::{read_head, Accepted, Conn, Frame, TUNNEL};
 use crate::proto::*;
 use crate::store::{Store, PACK_SIZE};
 use crate::{chunk, util};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -45,8 +48,8 @@ struct Space {
     /// Bloki, które to konto zna: z jego plików albo przez nie wysłane. O innych serwer milczy,
     /// więc nie da się sprawdzić, czy ktoś inny ma dany plik, ani dostać jego treści.
     known: Mutex<Option<HashSet<Hash>>>,
-    /// Podsumowanie folderów głównych i rewizja, dla której je policzono.
-    totals: Mutex<Option<(u64, Vec<Total>)>>,
+    /// Podsumowanie folderów i rewizja, dla której je policzono.
+    totals: Mutex<Option<(u64, Arc<HashMap<String, Total>>)>>,
 }
 
 impl Space {
@@ -57,14 +60,22 @@ impl Space {
         }
         Ok(f(g.as_mut().unwrap()))
     }
+
+    fn totals(&self) -> Result<Arc<HashMap<String, Total>>> {
+        // Rewizja sprzed liczenia: późniejsza zmiana najwyżej każe policzyć jeszcze raz.
+        let rev = self.meta.last("")?;
+        // Pod blokadą: dwie karty naraz nie liczą tego samego.
+        let mut known = self.totals.lock().unwrap();
+        if known.as_ref().is_none_or(|k| k.0 != rev) {
+            *known = Some((rev, Arc::new(self.meta.totals()?)));
+        }
+        Ok(known.as_ref().unwrap().1.clone())
+    }
 }
 
 /// Otwarte połączenie urządzenia.
 struct Online {
     space: String,
-    /// Folder na serwerze, z którym jest połączone.
-    path: String,
-    name: String,
     device: Option<[u8; 16]>,
     socket: TcpStream,
 }
@@ -171,6 +182,7 @@ impl Server {
         std::fs::create_dir_all(data)?;
         let lock = File::create(data.join("lock"))?;
         lock.try_lock().ok().context("katalog danych jest używany przez inny proces serwera")?;
+        let _ = std::fs::remove_dir_all(data.join("tmp")); // niedokończone wysyłania z panelu
         let sh = Shared {
             key: load_key(&data.join("key.txt"))?,
             accounts: Accounts::open(&data.join("accounts.db"))?,
@@ -208,10 +220,27 @@ impl Server {
 
     /// Uruchamia panel WWW pod podanym adresem.
     pub fn web(&self, addr: &str) -> Result<SocketAddr> {
-        let http = tiny_http::Server::http(addr).map_err(|e| anyhow!("panel nie może nasłuchiwać na {addr}: {e}"))?;
-        let at = http.server_addr().to_ip().context("nieobsługiwany adres")?;
+        let front = TcpListener::bind(addr).with_context(|| format!("panel nie może nasłuchiwać na {addr}"))?;
+        // Ten sam port przyjmuje przeglądarki i programy łączące się przez proxy z HTTPS. Serwer
+        // HTTP nie oddaje swoich gniazd, więc stoi za przekaźnikiem, widoczny tylko lokalnie.
+        let http = tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow!("panel nie działa: {e}"))?;
+        let inner = http.server_addr().to_ip().context("nieobsługiwany adres")?;
+        let at = front.local_addr()?;
         let panel = Arc::new(web::Panel::new(self.sh.clone()));
         std::thread::spawn(move || panel.run(http));
+        let sh = self.sh.clone();
+        std::thread::spawn(move || accept(&front, |s, peer| {
+            static OPEN: AtomicUsize = AtomicUsize::new(0);
+            if OPEN.fetch_add(1, Relaxed) < MAX_WEB {
+                let sh = sh.clone();
+                std::thread::spawn(move || {
+                    let _ = sh.front(s, peer, inner); // zerwane połączenie to codzienność
+                    OPEN.fetch_sub(1, Relaxed);
+                });
+            } else {
+                OPEN.fetch_sub(1, Relaxed);
+            }
+        }));
         Ok(at)
     }
 
@@ -227,26 +256,37 @@ impl Server {
                 }
             }
         });
-        loop {
-            let (s, peer) = match self.listener.accept() {
-                Ok(x) => x,
-                Err(e) => {
-                    eprintln!("accept: {e}");
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-            };
+        accept(&self.listener, |s, peer| {
             let sh = self.sh.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = sh.serve(s) {
-                    // Zerwane i bezczynne połączenia to codzienność, nie błąd.
-                    if e.downcast_ref::<std::io::Error>().is_none() {
-                        eprintln!("{peer}: {e:#}");
-                    }
-                }
-            });
+            std::thread::spawn(move || sh.welcome(s, peer));
+        })
+    }
+}
+
+/// Ile połączeń naraz przyjmuje port panelu.
+const MAX_WEB: usize = 1000;
+
+fn accept(l: &TcpListener, f: impl Fn(TcpStream, SocketAddr)) -> ! {
+    loop {
+        match l.accept() {
+            Ok((s, peer)) => f(s, peer),
+            Err(e) => {
+                eprintln!("accept: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
+}
+
+/// Przekazuje dane w jedną stronę aż do końca.
+fn pump(mut from: &TcpStream, mut to: &TcpStream) {
+    let mut b = vec![0; 64 << 10];
+    while let Ok(n @ 1..) = from.read(&mut b) {
+        if to.write_all(&b[..n]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
 }
 
 /// Odróżnia błąd dysku serwera (np. brak miejsca) od zerwanego połączenia: ten pierwszy
@@ -256,6 +296,55 @@ fn disk<T>(r: Result<T>) -> Result<T> {
 }
 
 impl Shared {
+    fn welcome(&self, s: TcpStream, peer: SocketAddr) {
+        if let Err(e) = self.serve(s) {
+            // Zerwane i bezczynne połączenia to codzienność, nie błąd.
+            if e.downcast_ref::<std::io::Error>().is_none() {
+                eprintln!("{peer}: {e:#}");
+            }
+        }
+    }
+
+    /// Port panelu: rozpoznaje program po pierwszym wierszu, a przeglądarki przekazuje serwerowi HTTP.
+    fn front(&self, mut s: TcpStream, peer: SocketAddr, inner: SocketAddr) -> Result<()> {
+        let ask = format!("GET {TUNNEL} ");
+        let mut b = vec![0; ask.len()];
+        s.set_nodelay(true)?;
+        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let tunnel = loop {
+            let n = s.peek(&mut b)?;
+            if n == 0 {
+                return Ok(());
+            }
+            if !ask.as_bytes().starts_with(&b[..n]) {
+                break false;
+            }
+            if n == b.len() {
+                break true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        if tunnel {
+            s.set_read_timeout(Some(Duration::from_secs(10)))?;
+            if !read_head(&mut s)?.to_ascii_lowercase().contains("\r\nupgrade: broccolino\r\n") {
+                s.write_all(b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: broccolino\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+                return Ok(());
+            }
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: broccolino\r\nConnection: Upgrade\r\n\r\n")?;
+            self.welcome(s, peer);
+            return Ok(());
+        }
+        s.set_read_timeout(None)?;
+        let t = TcpStream::connect(inner)?;
+        t.set_nodelay(true)?;
+        std::thread::scope(|x| {
+            x.spawn(|| pump(&s, &t));
+            pump(&t, &s);
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        });
+        Ok(())
+    }
+
     /// Zapomina przeterminowane wersje i zwalnia miejsce po blokach, których nikt nie używa.
     fn clean(&self) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
@@ -392,7 +481,7 @@ impl Shared {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Relaxed);
         let space = hello.who.user.as_ref().map_or(String::new(), |u| u.space.clone());
-        let o = Online { space, path: hello.at.path.clone(), name: hello.device.clone(), device: hello.who.device, socket: c.socket()? };
+        let o = Online { space, device: hello.who.device, socket: c.socket()? };
         self.online.lock().unwrap().insert(id, o);
         let r = match hello.who.device {
             // Odłączone w chwili, gdy się łączyło: nie zdążyło trafić na listę do zerwania.
@@ -619,6 +708,30 @@ impl Shared {
             self.changed.notify_all();
         }
         Ok(Resp::Committed { before: r.before, after: r.after, results: r.results })
+    }
+
+    /// Zapisuje na serwerze treść przysłaną z przeglądarki i zwraca jej opis. Pliku jeszcze nie tworzy.
+    fn receive_file(&self, space: &Space, body: &mut dyn Read, limit: u64) -> Result<Option<Content>> {
+        let dir = self.data.join("tmp");
+        std::fs::create_dir_all(&dir)?;
+        let p = dir.join(util::to_hex(&util::random::<8>()));
+        let r = (|| {
+            let mut f = File::create(&p)?;
+            let n = std::io::copy(&mut body.take(limit.saturating_add(1)), &mut f)?;
+            drop(f);
+            if n > limit {
+                return Ok(None);
+            }
+            let c = chunk::chunk_stream(&p, |v| {
+                for x in &v {
+                    self.store.put(&chunk::pack(x.id.hash, x.bytes()))?;
+                }
+                space.with_known(|k| k.extend(v.iter().map(|x| x.id.hash)))
+            })?;
+            Ok(Some(Content { kind: Kind::File, size: c.size, mtime: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), chunks: c.chunks }))
+        })();
+        let _ = std::fs::remove_file(&p);
+        disk(r)
     }
 
     /// Zgłasza nowe rewizje. Niewielkie zmiany innych urządzeń wysyła od razu w całości,

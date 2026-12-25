@@ -1,0 +1,74 @@
+"""Buduje src/server/panel/editor.js.gz. Potrzebuje tylko Pythona: python tools/editor/build.py
+
+Pobiera do katalogu tymczasowego dokładnie te paczki npm, które wymienia packages.txt, i sprawdza ich
+sumy. Z argumentem --update sam wybiera najnowsze wersje i zapisuje nową listę."""
+import base64, gzip, hashlib, io, json, os, platform, subprocess, sys, tarfile, tempfile, urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PANEL = HERE.parents[1] / "src/server/panel"
+WANT = ["@codemirror/" + x for x in "autocomplete commands lang-markdown language language-data search state view".split()] + ["@lezer/highlight", "markdown-it"]
+TOOL = {"Windows": "win32", "Linux": "linux", "Darwin": "darwin"}[platform.system()] + ("-arm64" if platform.machine().lower() in ("arm64", "aarch64") else "-x64")
+
+
+def get(url):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "npm-fetch"}), timeout=60).read()
+
+
+def about(name, version):
+    return json.loads(get(f"https://registry.npmjs.org/{name.replace('/', '%2f')}/{version}"))
+
+
+def newest():
+    todo, out = WANT[:], {}
+    while todo:
+        n = todo.pop()
+        if n not in out:
+            m = about(n, "latest")
+            out[n] = (m["version"], m["dist"]["integrity"])
+            todo += m.get("dependencies", {})
+    e = about("esbuild", "latest")["version"]
+    for t in ("win32-x64", "linux-x64", "linux-arm64", "darwin-arm64"):
+        out["@esbuild/" + t] = (e, about("@esbuild/" + t, e)["dist"]["integrity"])
+    (HERE / "packages.txt").write_text("".join(f"{n} {v} {i}\n" for n, (v, i) in sorted(out.items())), "utf-8", newline="\n")
+
+
+def unpack(name, version, integrity, to):
+    data = get(f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-{version}.tgz")
+    alg, want = integrity.split("-", 1)
+    if base64.b64encode(hashlib.new(alg, data).digest()).decode() != want:
+        sys.exit(f"zła suma paczki {name}")
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        for m in t.getmembers():
+            rel = Path(*m.name.split("/")[1:])
+            if m.isfile() and ".." not in rel.parts:
+                p = to / "node_modules" / name / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(t.extractfile(m).read())
+
+
+if "--update" in sys.argv:
+    newest()
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    for line in (HERE / "packages.txt").read_text("utf-8").split("\n"):
+        if line and (not line.startswith("@esbuild/") or line.startswith(f"@esbuild/{TOOL} ")):
+            unpack(*line.split(), d)
+    (d / "entry.js").write_bytes((HERE / "editor.js").read_bytes())
+    exe = next(p for p in (d / f"node_modules/@esbuild/{TOOL}").rglob("esbuild*") if p.name in ("esbuild", "esbuild.exe"))
+    exe.chmod(0o755)
+    subprocess.run([exe, "entry.js", "--bundle", "--minify", "--format=iife", "--target=es2022", "--legal-comments=none", "--outfile=out.js", "--metafile=meta.json", "--log-level=warning"], cwd=d, check=True)
+    (PANEL / "editor.js.gz").write_bytes(gzip.compress((d / "out.js").read_bytes(), 9, mtime=0))
+    used = set()
+    for f in json.loads((d / "meta.json").read_text("utf-8"))["inputs"]:
+        parts = f.split("/")
+        if parts[0] == "node_modules":
+            used.add("/".join(parts[1:3 if parts[1].startswith("@") else 2]))
+    texts = {}
+    for n in sorted(used):
+        lic = [p for p in (d / "node_modules" / n).iterdir() if p.name.upper().startswith("LICEN")]
+        if not lic:
+            sys.exit(f"paczka {n} nie ma pliku z licencją")
+        texts.setdefault(lic[0].read_text("utf-8").strip().replace("\r\n", "\n"), []).append(n)
+    (PANEL / "LICENSES.txt").write_text("Edytor plików w panelu zawiera te biblioteki:\n" + "".join(f"\n\n==== {', '.join(n)} ====\n\n{t}\n" for t, n in texts.items()), "utf-8", newline="\n")
+print("gotowe:", (PANEL / "editor.js.gz").stat().st_size, "bajtów,", len(used), "bibliotek")

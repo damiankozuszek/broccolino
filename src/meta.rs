@@ -60,7 +60,10 @@ pub fn within(p: &str, dir: &str) -> bool {
 pub struct Zone {
     /// Obecne miejsce i ewentualnie to, dokąd folder właśnie się przenosi.
     pub paths: Vec<String>,
-    pub write: bool,
+    /// Zmieniać i usuwać to, co jest.
+    pub edit: bool,
+    /// Dodawać nowe pliki i foldery.
+    pub add: bool,
     pub room: Option<u64>,
 }
 
@@ -104,14 +107,13 @@ pub struct Recent {
     pub from: Option<String>,
 }
 
-/// Podsumowanie folderu głównego w panelu.
-#[derive(Clone, Default)]
+/// Podsumowanie folderu w panelu, razem z podfolderami.
+#[derive(Clone, Copy, Default)]
 pub struct Total {
-    pub name: String,
     pub files: u64,
     pub bytes: u64,
-    /// Kiedy i z jakiego urządzenia przyszła ostatnia zmiana.
-    pub last: Option<(i64, String)>,
+    /// Data modyfikacji najnowszego pliku, a dla pustego folderu data jego powstania (sekundy).
+    pub time: i64,
 }
 
 pub struct Committed {
@@ -421,7 +423,7 @@ impl Meta {
                     continue;
                 }
                 let zone = zones.iter().position(|z| z.paths.iter().any(|p| within(&op.path, p)));
-                if zone.is_some_and(|z| !zones[z].write) {
+                if zone.is_some_and(|z| !zones[z].edit && !(zones[z].add && cur.is_none())) {
                     results.push(OpResult::Denied);
                     continue;
                 }
@@ -710,39 +712,36 @@ impl Meta {
         Ok(rows.collect::<Result<_, _>>()?) // dzieci przed rodzicami
     }
 
-    /// Podsumowanie każdego folderu głównego. Czyta osobnym połączeniem, bo przegląda całe drzewo.
-    pub fn totals(&self) -> Result<Vec<Total>> {
+    /// Podsumowanie każdego folderu. Czyta osobnym połączeniem, bo przegląda całe drzewo.
+    pub fn totals(&self) -> Result<HashMap<String, Total>> {
         let c = Connection::open(&self.file)?;
-        let mut q = c.prepare("SELECT path, rev, content FROM entries ORDER BY path")?;
-        let mut last = c.prepare("SELECT time, device FROM history WHERE rev=?")?;
+        let mut q = c.prepare("SELECT path, rev, content FROM entries WHERE content IS NOT NULL")?;
+        let mut born = c.prepare("SELECT time FROM history WHERE rev=?")?;
         let mut rows = q.query([])?;
-        let mut out: HashMap<String, (bool, u64, Total)> = HashMap::new();
+        let (mut out, mut dirs): (HashMap<String, Total>, Vec<(String, u64)>) = Default::default();
         while let Some(r) = rows.next()? {
             let path = r.get_ref(0)?.as_str()?;
-            let top = path.split('/').next().unwrap();
-            if !out.contains_key(top) {
-                out.insert(top.into(), (false, 0, Total { name: top.into(), ..Default::default() }));
+            let ct: Content = postcard::from_bytes(r.get_ref(2)?.as_blob()?)?;
+            if ct.kind == Kind::Dir {
+                dirs.push((path.into(), r.get(1)?));
+                continue;
             }
-            let (live, rev, t) = out.get_mut(top).unwrap();
-            *rev = r.get::<_, u64>(1)?.max(*rev);
-            let Some(b) = r.get_ref(2)?.as_blob_or_null()? else { continue };
-            let ct: Content = postcard::from_bytes(b)?;
-            if ct.kind == Kind::File {
+            for (i, _) in path.match_indices('/') {
+                if !out.contains_key(&path[..i]) {
+                    out.insert(path[..i].into(), Total { time: i64::MIN, ..Default::default() });
+                }
+                let t = out.get_mut(&path[..i]).unwrap();
                 t.files += 1;
                 t.bytes += ct.size;
-            } else if path == top {
-                *live = true;
+                t.time = t.time.max(ct.mtime.div_euclid(1_000_000_000));
             }
         }
-        let mut done = Vec::new();
-        for (live, rev, mut t) in out.into_values() {
-            if live {
-                t.last = last.query_row([rev], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-                done.push(t);
+        for (d, rev) in dirs {
+            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(d) {
+                e.insert(Total { time: born.query_row([rev], |r| r.get(0)).optional()?.unwrap_or(0), ..Default::default() });
             }
         }
-        done.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(done)
+        Ok(out)
     }
 
     /// Bezpośrednia zawartość folderu (pusta ścieżka to całe drzewo), bez przeglądania
@@ -769,6 +768,14 @@ impl Meta {
             };
         }
         Ok(Some(out))
+    }
+
+    /// Rewizja i treść istniejącej ścieżki.
+    pub fn entry(&self, path: &str) -> Result<Option<(u64, Content)>> {
+        let c = &self.db.lock().unwrap().c;
+        let row: Option<(u64, Vec<u8>)> =
+            c.prepare_cached("SELECT rev, content FROM entries WHERE path=? AND content IS NOT NULL")?.query_row([path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        row.map(|(rev, b)| Ok((rev, postcard::from_bytes(&b)?))).transpose()
     }
 
     /// Bieżąca treść ścieżki albo jej wersja z historii.
@@ -1074,8 +1081,9 @@ mod tests {
         assert_eq!(names("dwa/d/sub").unwrap(), ["x"]);
         assert_eq!(names("dwa/ż").unwrap().len(), 0);
         assert!(names("dwa/d.txt").is_none() && names("brak").is_none());
-        let t: Vec<_> = m.totals().unwrap().into_iter().map(|t| (t.name, t.files, t.last.unwrap().1)).collect();
-        assert_eq!(t, [("dwa".into(), 54, "t".into()), ("dwa-obok".into(), 1, "t".into())]);
+        let t = m.totals().unwrap();
+        assert_eq!((t["dwa"].files, t["dwa/d"].files, t["dwa/d/sub"].files, t["dwa-obok"].files), (54, 51, 1, 1));
+        assert!(t["dwa/ż"].files == 0 && t["dwa/ż"].time > 0 && !t.contains_key("a"));
         assert_eq!(m.recent("dwa/d/sub", 9).unwrap().len(), 1);
 
         // Usunięcie folderu to zwykła zmiana: zawartość jest w koszu, sąsiad o podobnej nazwie zostaje.

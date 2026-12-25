@@ -72,9 +72,15 @@ async function api(path, args, body) {
     throw new ApiError(0, "Serwer nie odpowiada. Sprawdź połączenie i spróbuj ponownie.");
   }
   const v = await r.json().catch(() => ({}));
-  if (r.status === 401) { me = null; signIn(); throw new ApiError(401, ""); }
+  if (r.status === 401) signedOut();
   if (!r.ok) throw new ApiError(r.status, v.error || "Błąd serwera " + r.status);
   return v;
+}
+/** Sesja wygasła. Link przeznaczony dla jednej osoby otwieramy po zalogowaniu, w panelu. */
+function signedOut() {
+  me = null;
+  if (scope.page) location.replace("/#/od/" + scope.token); else signIn();
+  throw new ApiError(401, "");
 }
 // Bez URLSearchParams: ono zapisuje spację jako „+”.
 const query = a => Object.entries(a).filter(x => x[1] !== undefined).map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&");
@@ -103,13 +109,18 @@ const day = t => new Date(t * 1000).toLocaleDateString("pl", { dateStyle: "mediu
 const base = p => p.slice(p.lastIndexOf("/") + 1);
 const parent = p => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
 const daysLeft = (v, keep) => Math.max(0, Math.floor((v.until + keep - Date.now() / 1000) / 86400));
-const download = (path, rev) => "/api/download?" + query({ path, rev });
+const download = (path, rev) => "/api/download?" + query({ path, rev, link: scope.token });
+const inside = (dir, name) => dir ? dir + "/" + name : name;
 
 let toastTimer;
 function toast(text) {
-  $("toast").textContent = text;
+  const t = $("toast");
+  t.textContent = text;
+  // Otwarte na nowo trafia nad okno dialogowe, które mogło pojawić się później.
+  if (t.matches(":popover-open")) t.hidePopover();
+  t.showPopover();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $("toast").textContent = "", 6000);
+  toastTimer = setTimeout(() => t.hidePopover(), 6000);
 }
 const failed = e => { if (e.message) toast(e.message); };
 
@@ -160,14 +171,14 @@ const item = (label, run, cls = "") => typeof run === "string"
   ? el("a", { role: "menuitem", class: cls, href: run, download: run.startsWith("/api/") && "", onclick: () => popup.hidePopover() }, label)
   : el("button", { role: "menuitem", class: cls, type: "button", onclick: () => { popup.hidePopover(); Promise.resolve(run()).catch(failed); } }, label);
 
-function openMenu(button, ...kids) {
+function openMenu(button, kids, point) {
   // Naciśnięcie przycisku otwartego menu już je zamknęło; nie otwieramy go od razu na nowo.
   if (shown.button === button && Date.now() - shown.closed < 250) return;
-  popup.replaceChildren(...kids.flat().filter(Boolean));
+  popup.replaceChildren(...kids.filter(Boolean));
   popup.showPopover();
   shown = { button, closed: 0 };
   button.setAttribute("aria-expanded", "true");
-  const b = button.getBoundingClientRect(), m = popup.getBoundingClientRect(), gap = 8;
+  const b = point ? new DOMRect(point.x, point.y, popup.offsetWidth, 0) : button.getBoundingClientRect(), m = popup.getBoundingClientRect(), gap = 8;
   popup.style.left = Math.max(gap, Math.min(b.right - m.width, innerWidth - m.width - gap)) + "px";
   popup.style.top = (b.bottom + m.height + gap <= innerHeight ? b.bottom + 4 : Math.max(gap, b.top - m.height - 4)) + "px";
   popup.querySelector("[role=menuitem]")?.focus({ preventScroll: true });
@@ -175,27 +186,31 @@ function openMenu(button, ...kids) {
 const dots = (name, kids) => el("button", { class: "dots", type: "button", "aria-haspopup": "menu", "aria-expanded": "false", "aria-label": "Opcje: " + name,
   onclick: e => openMenu(e.currentTarget, kids()) }, icon("dots"));
 
-$("me").addEventListener("click", e => openMenu(e.currentTarget,
+$("me").addEventListener("click", e => openMenu(e.currentTarget, [
   el("div", { class: "who" }, avatar(me.avatar), el("div", { class: "name" }, el("strong", {}, me.name), el("span", { class: "sub soft small" }, me.email))),
   info && usage(info.used, info.limit),
   el("hr"),
   item("Ostatnie zmiany", "#/zmiany"),
+  item("Udostępnione", "#/udostepnione"),
   item("Kosz", "#/kosz"),
   el("hr"),
   item("Konto i urządzenia", "#/konto"),
   me.admin && item("Administracja", "#/admin"),
   item(root.dataset.theme === "light" ? "Ciemny motyw" : "Jasny motyw", flipTheme),
   el("hr"),
-  item("Wyloguj", async () => { await api("logout", null, {}); me = null; await signIn(); })));
+  item("Wyloguj", async () => { await api("logout", null, {}); me = null; await signIn(); })]));
 
 // ---- logowanie ----
 
 let me = null, info = null;
+/** Skąd są oglądane pliki: `token` linku albo własne drzewo; `page`: publiczna strona linku. */
+let scope = { token: undefined, page: false, link: null };
 
 function gate(title, ...form) {
   dialog.close();
   $("top").hidden = true;
   opened.clear();
+  clearPicked();
   main.replaceChildren(el("div", { class: "gate" }, $("big").content.cloneNode(true),
     el("div", { class: "card login" }, el("p", { class: "word" }, "broccolino"), el("h1", {}, title), ...form)));
   main.querySelector(".login input")?.focus();
@@ -279,115 +294,90 @@ async function codeGate(code) {
 
 // ---- widoki ----
 
-const at = (tab, path = "") => path || tab !== "pliki" ? "#/" + tab + (path ? "/" + path.split("/").map(encodeURIComponent).join("/") : "") : "#/";
+const at = (tab, path = "") => {
+  const home = scope.token && !scope.page ? "#/od/" + scope.token : "#";
+  return path || tab !== "pliki" ? home + "/" + tab + (path ? "/" + path.split("/").map(encodeURIComponent).join("/") : "") : home + "/";
+};
 const go = async hash => { if (location.hash === hash || (hash === "#/" && !location.hash)) await render(); else location.hash = hash; };
 
 /** Ścieżka: gdzie jestem i jak wrócić. `end` to nazwa widoku innego niż pliki. */
-function pathLine(path, end) {
-  const steps = [["Pliki", "#/"], ...(path ? path.split("/") : []).map((p, i, all) => [p, at("pliki", all.slice(0, i + 1).join("/"))])];
+function pathLine(path, end, ...tools) {
+  const steps = [[scope.link ? scope.link.title : "Pliki", at("pliki")], ...(path ? path.split("/") : []).map((p, i, all) => [p, at("pliki", all.slice(0, i + 1).join("/"))])];
+  if (scope.token && !scope.page) steps.unshift(["Pliki", "#/"]);
   if (end) steps.push([end]);
   const [last] = steps.pop();
   return el("div", { class: "path" },
     el("nav", { "aria-label": "Ścieżka" }, steps.flatMap(([n, to]) => [el("a", { href: to }, n), el("span", { class: "soft", "aria-hidden": "true" }, "/")]), el("h1", {}, last)),
-    path && !end && dots(last, () => folderMenu(path)));
+    ...tools);
+}
+
+/** Stan konta i udostępnienia; potrzebne wszystkim widokom własnych plików. */
+async function loadInfo() {
+  const [o, shares, links] = await Promise.all([api("overview"), api("shares"), api("links")]);
+  info = { ...o, shares, links };
 }
 
 async function page(tab, path) {
-  const [o, shares] = await Promise.all([api("overview"), api("shares")]);
-  info = { ...o, shares };
   const [view, end] = { zmiany: [recentView, "Ostatnie zmiany"], kosz: [trashView, "Kosz"] }[tab] || [treeView];
-  const name = end || base(path);
+  const name = end || base(path) || scope.link?.title;
   document.title = name ? name + " – Broccolino" : "Broccolino";
-  const full = !end && o.limit !== null && o.used > o.limit * 0.95;
+  const o = info, full = !end && !scope.token && o.limit !== null && o.used > o.limit * 0.95;
+  const plus = !end && allowed(path) & UPLOAD && el("button", { class: "dots plus", type: "button", title: "Dodaj", "aria-label": "Dodaj", "aria-haspopup": "menu", "aria-expanded": "false", onclick: e => openMenu(e.currentTarget, newMenu(path)) }, icon("plus"));
   return [
-    pathLine(path, end), !end && path && shareLine(path, shares),
+    pathLine(path, end, plus, path && !end && dots(base(path), () => folderMenu({ path, dir: true }))),
+    !end && shareLine(path),
     full && el("p", { class: "error" }, "Kończy się miejsce: zajęte " + size(o.used) + " z " + size(o.limit) + ". Gdy go zabraknie, nowe pliki zostaną tylko na komputerze."),
     ...await view(path),
   ];
 }
 
-const rights = w => w ? "może zmieniać" : "tylko odczyt";
+// ---- uprawnienia: te same bity co na serwerze ----
+
+const VIEW = 1, DOWNLOAD = 2, EDIT = 4, SHARE = 8, UPLOAD = 16, ALL = 31;
 const inShare = (path, s) => path === s.path || path.startsWith(s.path + "/");
+/** Co wolno mi zrobić w tym miejscu. */
+function allowed(path) {
+  if (scope.link) return scope.link.perms;
+  return info.shares.find(s => !s.mine && inShare(path, s))?.perms ?? ALL;
+}
+const rights = p => {
+  const v = [[VIEW, "wyświetlać"], [DOWNLOAD, "pobierać"], [EDIT, "edytować"], [SHARE, "udostępniać"], [UPLOAD, "wysyłać"]].filter(x => p & x[0]).map(x => x[1]);
+  return "może " + (v.length > 1 ? v.slice(0, -1).join(", ") + " i " + v.at(-1) : v[0]);
+};
 
 const menuNote = text => text && el("p", { class: "soft small" }, text);
 
-function folderMenu(path) {
-  const theirs = info.shares.find(s => !s.mine && (inShare(path, s) || inShare(s.path, { path })));
+const about = f => f.time !== undefined && (f.dir ? files(f.files) + ", " : "") + size(f.size) + (f.time ? " · " + date(f.time) : "");
+
+function folderMenu(f) {
+  const { path } = f, can = allowed(path);
+  const theirs = !scope.token && info.shares.find(s => !s.mine && (inShare(path, s) || inShare(s.path, { path })));
   const own = theirs && theirs.path === path;
-  const top = info.folders.find(f => f.name === path);
   return [
-    menuNote(top && files(top.files) + ", " + size(top.bytes)),
-    menuNote(shareText(path, info.shares)),
-    !theirs && item("Udostępnij…", () => shareDialog(path)),
-    item("Ostatnie zmiany", at("zmiany", path)),
-    item("Usunięte pliki", at("kosz", path)),
+    menuNote(about(f)),
+    menuNote(shareText(path)),
+    !!(can & SHARE) && !(theirs && !inShare(path, theirs)) && item("Udostępnij…", () => shareDialog([f])),
+    !!(can & DOWNLOAD) && item("Pobierz jako ZIP", download(path)),
+    !scope.token && item("Ostatnie zmiany", at("zmiany", path)),
+    !scope.token && item("Usunięte pliki", at("kosz", path)),
     own && item("Zrezygnuj z folderu…", () => leaveDialog(theirs), "red"),
-    !own && !(theirs && !theirs.write) && item("Usuń folder…", () => removeFolder(path, info.keep.deleted, info.shares), "red"),
+    !own && !!(can & EDIT) && item("Przenieś do kosza…", () => removeDialog([f]), "red"),
   ];
 }
 
-function fileMenu(path) {
-  const s = info.shares.find(s => inShare(path, s));
+function fileMenu(f) {
+  const can = allowed(f.path);
   return [
-    item("Pobierz", download(path)),
-    item("Poprzednie wersje", () => details(path)),
-    !(s && !s.mine && !s.write) && item("Usuń…", () => removeFile(path, s), "red"),
+    menuNote(about(f)),
+    menuNote(shareText(f.path)),
+    !!(can & VIEW) && item("Otwórz", at("plik", f.path)),
+    !!(can & SHARE) && item("Udostępnij…", () => shareDialog([f])),
+    !!(can & DOWNLOAD) && item("Pobierz", download(f.path)),
+    !scope.token && item("Poprzednie wersje", () => details(f.path)),
+    !!(can & EDIT) && !(scope.link && !scope.link.folder && !f.path.includes("/")) && item("Przenieś do kosza…", () => removeDialog([f]), "red"),
   ];
 }
-
-/** Kto jeszcze widzi ten folder. */
-function shareText(path, shares) {
-  const s = shares.find(s => inShare(path, s));
-  if (!s) return null;
-  return s.mine
-    ? "Udostępniasz: " + s.guests.map(g => g.name + " (" + rights(g.write) + ")").join(", ") + "."
-    : "Udostępnia: " + s.from.name + " · " + rights(s.write) + ". Nie zajmuje Twojego miejsca.";
-}
-const shareLine = (path, shares) => shareText(path, shares) && el("p", { class: "soft small" }, shareText(path, shares));
-
-/** Pole wyszukujące osobę po kilku literach imienia albo po całym adresie. */
-function personField() {
-  const [row, text] = input("Imię albo cały e-mail osoby", { type: "search", required: true, autocomplete: "off", spellcheck: "false" });
-  const list = el("div", { class: "found", role: "group", "aria-label": "Pasujące osoby", "aria-live": "polite" });
-  let chosen = null, found = [], timer, asked = 0;
-  const choose = p => { chosen = p; text.value = p.name; list.replaceChildren(el("p", { class: "soft small" }, "Wybrano: " + p.name + " · " + p.email)); };
-  const search = async () => {
-    const mine = ++asked, q = text.value.trim();
-    const r = q.length < 2 ? [] : await api("people", { q });
-    if (mine !== asked) return; // w tym czasie wpisano coś innego
-    found = r;
-    list.replaceChildren(...(r.length ? r.map(p => el("button", { type: "button", class: "quiet", onclick: () => choose(p) }, avatar(p.avatar), el("span", { class: "name" }, p.name), el("span", { class: "soft small" }, p.email)))
-      : q.length < 2 ? [] : [el("p", { class: "soft small" }, "Nikt nie pasuje.")]));
-  };
-  text.addEventListener("input", () => { chosen = null; found = []; asked++; clearTimeout(timer); timer = setTimeout(() => search().catch(failed), 200); });
-  const get = async () => {
-    if (!chosen) { clearTimeout(timer); await search(); if (found.length === 1) choose(found[0]); }
-    if (!chosen) throw new Error(found.length ? "Wybierz osobę z listy." : "Nie ma takiej osoby na tym serwerze.");
-    return chosen;
-  };
-  return [el("div", {}, row, list), get];
-}
-
-/** Komu udostępniony jest folder; pozwala dodawać osoby i zmieniać ich prawa. */
-async function shareDialog(path) {
-  const s = (await api("shares")).find(s => s.mine && s.path === path);
-  const [personRow, person] = personField();
-  const [writeRow, write] = select("Co może robić", [["yes", "Oglądać i zmieniać"], ["no", "Tylko oglądać"]], "yes");
-  const give = (user, w) => api("share", null, { path, user, write: w });
-  const again = async () => { await render(); await shareDialog(path); };
-  openDialog("Udostępnij „" + base(path) + "”",
-    s && el("ul", { class: "rows" }, s.guests.map(g => el("li", { class: "person" }, avatar(g.avatar),
-      el("span", { class: "name" }, g.name, el("span", { class: "sub soft small" }, g.email + " · " + rights(g.write))),
-      action(g.write ? "Tylko odczyt" : "Pozwól zmieniać", "quiet", async () => { await give(g.id, !g.write); await again(); }),
-      action("Odbierz", "quiet", async () => { await api("unshare", null, { id: s.id, user: g.id }); toast(g.name + " nie ma już dostępu do tego folderu."); await again(); })))),
-    form("Udostępnij", async () => {
-      const r = await give((await person()).id, write.value === "yes");
-      toast("Folder pojawi się u: " + r.name + ".");
-      await again();
-    }, personRow, writeRow),
-    el("p", { class: "soft small" }, "Folder pojawi się u tej osoby obok jej własnych, także na komputerze. Miejsce zajmuje tylko u Ciebie. Po odebraniu dostępu zniknie u niej."),
-    el("div", { class: "foot" }, closeButton()));
-}
+const menuOf = f => f.dir ? folderMenu(f) : fileMenu(f);
 
 function leaveDialog(s) {
   openDialog("Zrezygnować z folderu „" + base(s.path) + "”?",
@@ -417,13 +407,29 @@ async function treeView(path) {
     if (e.code !== 404) throw e;
     return [empty("Tego folderu już nie ma.")];
   }
-  if (list) return [list];
-  return [empty(path ? "Ten folder jest pusty." : "Nie ma jeszcze żadnych plików. Pojawią się, gdy zainstalujesz Broccolino na komputerze i zalogujesz się w nim swoim e-mailem.")];
+  const given = path || scope.token ? [] : info.links.filter(l => l.incoming && !l.dead);
+  const more = given.length && el("section", {}, el("h2", { class: "soft small" }, "Udostępnione Tobie, tylko w przeglądarce"), el("ul", { class: "tree" }, given.map(givenRow)));
+  if (list || more) return [list, more];
+  return [empty(path || scope.token ? "Ten folder jest pusty." : "Nie ma jeszcze żadnych plików. Pojawią się, gdy zainstalujesz Broccolino na komputerze i zalogujesz się w nim swoim e-mailem.")];
 }
+
+/** Pliki od innej osoby, których nie ma w drzewie, bo wolno je tylko oglądać albo to pojedyncze pliki. */
+function givenRow(l) {
+  const one = l.items.length === 1 && l.items[0], f = one || { name: plural(l.items.length, "pozycja", "pozycje", "pozycji") };
+  return el("li", {}, el("div", { class: "row" }, el("span", { class: "arrow" }),
+    el("a", { class: "name", href: "#/od/" + l.token }, icon(one ? iconOf(one, one.dir) : "folder-shared"), el("span", {}, f.name)),
+    el("span", { class: "soft small num" }, l.from.name),
+    dots(f.name, () => [menuNote("Od: " + l.from.name + " · " + rights(l.perms) + "."), item("Zrezygnuj", async () => { await api("unlink", null, { id: l.id }); await render(); }, "red")])));
+}
+
+const imageName = n => /\.(a?png|jpe?g|jfif|gif|webp|avif|bmp|ico)$/i.test(n);
+const textName = n => /\.(md|markdown|txt|log|csv|json|ya?ml|toml|ini|conf|xml|html?|css|[jt]sx?|py|rs|sh|ps1|bat|sql|c|h|cpp|cs|java|go|php|lsp)$/i.test(n);
+const iconOf = (f, shared) => f.dir ? shared ? "folder-shared" : "folder" : imageName(f.name) ? "image" : textName(f.name) ? "text" : "file";
 
 /** Zawartość folderu razem z tym, co jest w nim rozwinięte. `null`, gdy jest pusty. */
 async function branch(path) {
-  const items = (await api("list", { path: path || undefined })).sort(order);
+  const items = (await api("list", { path: path || undefined, link: scope.token })).sort(order);
+  items.forEach(f => f.path = inside(path, f.name));
   if (!items.length) return null;
   const list = el("ul", { class: "tree" });
   let n = 0;
@@ -431,66 +437,63 @@ async function branch(path) {
   const more = el("li", { class: "more" }, action("Pokaż więcej", "quiet", () => add()));
   async function add() {
     const next = items.slice(n, n += 500);
-    list.append(...await Promise.all(next.map(f => f.dir ? folderNode(path, f) : fileNode(path, f))));
+    list.append(...await Promise.all(next.map(f => f.dir ? folderNode(f) : fileNode(f))));
     if (n < items.length) list.append(more); else more.remove();
   }
   await add();
   return list;
 }
 
-async function folderNode(dir, f) {
-  const path = dir ? dir + "/" + f.name : f.name;
-  const shared = info.shares.find(s => s.path === path);
+/** Wiersz drzewa; `rows` pamięta, co w nim jest, bo zaznaczanie działa na wierszach. */
+const rows = new WeakMap();
+function row(f, arrow) {
+  const shared = !scope.token && (info.shares.some(s => s.path === f.path) || info.links.some(l => !l.incoming && l.items.some(i => i.path === f.path)));
+  const r = el("div", { class: "row" + (picked.has(f.path) ? " on" : "") }, arrow,
+    el("a", { class: "name" + (f.dir ? " dir" : ""), href: at(f.dir ? "pliki" : "plik", f.path), draggable: "false" }, icon(iconOf(f, shared)), el("span", {}, f.name, shared && el("span", { class: "hidden" }, " (udostępnione)"))),
+    el("span", { class: "soft small num" }, size(f.size)),
+    el("span", { class: "soft small num wide" }, f.time ? day(f.time) : ""),
+    dots(f.name, () => menuOf(f)));
+  rows.set(r, f);
+  return r;
+}
+
+async function folderNode(f) {
+  const path = f.path;
   const arrow = el("button", { class: "arrow", type: "button", "aria-label": "Zawartość: " + f.name, onclick: () => flip(!opened.has(path)).catch(failed) }, icon("arrow"));
-  const node = el("li", {}, el("div", { class: "row" }, arrow,
-    el("a", { class: "name", href: at("pliki", path) }, icon(shared ? "folder-shared" : "folder"), el("span", {}, f.name, shared && el("span", { class: "hidden" }, " (udostępniony)"))),
-    dots(f.name, () => folderMenu(path))));
+  const node = el("li", {}, row(f, arrow));
   async function flip(open) {
     if (open) opened.add(path); else opened.delete(path);
     arrow.setAttribute("aria-expanded", open);
-    const inside = open && (await branch(path) || el("p", { class: "soft small none" }, "pusty"));
+    const kids = open && (await branch(path) || el("p", { class: "soft small none" }, "pusty"));
     if (open !== opened.has(path)) return; // w tym czasie kliknięto jeszcze raz
     node.querySelector(":scope > ul, :scope > p")?.remove();
-    if (inside) node.append(inside);
+    if (kids) node.append(kids);
+    countPicked();
   }
   arrow.setAttribute("aria-expanded", "false");
   if (opened.has(path)) await flip(true).catch(() => { opened.delete(path); arrow.setAttribute("aria-expanded", "false"); });
   return node;
 }
 
-function fileNode(dir, f) {
-  const path = dir ? dir + "/" + f.name : f.name;
-  return el("li", {}, el("div", { class: "row" }, el("span", { class: "arrow" }),
-    el("button", { class: "name", type: "button", onclick: () => details(path).catch(failed) }, icon("file"), el("span", {}, f.name)),
-    el("span", { class: "soft small num" }, size(f.size)),
-    el("span", { class: "soft small num wide" }, day(f.time)),
-    dots(f.name, () => fileMenu(path))));
-}
+const fileNode = f => el("li", {}, row(f, el("span", { class: "arrow" })));
 
-function removeFile(path, shared) {
-  openDialog("Usunąć „" + base(path) + "”?",
-    el("p", {}, "Zniknie z serwera i ze wszystkich urządzeń" + (shared ? ", także u osób, którym jest udostępniony" : "") + ". W koszu będzie przez " + plural(Math.round(info.keep.deleted / 86400), "dzień", "dni", "dni") + "."),
-    el("div", { class: "foot" }, closeButton("Anuluj"), action("Usuń", "danger", async () => {
-      await api("delete", null, { path });
+/** Przeniesienie do kosza jednej albo wielu pozycji. */
+function removeDialog(items) {
+  const one = items.length === 1 && items[0], dirs = items.some(f => f.dir);
+  const what = one ? "„" + base(one.path) + "”" : plural(items.length, "pozycję", "pozycje", "pozycji");
+  const shared = !scope.token && items.some(f => info.shares.some(s => inShare(f.path, s) || inShare(s.path, f)));
+  const keep = info && !scope.token && plural(Math.round(info.keep.deleted / 86400), "dzień", "dni", "dni");
+  openDialog("Przenieść do kosza " + what + "?",
+    el("p", {}, one ? "Zniknie z serwera i ze wszystkich urządzeń" : "Znikną z serwera i ze wszystkich urządzeń", shared ? ", także u osób, którym to udostępniono" : "", ".", keep && (one ? " W koszu będzie przez " : " W koszu będą przez ") + keep + "."),
+    dirs && !scope.token && el("p", {}, "Urządzenia połączone dokładnie z usuwanym folderem albo z jego częścią zachowają swoje pliki, ale przestaną je synchronizować."),
+    el("div", { class: "foot" }, closeButton("Anuluj"), action("Przenieś do kosza", "danger", async () => {
+      await api("delete", null, { paths: items.map(f => f.path), link: scope.token });
       dialog.close();
-      toast("Przeniesiono do kosza: " + base(path) + ".");
-      await render();
-    })));
-}
-
-function removeFolder(path, keep, shares) {
-  const shared = shares.some(s => inShare(path, s) || inShare(s.path, { path }));
-  openDialog("Usunąć folder „" + base(path) + "”?",
-    el("p", {}, "Zniknie z serwera i z urządzeń, które synchronizują go jako część większego folderu. Pliki będą w koszu przez " + plural(Math.round(keep / 86400), "dzień", "dni", "dni") + "."),
-    shared && el("p", {}, "Zniknie też u osób, którym jest udostępniony."),
-    el("p", {}, "Urządzenia połączone dokładnie z tym folderem albo z jego częścią zachowają swoje pliki, ale przestaną je synchronizować."),
-    el("div", { class: "foot" }, closeButton("Anuluj"), action("Usuń folder", "danger", async () => {
-      await api("delete", null, { path });
-      dialog.close();
-      toast("Przeniesiono do kosza folder " + base(path) + ".");
-      // Usunięto oglądany folder albo jeden z tych, które widać w drzewie.
-      const here = decodeURIComponent(location.hash.replace(/^#\/(pliki\/?)?/, ""));
-      if (inShare(here, { path })) await go(at("pliki", parent(path))); else await render();
+      dropEditor();
+      toast("Przeniesiono do kosza: " + (one ? base(one.path) : what) + ".");
+      // Usunięto to, co było właśnie otwarte, albo coś, co tylko widać na liście.
+      const here = route().path, gone = items.find(f => inShare(here, f));
+      if (gone) await go(at("pliki", parent(gone.path))); else await render();
     })));
 }
 
@@ -712,33 +715,66 @@ async function adminPage() {
 
 // ---- nawigacja ----
 
+/** Co pokazuje adres: `#/widok/ścieżka`, a w plikach od innej osoby `#/od/TOKEN/widok/ścieżka`. */
+function route() {
+  let parts = location.hash.replace(/^#\/?/, "").split("/"), token = publicToken;
+  if (!publicToken && parts[0] === "od") [, token, ...parts] = parts;
+  const [tab = "", ...rest] = parts;
+  return { token, tab: tab || "pliki", path: rest.map(decodeURIComponent).join("/") };
+}
+const publicToken = location.pathname.match(/^\/s\/([0-9a-z]+)$/)?.[1];
+
 let turn = 0;
 async function render() {
   const mine = ++turn;
-  const [tab, ...rest] = location.hash.replace(/^#\/?/, "").split("/");
-  const path = rest.map(decodeURIComponent).join("/");
+  const { token, tab, path } = route();
   let view;
   let mood = "ok";
+  clearPicked();
+  document.body.classList.toggle("broad", tab === "plik");
   try {
-    const special = { konto: accountPage, admin: adminPage }[tab];
-    if (special) {
-      view = await special();
-      document.title = (tab === "admin" ? "Administracja" : "Konto") + " – Broccolino";
+    if (token) {
+      const link = await api("link", { link: token });
+      if (mine !== turn) return;
+      if (link.locked) return void lockedGate(token);
+      scope = { token, page: !!publicToken, link };
     } else {
-      view = await page(tab || "pliki", path);
+      scope = { token: undefined, page: false, link: null };
+      await loadInfo();
+    }
+    const special = { konto: accountPage, admin: adminPage, udostepnione: sharedPage }[token ? "" : tab];
+    if (special) {
+      document.title = { konto: "Konto", admin: "Administracja", udostepnione: "Udostępnione" }[tab] + " – Broccolino";
+      view = await special();
+    } else if (tab === "plik") {
+      view = await fileView(path);
+    } else if (token && !path && !scope.link.folder && scope.link.count === 1 && scope.link.perms & VIEW) {
+      const [f] = await api("list", { link: token });
+      view = f.dir ? await page("pliki", "") : await fileView(f.name);
+    } else if (token && !(scope.link.perms & VIEW)) {
+      view = [pathLine("")].concat(dropBox());
+    } else {
+      view = await page(token ? "pliki" : tab, path);
     }
   } catch (e) {
     if (e.code === 401) return;
     mood = "bad";
-    view = [empty(el("p", {}, e.message), action("Spróbuj ponownie", "", render))];
+    view = [empty(el("p", {}, e.message), e.code !== 410 && action("Spróbuj ponownie", "", render))];
   }
   // Wolniejsza odpowiedź na poprzednie kliknięcie nie może zastąpić nowszego widoku.
   if (mine !== turn) return;
   feel(mood);
+  dropEditor();
   main.replaceChildren(...view.filter(Boolean));
+  view.ready?.();
 }
 
 async function start() {
+  if (publicToken) {
+    $("top").hidden = false;
+    $("me").hidden = true;
+    return render();
+  }
   const code = location.hash.match(/^#\/haslo\/([0-9a-f]+)$/);
   if (code) return codeGate(code[1]);
   let st;
@@ -751,5 +787,11 @@ async function start() {
   $("top").querySelector(".brand").title = "Wersja " + st.version;
   await render();
 }
-window.addEventListener("hashchange", () => { dialog.close(); popup.hidePopover(); if (location.hash.startsWith("#/haslo/") || !me) return start(); render(); window.scrollTo(0, 0); });
-start();
+window.addEventListener("hashchange", () => {
+  if (keepEditing()) return;
+  dialog.close();
+  popup.hidePopover();
+  if (location.hash.startsWith("#/haslo/") || (!me && !publicToken)) return start();
+  render();
+  window.scrollTo(0, 0);
+});

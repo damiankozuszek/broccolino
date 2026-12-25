@@ -51,8 +51,9 @@ fn panel_guards_and_serves_files() {
     h.1 = old;
     assert_eq!(h.raw("POST", "/api/empty_trash", "", "{}").0, 403, "żądanie obcej strony");
 
-    let (_, o) = h.get("/api/overview");
-    assert_eq!((&o["folders"][0]["name"], &o["folders"][0]["files"]), (&json!("Dom"), &json!(2)));
+    let (_, o) = h.get("/api/list");
+    assert_eq!((&o[0]["name"], &o[0]["files"], &o[0]["size"]), (&json!("Dom"), &json!(2), &json!(9_000_012)));
+    assert!(o[0]["time"].as_i64().unwrap() > 1_700_000_000);
     let (_, head, body) = h.raw("GET", "/api/download?path=Dom%2F%C5%BC%C3%B3%C5%82ty%20folder%2Fdu%C5%BCy%20%231.bin", "", "");
     assert!(body == big && head.contains("application/octet-stream") && head.contains("Content-Length: 9000000"));
     let (_, v) = h.get("/api/versions?path=Dom%2Ft");
@@ -60,7 +61,7 @@ fn panel_guards_and_serves_files() {
     assert_eq!(h.raw("GET", &format!("/api/download?path=Dom%2Ft&rev={first}"), "", "").2, "pierwsza".as_bytes());
     let other = &h.get("/api/versions?path=Dom%2F%C5%BC%C3%B3%C5%82ty%20folder%2Fdu%C5%BCy%20%231.bin").1["items"][0]["rev"];
     let foreign = format!("path=Dom%2Ft&rev={other}");
-    for p in ["path=..%2Fkey.txt", "path=", "path=Dom%2F%C5%BC%C3%B3%C5%82ty%20folder", &foreign, "path=Dom%2Ft&rev=9999"] {
+    for p in ["path=..%2Fkey.txt", "path=", &foreign, "path=Dom%2Ft&rev=9999"] {
         assert_eq!(h.get(&format!("/api/download?{p}")).0, 404, "{p}");
     }
 
