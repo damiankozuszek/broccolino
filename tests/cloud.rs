@@ -119,6 +119,14 @@ fn seen(root: &Path) -> Tree {
 fn online(p: &Path) -> bool {
     fs::symlink_metadata(p).unwrap().file_attributes() & ONLINE_ONLY != 0
 }
+/// Po odczycie Windows zdejmuje oznaczenie z pliku z opóźnieniem kilkudziesięciu milisekund.
+fn on_disk(p: &Path) -> bool {
+    let start = Instant::now();
+    while online(p) && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    !online(p)
+}
 fn attrib(arg: &str, p: &Path) {
     assert!(Command::new("attrib").arg(arg).arg(p).status().unwrap().success());
 }
@@ -165,7 +173,7 @@ fn files_arrive_when_opened() {
     assert!(other("czytaj:", &film).unwrap() == big);
     println!("całe 200 MB: {:?}", start.elapsed());
     assert_eq!(tree(&ra), seen(&rb));
-    assert!(!online(&film));
+    assert!(on_disk(&film));
     // Samo pobranie treści to nie zmiana.
     assert_eq!(b.sync().unwrap(), Stats::default());
     assert_eq!(a.sync().unwrap(), Stats::default());
@@ -187,6 +195,26 @@ fn mixed_sizes_in_one_folder() {
     assert!(b.pending().is_empty());
     assert_eq!(tree(&ra), seen(&rb));
     assert_eq!(b.sync().unwrap(), Stats::default());
+}
+
+/// Jeden program zamyka duży plik w trakcie pobierania, a drugi właśnie go otwiera.
+#[test]
+fn abandoned_download_does_not_hurt_others() {
+    let mut e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a", false), e.client("b", true));
+    for i in 0..6 {
+        fs::write(ra.join(format!("{i}")), bytes(i, 50_000_000)).unwrap();
+    }
+    a.sync().unwrap();
+    b.sync().unwrap();
+    for i in 0..6 {
+        let p = rb.join(format!("{i}"));
+        let q = p.clone();
+        let first = std::thread::spawn(move || other("koniec:100", &q).unwrap());
+        std::thread::sleep(Duration::from_millis(i * 15));
+        assert!(other("czytaj:", &p).unwrap() == bytes(i, 50_000_000));
+        assert_eq!(first.join().unwrap().len(), 100);
+    }
 }
 
 #[test]
@@ -271,7 +299,7 @@ fn explorer_menu_decides_what_stays() {
     assert!(online(&p));
     assert_eq!(other("czytaj:", &p).unwrap(), b"zmieniona");
     settle(&mut b);
-    assert!(!online(&p), "otwarty plik ma zostać na dysku");
+    assert!(on_disk(&p), "otwarty plik ma zostać na dysku");
     // Niewysłanej zmiany nie wolno się pozbyć.
     other("zapisz:niewysłane", &p).unwrap();
     attrib("+u", &p);

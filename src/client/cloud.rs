@@ -102,7 +102,6 @@ struct Inner {
     cfg: Config,
     db: Mutex<rusqlite::Connection>,
     nets: Mutex<Vec<Net>>,
-    cancelled: Mutex<HashSet<i64>>,
     fill: Mutex<Fill>,
     changed: Condvar,
 }
@@ -205,9 +204,6 @@ impl Inner {
             let (mut rest, mut at) = (Vec::new(), from);
             let mut spans = &spans[..];
             while !spans.is_empty() {
-                if self.cancelled.lock().unwrap().contains(&t.transfer) {
-                    bail!("pobieranie anulowane");
-                }
                 let base = spans[0].1;
                 let n = spans.iter().take_while(|s| s.1 - base < WINDOW).count();
                 let (now, later) = spans.split_at(n);
@@ -285,18 +281,16 @@ unsafe extern "system" fn on_fetch(info: *const CF_CALLBACK_INFO, params: *const
     let to = (from + f.RequiredLength as u64).max((f.OptionalFileOffset + f.OptionalLength) as u64);
     let t = Transfer { key: i.ConnectionKey, transfer: i.TransferKey, request: i.RequestKey, done: AtomicI64::new(from as i64) };
     std::thread::spawn(move || {
-        inner.cancelled.lock().unwrap().remove(&t.transfer);
-        if inner.deliver(&t, &id, from, to, size).is_err() {
+        let Err(e) = inner.deliver(&t, &id, from, to, size) else { return };
+        // Nikt już nie czeka: plik zamknięto albo jest już w całości na dysku. Zgłoszenie awarii
+        // mogłoby wtedy trafić do kogoś, kto właśnie otworzył go na nowo.
+        let over = [ERROR_CLOUD_FILE_REQUEST_CANCELED, ERROR_NOT_A_CLOUD_FILE].map(|x| Some(x as i32));
+        if !e.downcast_ref::<std::io::Error>().is_some_and(|e| over.contains(&e.raw_os_error())) {
             // Program, który czeka na plik, ma dostać błąd od razu, a nie po minucie ciszy.
             let at = t.done.load(Relaxed) as u64 / PAGE * PAGE;
             let _ = t.send(STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, null(), at, to.min(size).saturating_sub(at).max(1));
         }
     });
-}
-
-unsafe extern "system" fn on_cancel(info: *const CF_CALLBACK_INFO, _: *const CF_CALLBACK_PARAMETERS) {
-    let inner = &*(*info).CallbackContext.cast::<Inner>();
-    inner.cancelled.lock().unwrap().insert((*info).TransferKey);
 }
 
 /// Czy plik, którego treści nie ma w całości na dysku, został tu zmieniony.
@@ -407,14 +401,12 @@ impl Cloud {
             cfg,
             db: Mutex::new(db),
             nets: Mutex::default(),
-            cancelled: Mutex::default(),
             fill: Mutex::default(),
             keep: AtomicBool::new(false),
             changed: Condvar::new(),
         });
         let table = [
             CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_FETCH_DATA, Callback: Some(on_fetch) },
-            CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, Callback: Some(on_cancel) },
             CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_NONE, Callback: None },
         ];
         let mut key = 0;
