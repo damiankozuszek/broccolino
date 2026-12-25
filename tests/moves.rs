@@ -1,4 +1,5 @@
 //! Przenoszenie, kopiowanie i zmiana nazwy w panelu oraz okna otwierane przez program.
+use broccolino::client::api::{encode, Api};
 use broccolino::client::{init, login, remote::Remote, Client, Config};
 use broccolino::server::{Keep, Server};
 use broccolino::util::to_hex;
@@ -145,6 +146,20 @@ fn program_windows() {
     let url = w.url("wersje", &["ż b.txt".into()], true);
     assert_eq!(url, format!("{}/#/okno/{}/wersje/Dom%2F%C5%BC%20b.txt", w.web, w.code));
     assert_eq!(w.url("kosz", &[], false), format!("{}/#/okno/-{}/kosz", w.web, w.code));
+
+    // Tymi samymi poleceniami posługują się okna udostępniania i wersji.
+    let api = Api::open(&root).unwrap();
+    let path = api.path("ż b.txt");
+    assert_eq!(path, "Dom/ż b.txt");
+    let l = api.post("link", &json!({ "paths": [path], "perms": 3, "until": null })).unwrap();
+    assert!(api.link(l["token"].as_str().unwrap()).starts_with(&format!("{}/s/", w.web)));
+    assert_eq!(api.get("links").unwrap()[0]["items"][0]["path"], "Dom/ż b.txt");
+    let v = api.get(&format!("versions?path={}", encode(&path))).unwrap();
+    let to = e.dir.path().join("wersja.txt");
+    api.save(&path, v["items"][0]["rev"].as_u64(), &to).unwrap();
+    assert_eq!(fs::metadata(&to).unwrap().len(), v["items"][0]["size"].as_u64().unwrap());
+    let err = api.get("versions?path=../x").and_then(|_| api.post("admin/users", &json!({}))).unwrap_err().to_string();
+    assert!(!err.is_empty() && api.save("Dom/nie ma", None, &e.dir.path().join("x")).is_err() && !e.dir.path().join("x").exists());
 
     // Kod działa raz i wpuszcza do plików, ale nie do konta ani administracji.
     let anon = Http(e.web, String::new());

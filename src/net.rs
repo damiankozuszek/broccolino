@@ -172,8 +172,8 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(c)
 }
 
-/// Łączy się z serwerem pod jego portem albo przez panel WWW, jeśli adres zaczyna się od `https://`.
-pub fn open(server: &str) -> Result<Link> {
+/// Samo połączenie (w razie potrzeby szyfrowane) i nazwa hosta z adresu.
+pub fn dial(server: &str) -> Result<(Link, String)> {
     let web = web_address(server);
     let at = web.as_ref().map_or(server, |w| &w.2);
     let mut err = None;
@@ -190,14 +190,23 @@ pub fn open(server: &str) -> Result<Link> {
     let Some(s) = found else {
         return Err(err.context("adres nie wskazuje żadnego hosta")?).with_context(|| format!("brak połączenia z {server}"));
     };
-    let Some((tls, host, _)) = web else { return Ok(s.into()) };
-    let mut link: Link = if tls {
+    let Some((tls, host, _)) = web else { return Ok((s.into(), server.into())) };
+    let link: Link = if tls {
         let name = host.rsplit_once(':').map_or(host, |x| x.0).trim_matches(['[', ']']).to_string();
         rustls::StreamOwned::new(rustls::ClientConnection::new(tls_config()?, name.try_into()?)?, s).into()
     } else {
         s.into()
     };
     prepare(&link)?;
+    Ok((link, host.into()))
+}
+
+/// Łączy się z serwerem pod jego portem albo przez panel WWW, jeśli adres zaczyna się od `https://`.
+pub fn open(server: &str) -> Result<Link> {
+    let (mut link, host) = dial(server)?;
+    if web_address(server).is_none() {
+        return Ok(link);
+    }
     let ask = format!("GET {TUNNEL} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: broccolino\r\nUser-Agent: broccolino\r\n\r\n");
     link.write_all(ask.as_bytes())
         .and_then(|_| link.flush())

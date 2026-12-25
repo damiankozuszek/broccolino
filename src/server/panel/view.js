@@ -181,7 +181,10 @@ async function downloadAll(items) {
 
 const viewUrl = path => "/api/view?" + query({ path, link: scope.token });
 const isMd = n => /\.(md|markdown|mdown|mkd)$/i.test(n);
-const never = n => /\.(zip|7z|rar|gz|xz|iso|exe|msi|dll|bin|pdf|docx?|xlsx?|pptx?|od[tsp]|dwg|mp[34]|m4[av]|mkv|avi|mov|webm|ogg|flac|wav|heic|tiff?|psd|db|sqlite)$/i.test(n);
+/** Tych nie otwieramy jako tekst, choć z bajtów dałoby się coś odczytać. */
+const media = n => /\.(pdf|mp[34]|m4[av]|mkv|avi|mov|webm|ogg|flac|wav|heic|tiff?|psd)$/i.test(n);
+/** Największy plik otwierany w całości; dłuższy tekst pokazujemy we fragmentach tylko do odczytu. */
+const WHOLE = 16 << 20;
 
 async function fileView(path) {
   const name = base(path), can = allowed(path), alone = scope.link && !scope.link.folder && scope.link.count === 1;
@@ -189,24 +192,60 @@ async function fileView(path) {
   const f = { path, name };
   const line = (...tools) => pathLine(alone ? "" : path, null, ...tools, can & DOWNLOAD && alone && el("a", { class: "button", href: download(path), download: true }, "Pobierz"), !alone && dots(name, () => fileMenu(f).filter(x => x?.textContent !== "Otwórz")));
   if (imageName(name)) return imageView(path, line);
-  const cannot = text => [line(), empty(el("p", {}, text), can & DOWNLOAD ? el("a", { class: "button", href: download(path), download: true }, "Pobierz plik") : null)];
-  if (never(name)) return cannot("Tego rodzaju plików nie da się tu wyświetlić.");
-  let r;
-  try { r = await fetch(viewUrl(path)); } catch { throw new ApiError(0, "Serwer nie odpowiada. Sprawdź połączenie i spróbuj ponownie."); }
-  if (r.status === 401) signedOut();
-  if (r.status === 413) return cannot("Ten plik jest za duży, żeby go tu otworzyć.");
-  if (!r.ok) throw new ApiError(r.status, (await r.json().catch(() => ({}))).error || "Błąd serwera " + r.status);
-  const bytes = new Uint8Array(await r.arrayBuffer());
-  if (bytes.subarray(0, 8000).includes(0)) return cannot("Tego rodzaju plików nie da się tu wyświetlić.");
+  const file = new Remote(path), head = await file.read(0, 65536);
+  const swap = view => { dropEditor(); main.replaceChildren(...view.filter(Boolean)); view.ready?.(); };
+  const bytes = () => action("Pokaż bajty", "quiet", () => swap(hexView(file, line)));
+  const cannot = text => [line(), empty(el("p", {}, text), el("p", { class: "steps" }, can & DOWNLOAD ? el("a", { class: "button", href: download(path), download: true }, "Pobierz plik") : null, bytes()))];
+  /** Tekst wyjęty z czegoś innego, więc bez zapisywania. */
+  const extracted = async (b, title, why, back) => {
+    const cs = guessCharset(b);
+    if (!cs) throw new Error("Tego pliku nie da się pokazać jako tekst.");
+    await loadEditor();
+    return editorView({ path, name: title, bytes: b, charset: cs, readOnly: true, why, line: (...x) => line(back, ...x) });
+  };
+  try {
+    if (starts(head, 0x50, 0x4b, 3, 4) || starts(head, 0x50, 0x4b, 5, 6)) return await zipView(file, name, line, swap, extracted, bytes);
+    if (starts(head, 0x1f, 0x8b) && file.size <= WHOLE) return await extracted(await inflate(await file.all(0, file.size), "gzip", WHOLE), name.replace(/\.t?gz$/i, ""), "Rozpakowano do podglądu.");
+  } catch (e) { return cannot(e.message); }
+  if (media(name)) return cannot("Tego rodzaju plików nie da się tu wyświetlić.");
+  const part = file.size > WHOLE;
+  let charset = guessCharset(head, head.length < file.size);
+  if (!charset) return hexView(file, line);
+  const all = part ? null : head.length === file.size ? head : await file.all(0, file.size);
+  if (all) charset = guessCharset(all) || charset;
   await loadEditor();
-  let text, readOnly = !(can & EDIT), why = readOnly && "Tylko do odczytu.";
-  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch {
-    text = new TextDecoder("windows-1250").decode(bytes);
-    readOnly = true;
-    why = "Plik zapisano w starym kodowaniu, więc można go tu tylko obejrzeć.";
-  }
-  const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
-  return editorView({ path, name, text, bom, rev: Number(r.headers.get("X-Rev")), readOnly, why, line });
+  if (part) return partsView(file, name, charset, line);
+  return editorView({ path, name, bytes: all, charset, rev: file.rev, readOnly: !(can & EDIT), why: !(can & EDIT) && "Tylko do odczytu.", line });
+}
+
+/** Ogromny tekst, np. dziennik: po fragmencie, od końca albo od początku. */
+async function partsView(file, name, charset, line) {
+  const LEN = 2 << 20, pages = Math.ceil(file.size / LEN);
+  let n = /\.(log|out|trace)$/i.test(name) ? pages - 1 : 0;
+  const make = async () => {
+    const step = (label, title, to) => el("button", { type: "button", class: "quiet", title, "aria-label": title, disabled: to < 0 || to >= pages, onclick: () => { n = to; make().then(v => { dropEditor(); main.replaceChildren(...v); v.ready(); }).catch(failed); } }, label);
+    const v = editorView({ path: file.path, name, bytes: await file.all(n * LEN, Math.min(LEN, file.size - n * LEN)), charset, readOnly: true, why: "Duży plik: tylko podgląd.", line });
+    v.push(el("div", { class: "steps" }, step("«", "Początek pliku", 0), step("‹", "Wcześniejszy fragment", n - 1), el("span", { class: "soft small" }, "fragment " + (n + 1) + " z " + pages), step("›", "Następny fragment", n + 1), step("»", "Koniec pliku", pages - 1)));
+    return v;
+  };
+  return make();
+}
+
+/** Zawartość archiwum albo tekst dokumentu, który w środku też jest archiwum. */
+async function zipView(file, name, line, swap, extracted, bytes) {
+  const items = await zipList(file), inner = /\.docx$/i.test(name) ? "word/document.xml" : /\.od[tsp]$/i.test(name) ? "content.xml" : null;
+  const list = () => [line(bytes()), el("p", { class: "soft small" }, "W środku: " + files(items.filter(x => !x.name.endsWith("/")).length) + "."), long(items.filter(x => !x.name.endsWith("/")), x => el("li", {},
+    el("span", { class: "name" }, el("button", { type: "button", class: "plain", onclick: async e => {
+      e.target.disabled = true;
+      try {
+        swap(await extracted(await zipRead(file, x), base(x.name), "Plik z archiwum: tylko podgląd.", el("button", { type: "button", class: "quiet", onclick: () => swap(list()) }, "‹ zawartość")));
+      } catch (err) { failed(err); }
+      e.target.disabled = false;
+    } }, x.name)), el("span", { class: "soft small num" }, size(x.size))))];
+  const doc = inner && items.find(x => x.name === inner);
+  if (!doc) return list();
+  const text = documentText(new TextDecoder().decode(await zipRead(file, doc)));
+  return extracted(new TextEncoder().encode(text), name + ".txt", "Sam tekst dokumentu, bez wyglądu.", el("button", { type: "button", class: "quiet", onclick: () => swap(list()) }, "Zawartość"));
 }
 
 async function imageView(path, line) {
@@ -227,7 +266,7 @@ async function imageView(path, line) {
 let editorFile = null;
 /** Edytor jest duży, więc pobiera się dopiero przy pierwszym otwarciu pliku. */
 const loadEditor = () => editorFile ??= new Promise((ok, no) => {
-  document.head.append(el("script", { src: "/editor.js?v=1", onload: ok, onerror: () => { editorFile = null; no(new Error("Nie udało się wczytać edytora.")); } }));
+  document.head.append(el("script", { src: "/editor.js?v=2", onload: ok, onerror: () => { editorFile = null; no(new Error("Nie udało się wczytać edytora.")); } }));
 });
 
 /** Otwarty edytor; `dirty` mówi, że są w nim niezapisane zmiany. */
@@ -250,8 +289,9 @@ function keepEditing() {
   return true;
 }
 
-function editorView({ path, name, text, bom, rev, readOnly, why, line }) {
-  const md = isMd(name), host = el("div", { class: "code" }), page = el("article", { class: "page", tabindex: "0" });
+function editorView({ path, name, bytes, charset, rev, readOnly, why, line }) {
+  let text = decodeAs(bytes, charset), crlf = /\r\n/.test(text), recoded = false;
+  const kind = "lang:" + (name.includes(".") ? name.split(".").at(-1).toLowerCase() : name), md = isMd(name), host = el("div", { class: "code" }), page = el("article", { class: "page", tabindex: "0" });
   const state = el("span", { class: "soft small", role: "status" }, why || "");
   const saveButton = action("Zapisz", "", () => self.save());
   const image = src => /^[a-z][a-z0-9+.-]*:|^\/\//i.test(src) ? null : viewUrl(resolve(parent(path), src));
@@ -263,10 +303,13 @@ function editorView({ path, name, text, bom, rev, readOnly, why, line }) {
     async save(over) {
       if (readOnly) return false;
       const sent = editor.doc();
+      let data;
+      try { data = encodeAs(editor.text(crlf), charset); } catch (e) { wrongCharset(e.message); return false; }
       state.textContent = "Zapisuję…";
       try {
-        const r = await putFile({ path, base: over ?? rev, link: scope.token }, new Blob([bom ? "\ufeff" : "", editor.text()]));
+        const r = await putFile({ path, base: over ?? rev, link: scope.token }, new Blob([data]));
         rev = r.rev;
+        recoded = false;
         self.dirty = editor.doc() !== sent; // ktoś mógł pisać dalej w trakcie zapisywania
         saveButton.disabled = !self.dirty;
         state.textContent = "Zapisano o " + new Date().toLocaleTimeString("pl", { timeStyle: "short" });
@@ -279,11 +322,16 @@ function editorView({ path, name, text, bom, rev, readOnly, why, line }) {
       }
     },
   };
+  function wrongCharset(text) {
+    state.textContent = "Nie zapisano.";
+    openDialog("Nie da się zapisać w tym kodowaniu", el("p", {}, text),
+      el("div", { class: "foot" }, closeButton("Wróć do edytora"), action("Zapisz jako UTF-8", "", async () => { charset = "utf-8"; listCharsets(); dialog.close(); await self.save(); })));
+  }
   function conflict(text) {
     openDialog("Plik zmienił się w międzyczasie", el("p", {}, text[0].toUpperCase() + text.slice(1) + ". Niczego nie nadpisano, a Twoje zmiany są nadal w edytorze."),
       el("div", { class: "foot" }, closeButton("Wróć do edytora"),
         action("Zapisz jako kopię", "quiet", async () => {
-          const r = await putFile({ path, link: scope.token }, new Blob([editor.text()]));
+          const r = await putFile({ path, link: scope.token }, new Blob([encodeAs(editor.text(crlf), charset)]));
           self.dirty = false;
           dialog.close();
           toast("Zapisano jako " + base(r.path) + ".");
@@ -310,17 +358,48 @@ function editorView({ path, name, text, bom, rev, readOnly, why, line }) {
     if (m !== "edit") draw();
     if (m !== "read" && matchMedia("(hover: hover)").matches) editor.focus();
   }
-  const out = [line(state, !readOnly && saveButton), el("div", { class: "editor card" }, el("div", { class: "strip" }, tools, tabs), work)];
-  out.ready = () => {
-    editing = self;
-    editor = Edytor.open(host, {
-      text, name, readOnly, save: () => self.save(),
+  // Pasek pod edytorem: miejsce kursora, rodzaj pliku, kodowanie i końce wierszy.
+  const touch = () => { if (!self.dirty) { self.dirty = true; saveButton.disabled = false; state.textContent = "Niezapisane zmiany"; } };
+  const place = el("span", { class: "place" }), known = localStorage.getItem(kind);
+  const guessed = Edytor.guess(name, text), language = known !== null && (known === "" || Edytor.languages.includes(known)) ? known : guessed;
+  const option = (value, label, on) => el("option", { value, selected: on }, label);
+  const kinds = el("select", { "aria-label": "Rodzaj pliku", title: "Rodzaj pliku", onchange: () => { editor.setLanguage(kinds.value); if (kinds.value === guessed) localStorage.removeItem(kind); else localStorage.setItem(kind, kinds.value); } },
+    option("", "Zwykły tekst", !language), Edytor.languages.map(l => option(l, l, l === language)));
+  const charsets = el("select", { "aria-label": "Kodowanie", title: "Kodowanie", onchange: () => {
+    const [how, cs] = charsets.value.split(":");
+    if (how === "read") {
+      if (self.dirty && !recoded) toast("Najpierw zapisz albo odrzuć zmiany.");
+      else { charset = cs; text = decodeAs(bytes, cs); start(); }
+    } else if (cs !== charset) { charset = cs; recoded = true; touch(); }
+    listCharsets();
+  } });
+  const listCharsets = () => charsets.replaceChildren(
+    option("now:", charsetName(charset), true),
+    el("optgroup", { label: "Odczytaj jako" }, CHARSETS.map(([c, l]) => option("read:" + c, l))),
+    readOnly ? "" : el("optgroup", { label: "Zapisuj jako" }, CHARSETS.filter(c => !READ_ONLY.includes(c[0])).map(([c, l]) => option("save:" + c, l))));
+  listCharsets();
+  const ends = el("select", { "aria-label": "Końce wierszy", title: "Końce wierszy", disabled: readOnly, onchange: () => { crlf = ends.value === "crlf"; touch(); } }, option("lf", "LF", !crlf), option("crlf", "CRLF", crlf));
+  let wrap = localStorage.getItem("wrap") !== "0";
+  const wraps = el("button", { type: "button", class: "tool", title: "Zawijaj długie wiersze", "aria-pressed": wrap, onclick: () => { wrap = !wrap; localStorage.setItem("wrap", wrap ? "1" : "0"); wraps.setAttribute("aria-pressed", wrap); editor.wrap(wrap); } }, "zawijaj");
+  const foot = el("div", { class: "strip foot-strip" }, place, kinds, charsets, ends, wraps);
+  const out = [line(state, !readOnly && saveButton), el("div", { class: "editor card" }, el("div", { class: "strip" }, tools, tabs), work, foot)];
+  function start() {
+    editor?.close();
+    const box = el("div", { class: "root" });
+    host.replaceChildren(box);
+    editor = Edytor.open(box, {
+      text: text.replace(/^\ufeff/, ""), name, language: kinds.value, wrap, readOnly, save: () => self.save(),
+      moved: (l, c, n) => { place.textContent = "wiersz " + l + ", kolumna " + c + (n ? " · zaznaczono " + n : ""); },
       changed: () => {
-        if (!self.dirty) { self.dirty = true; saveButton.disabled = false; state.textContent = "Niezapisane zmiany"; }
+        touch();
         clearTimeout(timer);
         if (work.dataset.mode === "both") timer = setTimeout(draw, 150);
       },
     });
+  }
+  out.ready = () => {
+    editing = self;
+    start();
     saveButton.disabled = true;
     mode(md && (text.trim() || readOnly) ? "read" : "edit");
   };

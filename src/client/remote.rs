@@ -22,13 +22,17 @@ impl Window {
     /// Adres okna pokazującego `what`: `zmiany`, `udostepnione`, `kosz`, a dla plików `udostepnij` albo `wersje`.
     /// `own`: osobne okno programu; w zwykłej przeglądarce panel zachowa zalogowane tam konto.
     pub fn url(&self, what: &str, paths: &[String], own: bool) -> String {
-        let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
         let mut u = format!("{}/#/okno/{}{}/{what}", self.web, if own { "" } else { "-" }, self.code);
         for p in paths {
             u += "/";
-            u += &enc(&if self.path.is_empty() { p.clone() } else { format!("{}/{p}", self.path) });
+            u += &super::api::encode(&self.full(p));
         }
         u
+    }
+
+    /// Ścieżka w całym drzewie dla ścieżki względem połączonego folderu.
+    pub fn full(&self, rel: &str) -> String {
+        if self.path.is_empty() { rel.into() } else { format!("{}/{rel}", self.path) }
     }
 }
 

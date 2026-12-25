@@ -9,7 +9,7 @@ use tiny_http::{Header, Request};
 
 pub(super) type Res<T> = std::result::Result<T, Refuse>;
 
-/// Większych plików edytor nie otwiera.
+/// Tyle treści naraz dostaje edytor; więcej czyta kawałkami.
 const TEXT_MAX: u64 = 8 << 20;
 /// Jak długo można pobierać raz przygotowany wybór.
 const PICK_TIME: Duration = Duration::from_secs(3600);
@@ -315,11 +315,19 @@ impl Panel {
     }
 
     /// Treść do pokazania w panelu: obraz albo tekst dla edytora.
-    pub(super) fn view(&self, s: &Scope, rel: &str) -> Res<File> {
+    pub(super) fn view(&self, s: &Scope, rel: &str, part: Option<(u64, u64)>) -> Res<File> {
         let p = s.need(&self.sh, rel, may::VIEW)?;
         let Some((rev, c)) = s.space.meta.entry(&p)?.filter(|e| e.1.kind == Kind::File) else { return refuse(404, "nie ma takiego pliku") };
         let mut head = common();
         head.push(header("X-Rev", &rev.to_string()));
+        if let Some((from, len)) = part {
+            let from = from.min(c.size);
+            let to = from.saturating_add(len.min(TEXT_MAX)).min(c.size);
+            head.push(header("X-Size", &c.size.to_string()));
+            head.push(header("Content-Type", "application/octet-stream"));
+            self.hold(std::iter::once(&c))?;
+            return Ok(File { head, size: to - from, body: Box::new(Blocks::part(self.sh.clone(), c.chunks, from, to)?) });
+        }
         match image(&p) {
             Some(t) => head.push(header("Content-Type", t)),
             // Nigdy typ zgadnięty z treści: cudzy HTML nie może działać jako część panelu.
@@ -750,7 +758,7 @@ impl Panel {
         if image(&rel).is_none() && !s.real(&rel).is_some_and(|p| image(&p).is_some()) {
             return refuse(404, "to nie jest obraz");
         }
-        self.view(&s, &rel)
+        self.view(&s, &rel, None)
     }
 
     /// Czynności na plikach wspólne dla własnego drzewa i linków. `None`: to nie jest żadna z nich.

@@ -4,6 +4,7 @@ use super::*;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -15,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: &str = "BroccolinoSetup";
 const DONE: u32 = WM_APP + 10;
-const BG: u32 = rgb(11, 18, 13);
+pub(super) const BG: u32 = rgb(11, 18, 13);
 pub(super) const CARD: u32 = rgb(18, 28, 21);
 pub(super) const INK: u32 = rgb(126, 224, 138);
 pub(super) const LEAF: u32 = rgb(95, 203, 112);
@@ -40,6 +41,12 @@ const LABEL: i32 = 27;
 
 pub(super) const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | g << 8 | b << 16
+}
+
+/// Ciemny pasek tytułu, żeby okno było w jednym kolorze.
+pub(super) unsafe fn dark(w: HWND) {
+    let on = 1i32;
+    DwmSetWindowAttribute(w, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&on as *const i32).cast(), 4);
 }
 
 struct Look {
@@ -129,6 +136,7 @@ pub fn show(linked: Option<Linked>, hooks: Hooks) {
         if w.is_null() {
             return;
         }
+        dark(w);
         build(w, hooks);
         if let Some(l) = &linked {
             show_linked(w, l);

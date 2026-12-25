@@ -91,6 +91,11 @@ fn files_made_in_the_browser() {
     // Edytor: obca zmiana nie ginie pod naszą.
     let (code, head, body) = e.ala.raw("GET", "/api/view?path=Dom%2Flista.md", "", "");
     assert!(code == 200 && body == b"# Lista" && head.contains("application/octet-stream"));
+    // Duże i nietypowe pliki panel czyta kawałkami.
+    let part = |q: &str| e.ala.raw("GET", &format!("/api/view?path=Dom%2Flista.md&{q}"), "", "");
+    let (code, h, b) = part("from=2&len=3");
+    assert!(code == 200 && b == b"Lis" && h.contains("X-Size: 7") && h.contains("octet-stream"), "{h}");
+    assert_eq!((part("from=5&len=99").2, part("from=99&len=9").2, part("from=x&len=1").0 != 200), (b"ta".to_vec(), vec![], true));
     let rev: u64 = head.split("X-Rev: ").nth(1).unwrap().split("\r\n").next().unwrap().parse().unwrap();
     let (code, v) = put(&e.ala, "Dom/lista.md", &format!("&base={rev}"), "# Lista\n- mleko");
     assert!(code == 200 && v["rev"].as_u64().unwrap() > rev, "{v}");

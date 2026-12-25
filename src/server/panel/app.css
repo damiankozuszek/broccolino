@@ -247,6 +247,12 @@ input[type=number] { appearance: textfield; } input::-webkit-inner-spin-button, 
 .page pre { margin-block: 14px; padding: 14px; overflow-x: auto; border-radius: 6px; background: var(--hover); font-weight: 400; line-height: 1.5; } .page pre code { padding: 0; background: none; }
 .page img { max-width: 100%; border-radius: 4px; }
 .page hr { height: 1px; border: 0; background: var(--line); margin-block: 22px; }
+.foot-strip { flex-wrap: wrap; border: 0; border-top: 1px solid var(--line); padding: 3px 8px; color: var(--soft); font-size: 13px; }
+.foot-strip .place { flex: 1; min-width: 170px; } .foot-strip select { width: auto; max-width: 190px; min-height: 30px; padding: 2px 6px; border-color: transparent; background: var(--card); color: var(--soft); font-size: 13px; text-overflow: ellipsis; } .foot-strip select:hover { color: var(--stem); border-color: var(--mid); }
+.foot-strip .tool { min-height: 30px; font-size: 13px; }
+.code, .root { min-width: 0; min-height: 0; height: 100%; }
+.hex { height: calc(100dvh - 260px); min-height: 300px; margin: 0; padding: 14px 18px; overflow: auto; font: inherit; font-size: 14px; line-height: 1.5; white-space: pre; }
+button.plain { min-height: 0; padding: 0; border: 0; background: none; color: var(--ink); font-weight: 400; text-align: left; text-transform: none; overflow-wrap: anywhere; } button.plain:hover { color: var(--stem); text-decoration: underline; }
 .wide-table { overflow-x: auto; margin-bottom: 14px; } .page table { border-collapse: collapse; } .page :is(th, td) { padding: 6px 12px; border: 1px solid var(--line); text-align: left; } .page .to-right { text-align: right; } .page .to-center { text-align: center; }
 
 @media (max-width: 640px) {
@@ -258,7 +264,7 @@ input[type=number] { appearance: textfield; } input::-webkit-inner-spin-button, 
   .picking #toast { bottom: 122px; }
   .broad main { padding-block: 10px; }
   .editor { height: calc(100dvh - 176px); margin-inline: -8px; }
-  .strip { flex-wrap: wrap; } .strip .both { display: none; } .page { padding: 16px; }
+  .strip { flex-wrap: wrap; } .strip .both { display: none; } .foot-strip { flex-wrap: nowrap; gap: 2px; } .foot-strip .place { display: none; } .foot-strip select { flex: 1 1 0; min-width: 0; } .page { padding: 16px; }
   .work[data-mode=both] { grid-template-columns: minmax(0, 1fr); } .work[data-mode=both] .page { display: none; }
   .path > .soft { flex: none; max-width: 40%; }
   dialog { padding: 18px; }

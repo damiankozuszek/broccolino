@@ -1,10 +1,13 @@
 //! Klient: wykrywa zmiany lokalne, wysyła je i nanosi zmiany z serwera.
+pub mod api;
 #[cfg(windows)]
 pub mod autostart;
 #[cfg(windows)]
 pub mod browser;
 #[cfg(windows)]
 mod cloud;
+#[cfg(windows)]
+pub mod dialogs;
 #[cfg(windows)]
 pub mod explorer;
 #[cfg(not(windows))]

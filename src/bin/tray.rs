@@ -17,6 +17,7 @@ fn main() {
 mod tray {
     use broccolino::client::autostart::{folders, last_login, remember, save, stop, wide, window, WINDOW};
     use broccolino::client::{browser, connection, explorer, is_virtual, leave_virtual, setup, Client};
+    use broccolino::client::dialogs;
     use broccolino::client::remote::{Account, Remote};
     use broccolino::client::traymenu::{self, Mood, Row};
     use broccolino::proto::META_DIR;
@@ -136,22 +137,19 @@ mod tray {
         });
     }
 
-    /// Otwiera okno panelu: stronę albo rzecz dotyczącą plików.
-    fn panel(what: &str, files: &[PathBuf]) -> anyhow::Result<()> {
-        let first = files.first().cloned().or_else(|| all().first().map(|f| f.root.clone()));
-        let first = first.ok_or_else(|| anyhow::anyhow!("ten komputer nie jest połączony z serwerem"))?;
-        let mut r = Remote::open(&first)?;
-        let mut paths = Vec::new();
-        for f in files {
-            let (root, path) = Remote::place(f)?;
-            if root == r.root && !path.is_empty() {
-                paths.push(path);
-            }
+    /// Otwiera stronę panelu.
+    fn panel(what: &str) -> anyhow::Result<()> {
+        let f = all().first().copied().ok_or_else(|| anyhow::anyhow!("ten komputer nie jest połączony z serwerem"))?;
+        let w = Remote::open(&f.root)?.window()?;
+        browser::app_window(&w.url(what, &[], true), "940,760").unwrap_or_else(|| browser::open(&w.url(what, &[], false)))
+    }
+
+    /// Okno polecenia z menu Eksploratora; wraca po jego zamknięciu.
+    fn window_for(verb: usize, files: Vec<PathBuf>) {
+        match VERBS[verb] {
+            "wersje" => files.into_iter().for_each(dialogs::versions),
+            _ => dialogs::share(files),
         }
-        anyhow::ensure!(files.is_empty() || !paths.is_empty(), "wybierz plik albo folder ze środka połączonego folderu");
-        let w = r.window()?;
-        let size = if files.is_empty() { "940,760" } else { "600,760" };
-        browser::app_window(&w.url(what, &paths, true), size).unwrap_or_else(|| browser::open(&w.url(what, &paths, false)))
     }
 
     /// Łączenie się z serwerem może potrwać, więc menu i okna na nie nie czekają.
@@ -449,7 +447,7 @@ mod tray {
             }
             id => {
                 if let Some(x) = WINDOWS.get(id - PAGES) {
-                    in_background(|| panel(x.1, &[]));
+                    in_background(|| panel(x.1));
                 }
             }
         }
@@ -478,7 +476,7 @@ mod tray {
                     let each = if verb == "wersje" { 1 } else { files.len().max(1) };
                     for part in files.chunks(each).take(5) {
                         let part = part.to_vec();
-                        in_background(move || panel(verb, &part));
+                        std::thread::spawn(move || window_for(i, part));
                     }
                 }
             }
@@ -535,8 +533,8 @@ mod tray {
                 let (to, file) = (window(), PathBuf::from(&args[2]));
                 if !to.is_null() {
                     pass_on(to, verb, &file);
-                } else if let Err(e) = panel(VERBS[verb], &[file]) {
-                    message(&format!("Nie udało się tego otworzyć: {e:#}"), MB_ICONWARNING);
+                } else {
+                    window_for(verb, vec![file]);
                 }
                 return;
             }

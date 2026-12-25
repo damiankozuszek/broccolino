@@ -33,6 +33,11 @@ Panel działa pod adresem `http://ADRES_SERWERA:7421`. Loguje się do niego e-ma
   dostaje dopisek `(2)`. Kopia nie zajmuje dodatkowego dysku na serwerze, ale liczy się do limitu konta.
 - **Trzy kropki** albo prawy przycisk myszy: wszystkie czynności na pliku lub folderze, także poprzednie wersje.
 - **Plus**: nowy plik Markdown lub tekstowy, nowy folder i wysyłanie plików. Pliki można też przeciągnąć na stronę, od razu na wybrany folder.
+- **Edytor:** otwiera każdy plik tekstowy, także bez rozszerzenia. Rozpoznaje ponad sto rodzajów po nazwie albo treści i koloruje
+  składnię, m.in. PowerShell, bash, Python, Rust, Lisp i AutoLISP. Na pasku pod tekstem można zmienić rodzaj pliku, kodowanie i końce
+  wierszy. Pliki w starszych polskich kodowaniach (Windows-1250, ISO-8859-2, CP852) i w UTF-16 zapisują się w tym samym kodowaniu.
+- **Nietypowe pliki:** z dokumentów `.docx` i `.odt` widać sam tekst, z archiwów ZIP spis zawartości, a `.gz` rozpakowuje się do podglądu.
+  Teksty większe niż 16 MB otwierają się we fragmentach, a pozostałe pliki jako bajty.
 - **Wysyłanie i pobieranie:** panel w rogu pokazuje postęp każdego pliku i całości. Anulować można jeden plik albo wszystkie.
   Duże pliki idą w częściach, więc zerwane połączenie nie cofa ich do zera, dopóki karta przeglądarki jest otwarta.
 - **Obrazy** otwierają się na stronie. Kółko myszy, podwójne kliknięcie albo uszczypnięcie przybliża, a przesunięcie w bok
@@ -127,6 +132,8 @@ dostaje czytelny komunikat. Przed zmianą układu bazy serwer zapisuje jej kopi�
 nie uruchomi się na nowszej bazie, więc po takiej aktualizacji nie wystarczy wrócić do poprzedniego obrazu. Przywrócenie
 kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczność.
 
+**Z wersji 0.4.3 na 0.4.4:** nic nie trzeba zmieniać.
+
 **Z wersji 0.4.2 na 0.4.3:** nic nie trzeba zmieniać. Synchronizacja działa z każdym serwerem 0.4, ale okna programu dla Windows
 (udostępnianie, wersje, kosz) i dane konta w menu ikony wymagają serwera 0.4.3.
 
@@ -163,7 +170,9 @@ panel w przeglądarce, folder lokalny i konfigurację.
 **Prawy przycisk w Eksploratorze:** pozycja „Broccolino” na plikach i folderach z serwera pozwala je udostępnić albo przywrócić
 poprzednią wersję pliku. W Windows 11 jest pod „Pokaż więcej opcji” (albo Shift i prawy przycisk).
 
-Te okna rysuje przeglądarka. Edge, Chrome, Brave i Vivaldi pokazują je jako osobne okna, a inne, np. Firefox, jako kartę.
+Oba polecenia otwierają zwykłe okna Windows. W oknie wersji można też zapisać starszą wersję obok, bez przywracania.
+
+Ostatnie zmiany, udostępnienia i kosz z menu ikony pokazuje przeglądarka: Edge, Chrome, Brave i Vivaldi w osobnym oknie, inne w karcie.
 Nie trzeba się w nich logować, ale dają dostęp tylko do plików: ustawienia konta i administracja wymagają hasła w panelu.
 
 **Konfiguracja** pokazuje połączenie. Program nie przechowuje hasła, tylko klucz tego komputera, więc kropki w polu hasła są

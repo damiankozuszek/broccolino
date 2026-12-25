@@ -181,6 +181,7 @@ impl Panel {
             "/search.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/search.js"))),
             "/move.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/move.js"))),
             "/photo.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/photo.js"))),
+            "/formats.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/formats.js"))),
             "/transfers.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/transfers.js"))),
             "/window.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/window.js"))),
             "/view.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/view.js"))),
@@ -247,7 +248,10 @@ impl Panel {
                 }
                 Ok(f)
             })),
-            ("/api/view", Method::Get) => Some(self.scope(&rq, token).and_then(|s| self.view(&s, args.get("path").map_or("", String::as_str)))),
+            ("/api/view", Method::Get) => Some(self.scope(&rq, token).and_then(|s| {
+                let n = |k: &str| args.get(k).map(|v| v.parse()).transpose();
+                self.view(&s, args.get("path").map_or("", String::as_str), n("from")?.zip(n("len")?))
+            })),
             _ => None,
         };
         let r = match file {

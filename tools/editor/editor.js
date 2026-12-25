@@ -3,8 +3,8 @@ import { EditorState, Compartment, EditorSelection } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab, undo, redo } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches, openSearchPanel, search } from "@codemirror/search";
-import { autocompletion, completionKeymap, closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
-import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit, syntaxHighlighting, HighlightStyle, LanguageDescription } from "@codemirror/language";
+import { completeAnyWord, autocompletion, completionKeymap, closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit, syntaxHighlighting, HighlightStyle, LanguageDescription, LanguageSupport, StreamLanguage } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { tags as t } from "@lezer/highlight";
@@ -21,6 +21,10 @@ const colors = HighlightStyle.define([
   { tag: [t.string, t.special(t.string), t.regexp], color: "var(--c-text)" },
   { tag: [t.number, t.bool, t.null, t.atom], color: "var(--c-num)" },
   { tag: [t.function(t.variableName), t.function(t.propertyName), t.className, t.typeName, t.tagName], color: "var(--c-name)" },
+  { tag: [t.standard(t.variableName), t.standard(t.name), t.labelName, t.namespace, t.macroName, t.annotation], color: "var(--c-name)" },
+  { tag: [t.definition(t.variableName), t.definition(t.function(t.variableName)), t.definition(t.typeName)], color: "var(--stem)", fontWeight: "700" },
+  { tag: [t.special(t.variableName), t.self, t.escape, t.special(t.brace)], color: "var(--c-link)" },
+  { tag: [t.operator, t.bracket, t.punctuation, t.separator, t.derefOperator], color: "var(--soft)" },
   { tag: [t.propertyName, t.attributeName], color: "var(--stem)" },
   { tag: [t.comment, t.quote, t.meta], color: "var(--soft)", fontStyle: "italic" },
   { tag: [t.processingInstruction, t.monospace], color: "var(--c-text)" },
@@ -99,17 +103,120 @@ const commands = {
   link: insert("[$](https://)", "https://", 8), table: insert("\n| Kolumna | Kolumna |\n| --- | --- |\n|  |  |\n", "Kolumna", 7),
 };
 
+/** Opis prostego języka: komentarze, napisy, liczby i słowa kluczowe. */
+function simple({ comment, block, words, builtin, word, strings, number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i, first, extra, caseless = true, lineComment }) {
+  const set = s => new Set(s.split(" ")), key = set(words), known = set(builtin || "");
+  function token(s, st) {
+    if (st.inside) {
+      const end = st.inside;
+      if (end === '"') { for (let c; (c = s.next());) { if (c === "\\" && strings !== "raw") s.next(); else if (c === '"') { st.inside = null; break; } } return "string"; }
+      if (s.skipTo(end)) { s.pos += end.length; st.inside = null; } else s.skipToEnd();
+      return "comment";
+    }
+    if (s.sol()) { st.define = false; const t = first?.(s); if (t) return t; }
+    if (s.eatSpace()) return null;
+    if (block && s.match(block[0])) { st.inside = block[1]; return token(s, st) || "comment"; }
+    if (s.match(comment)) { s.skipToEnd(); return "comment"; }
+    const t = extra?.(s, st);
+    if (t) return t;
+    if (s.peek() === '"') { s.next(); st.inside = '"'; const r = s.eol() ? "string" : token(s, st); if (strings === "raw") st.inside = null; return r; }
+    if (s.match(number) && !(s.peek() && /[\w:]/.test(s.peek()))) return "number";
+    const m = s.match(word);
+    if (!m) { s.next(); return /[()[\]{}]/.test(s.current()) ? "bracket" : null; }
+    const w = caseless ? m[0].toLowerCase() : m[0];
+    if (st.define) { st.define = false; return "def"; }
+    if (/^defun(-q)?$/.test(w)) st.define = true;
+    return key.has(w) ? "keyword" : known.has(w) || /^(vla|vlax|vlr|vl)-/.test(w) ? "builtin" : null;
+  }
+  return StreamLanguage.define({
+    token,
+    startState: () => ({ inside: null, define: false }),
+    languageData: { commentTokens: { line: lineComment, block: block && { open: block[0], close: block[1] } } },
+  });
+}
+const autolisp = () => simple({
+  block: [";|", "|;"], comment: /^;/, lineComment: ";", word: /^[^\s()'"`;,]+/,
+  words: "defun defun-q lambda setq set quote function if cond while repeat foreach progn and or not t nil pi *error* princ command command-s vl-cmdf load exit quit",
+  builtin: "abs acad_colordlg action_tile alert alloc angle angtof angtos append apply arx arxload ascii assoc atan atof atoi atom atoms-family autoarxload autoload bitwise boole boundp caddr cadr caar cdar cddr cadddr car cdr chr client_data_tile close cons cos cvunit dictadd dictnext dictremove dictrename dictsearch dimx_tile dimy_tile distance distof done_dialog end_image end_list entdel entget entlast entmake entmakex entmod entnext entsel entupd eq equal eval exp expt fill_image findfile fix float gc gcd get_attr get_tile getangle getcfg getcname getcorner getdist getenv getfiled getint getkword getorient getpoint getreal getstring getvar graphscr grclear grdraw grread grtext grvecs handent help initget inters itoa last length list listp load_dialog log logand logior lsh mapcar max mem member menucmd min minusp mode_tile namedobjdict nentsel nentselp new_dialog nth null numberp open osnap polar prin1 print prompt read read-char read-line redraw regapp rem reverse rtos set_tile setcfg setenv setvar sin slide_image snvalid sqrt ssadd ssdel ssget ssgetfirst sslength ssmemb ssname ssnamex sssetfirst start_dialog start_image start_list startapp strcase strcat strlen subst substr tablet tblnext tblobjname tblsearch terpri textbox textpage textscr trace trans type unload_dialog untrace vector_image ver vports wcmatch write-char write-line xdroom xdsize xload zerop",
+  extra: s => s.eat("'") || s.eat("`") ? "atom" : null,
+});
+const batch = () => simple({
+  comment: /^(@?rem\b|::)/i, lineComment: "REM ", word: /^[\w.$-]+/, strings: "raw",
+  words: "if else exist not defined errorlevel for in do goto call exit setlocal endlocal shift pause equ neq lss leq gtr geq",
+  builtin: "echo set cd chdir md mkdir rd rmdir del erase copy xcopy robocopy move ren rename type start title color cls dir pushd popd attrib find findstr sort tasklist taskkill reg net sc ping ipconfig powershell cmd assoc ftype ver vol date time where timeout choice off on",
+  first: s => s.match(/^\s*:[^:\s]\S*/) ? "labelName" : null,
+  extra: s => s.match(/^%(~?[\w~]*\d|\*|%~?\w+|[^%\s]+%)/) || s.match(/^![^!\s]+!/) ? "variableName.special" : s.match(/^\/[\w?]+/) ? "attributeName" : null,
+});
+const log = () => simple({
+  comment: /^(#|\/\/)/, word: /^[\p{L}\p{N}_-]+/u, words: "error fatal panic critical exception failed failure err błąd", builtin: "warn warning notice ostrzeżenie", number: /^\d+([.:,/-]\d+)*/,
+  first: s => s.match(/^\[?\d{4}-\d\d-\d\d[T ]?[\d:.,]*(Z|[+-]\d\d:?\d\d)?\]?/) ? "meta" : null, extra: s => s.match(/^\b(info|debug|trace)\b/i) ? "atom" : null,
+});
+const own = (name, make) => LanguageDescription.of({ name, load: async () => new LanguageSupport(make()) });
+/** Wszystkie języki; własne na początku, bo o nie pyta się najczęściej. */
+const all = [own("AutoLISP", autolisp), own("Batch (cmd)", batch), own("Dziennik (log)", log), ...languages];
+
+// Rozszerzenia, których nie zna lista CodeMirror, i pliki rozpoznawane po całej nazwie.
+const byEnding = {
+  AutoLISP: "lsp mnl", C: "dcl ino pde", "Batch (cmd)": "bat cmd btm nt", "Dziennik (log)": "log out trace", "C++": "inl ipp tpp glsl hlsl vert frag comp metal cu", "C#": "csx cake", PowerShell: "ps1xml pssc psrc",
+  Shell: "zsh fish ash dash command profile envrc ebuild install", "Common Lisp": "lsp.txt asd emacs", Scheme: "rkt sld", Python: "pyi pyx pxd pyt wsgi gyp gypi sage", Rust: "ron",
+  XML: "xaml csproj vbproj fsproj vcxproj filters props targets config resx settings manifest plist kml gpx xslt wsdl xsd rss atom opf ncx rels drawio fodt fods fb2 xul qrc ui tmx dae x3d mxl musicxml nuspec wxs cui rng sch",
+  JSON: "geojson topojson webmanifest har ipynb jsonc json5 jsonl ndjson avsc code-workspace excalidraw gltf arb", YAML: "yml.dist clang-format cff sls",
+  "Properties files": "cfg conf cnf inf reg env editorconfig gitconfig gitmodules desktop service socket timer mount url lng lang prefs theme iss isl arg dsp prj htaccess npmrc yarnrc pylintrc flake8 repo", TOML: "lock",
+  "VB.NET": "bas cls frm vba", VBScript: "vbs wsf", SQL: "ddl dml", LaTeX: "sty bib bbx cbx dtx ins", JavaScript: "mjs cjs es6 jsm gs", TypeScript: "mts cts", HTML: "xhtml shtml hta ejs hbs mustache njk", Groovy: "gradle jenkinsfile", Ruby: "gemspec rake podspec ru",
+  diff: "patch rej", Pascal: "dpr dpk lpr pp", Perl: "t cgi", Nginx: "nginx", Tcl: "tk", "Web IDL": "webidl", ProtoBuf: "protodevel", Go: "mod work", Troff: "1 man", PHP: "phtml php5 inc", Lua: "rockspec nse", Octave: "matlab", Dockerfile: "dockerfile containerfile",
+};
+const endings = new Map(Object.entries(byEnding).flatMap(([name, list]) => list.split(" ").map(e => [e, name])));
+const byName = [[/^(Dockerfile|Containerfile)(\..+)?$/i, "Dockerfile"], [/^\.?(bash(rc|_profile|_aliases|_history)|zshrc|zprofile|profile|kshrc)$/i, "Shell"], [/^(Makefile|GNUmakefile|Kbuild)$/i, "Shell"], [/^(Jenkinsfile)$/i, "Groovy"], [/^(Gemfile|Rakefile|Vagrantfile|Podfile|Brewfile)$/i, "Ruby"], [/^\.(env|gitignore|dockerignore|gitattributes)(\..+)?$/i, "Properties files"], [/^(nginx\.conf)$/i, "Nginx"], [/^(crontab|fstab|hosts|sshd?_config)$/i, "Properties files"], [/^\.?(emacs)$/i, "Common Lisp"], [/^acad\w*\.(lsp|mnl)$/i, "AutoLISP"]];
+const shebang = [[/python/, "Python"], [/\b(ba|z|k|da|a)?sh\b/, "Shell"], [/pwsh|powershell/, "PowerShell"], [/node|deno|bun/, "JavaScript"], [/perl/, "Perl"], [/ruby/, "Ruby"], [/php/, "PHP"], [/lua/, "Lua"], [/sbcl|clisp|emacs/, "Common Lisp"], [/guile|racket/, "Scheme"], [/Rscript/, "R"], [/tclsh|wish/, "Tcl"], [/groovy/, "Groovy"], [/rust-script|cargo/, "Rust"]];
+
+/** Rodzaj pliku po nazwie, a gdy ona nic nie mówi, po treści. Pusty napis to zwykły tekst. */
+function guess(name, text) {
+  if (isMarkdown(name)) return "Markdown";
+  const known = byName.find(x => x[0].test(name))?.[1] || endings.get(name.toLowerCase().split(".").at(-1)) || LanguageDescription.matchFilename(languages, name)?.name;
+  if (known) return known;
+  const top = text.slice(0, 4000), line = top.split("\n", 1)[0];
+  if (line.startsWith("#!")) return shebang.find(x => x[0].test(line))?.[1] || "";
+  if (/^\s*<\?xml|^\s*<(svg|project|configuration)\b/i.test(top)) return "XML";
+  if (/^\s*<(!doctype html|html)\b/i.test(top)) return "HTML";
+  if (/^\s*<\?php/.test(top)) return "PHP";
+  if (/^\s*[[{]/.test(top) && /["\]}]\s*[:,\]}]/.test(top)) { try { JSON.parse(text); return "JSON"; } catch { /* to nie JSON */ } }
+  if (/^(diff --git|--- .+\n\+\+\+ |Index: )/m.test(top)) return "diff";
+  if (/^\s*(;.*\n|\s)*\((defun|setq|vl-load-com|princ|command)\b/i.test(top)) return /\(defun\s+c:|\bvl(ax?|r)?-|\((ssget|entget|getvar|princ\))/i.test(text) ? "AutoLISP" : "Common Lisp";
+  if (/^\s*(@echo off|rem |setlocal)/im.test(top)) return "Batch (cmd)";
+  if (/^\s*(param\s*\(|\[CmdletBinding|#requires|function \w+-\w+|\$\w+\s*=.*\b[A-Z]\w+-[A-Z]\w+)/im.test(top)) return "PowerShell";
+  if (/^(use \w+(::\w+)|(pub )?(fn|struct|enum|mod) \w+|#!?\[\w+)/m.test(top)) return "Rust";
+  if (/^(from [\w.]+ import |import \w+(\.\w+)*( as \w+)?\s*$|def \w+\(.*\).*:\s*$)/m.test(top)) return "Python";
+  if (/^\s*(select .+ from|create (table|view|database)|insert into)\b/im.test(top)) return "SQL";
+  if (/^\[[^\]\n]+\]\s*$/m.test(top) && /^[\w. -]+\s*=/m.test(top)) return "Properties files";
+  if (/^\[?\d{4}-\d\d-\d\d[T ]\d\d:\d\d/m.test(top)) return "Dziennik (log)";
+  return "";
+}
+
+/** Wcięcie używane w pliku, żeby nowe wiersze do niego pasowały. */
+function indentOf(text) {
+  const n = {};
+  let last = 0;
+  for (const l of text.slice(0, 40000).split("\n")) {
+    if (!l.trim()) continue;
+    if (l[0] === "\t") { n.tab = (n.tab || 0) + 1; continue; }
+    const w = l.search(/\S/), d = Math.abs(w - last);
+    if (d > 1 && d < 9) n[d] = (n[d] || 0) + 1;
+    last = w;
+  }
+  const best = Object.entries(n).sort((a, b) => b[1] - a[1])[0]?.[0];
+  return !best ? "  " : best === "tab" ? "\t" : " ".repeat(best);
+}
+
 const isMarkdown = name => /\.(md|markdown|mdown|mkd)$/i.test(name);
 
 /** Zakłada edytor w `host`. Własny korzeń cienia, bo tylko tam styl może wejść bez „unsafe-inline”. */
-function open(host, { text, name, readOnly, changed, save }) {
+function open(host, { text, name, language, wrap = true, readOnly, changed, moved, save }) {
   const root = host.attachShadow({ mode: "open" }), box = document.createElement("div");
   root.append(box);
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(":host{display:block;min-height:0;min-width:0} div:first-child{height:100%}");
   root.adoptedStyleSheets = [sheet];
-  const md = isMarkdown(name), lang = new Compartment(), lock = new Compartment();
-  const crlf = text.includes("\r\n");
+  const md = isMarkdown(name), lang = new Compartment(), lines = new Compartment();
   const keys = md ? [{ key: "Mod-b", run: commands.bold }, { key: "Mod-i", run: commands.italic }, { key: "Mod-k", run: commands.link }] : [];
   const view = new EditorView({
     parent: box, root,
@@ -117,20 +224,34 @@ function open(host, { text, name, readOnly, changed, save }) {
       doc: text,
       extensions: [
         lineNumbers(), highlightActiveLineGutter(), highlightSpecialChars(), history(), foldGutter(), drawSelection(), dropCursor(),
-        EditorState.allowMultipleSelections.of(true), indentOnInput(), bracketMatching(), closeBrackets(), autocompletion(), rectangularSelection(), crosshairCursor(),
-        highlightActiveLine(), highlightSelectionMatches(), search({ top: true }), syntaxHighlighting(colors), look, polish, EditorView.lineWrapping, indentUnit.of("  "),
+        EditorState.allowMultipleSelections.of(true), indentOnInput(), bracketMatching(), closeBrackets(), autocompletion(), EditorState.languageData.of(() => [{ autocomplete: completeAnyWord }]), rectangularSelection(), crosshairCursor(),
+        highlightActiveLine(), highlightSelectionMatches(), search({ top: true }), syntaxHighlighting(colors), look, polish, lines.of(wrap ? EditorView.lineWrapping : []), indentUnit.of(indentOf(text)),
         keymap.of([{ key: "Mod-s", preventDefault: true, run: () => { save?.(); return true; } }, ...keys, ...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, ...completionKeymap, indentWithTab]),
-        lang.of(md ? markdown({ base: markdownLanguage, codeLanguages: languages }) : []),
-        lock.of([EditorState.readOnly.of(!!readOnly), EditorView.editable.of(!readOnly)]),
+        lang.of([]),
+        EditorState.readOnly.of(!!readOnly), readOnly ? EditorView.contentAttributes.of({ inputmode: "none" }) : [],
         EditorView.contentAttributes.of({ "aria-label": "Treść pliku " + name, spellcheck: md ? "true" : "false" }),
-        EditorView.updateListener.of(u => { if (u.docChanged) changed?.(); }),
+        EditorView.updateListener.of(u => { if (u.docChanged) changed?.(); if (u.docChanged || u.selectionSet) tell(); }),
       ],
     }),
   });
-  if (!md) LanguageDescription.matchFilename(languages, name)?.load().then(l => view.dispatch({ effects: lang.reconfigure(l) })).catch(() => {});
+  function tell() {
+    const s = view.state, r = s.selection.main, l = s.doc.lineAt(r.head);
+    moved?.(l.number, r.head - l.from + 1, s.selection.ranges.reduce((a, x) => a + x.to - x.from, 0));
+  }
+  let turn = 0;
+  async function setLanguage(n) {
+    const mine = ++turn;
+    let l = [];
+    if (n === "Markdown") l = markdown({ base: markdownLanguage, codeLanguages: all });
+    else if (n) l = await all.find(x => x.name === n)?.load().catch(() => []) || [];
+    if (mine === turn) view.dispatch({ effects: lang.reconfigure(l) });
+  }
+  setLanguage(language ?? guess(name, text));
+  setTimeout(tell);
   return {
     // Końce wierszy zostają takie, jakie były w pliku.
-    text: () => view.state.sliceDoc().replace(/\r?\n/g, crlf ? "\r\n" : "\n"),
+    text: crlf => view.state.sliceDoc().replace(/\r?\n/g, crlf ? "\r\n" : "\n"),
+    setLanguage, wrap: on => view.dispatch({ effects: lines.reconfigure(on ? EditorView.lineWrapping : []) }),
     run: cmd => { commands[cmd](view); if (cmd !== "find") view.focus(); },
     focus: () => view.focus(),
     doc: () => view.state.doc,
@@ -174,4 +295,4 @@ function preview(text, image) {
   return [...body.childNodes].map(n => document.importNode(n, true));
 }
 
-window.Edytor = { open, preview, isMarkdown };
+window.Edytor = { open, preview, isMarkdown, guess, languages: all.map(l => l.name).sort((a, b) => a.localeCompare(b, "pl")) };
