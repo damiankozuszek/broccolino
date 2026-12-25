@@ -139,23 +139,40 @@ mod tray {
         }
     }
 
-    /// Uproszczony brokuł z kopułą z liter „o”; kropka w rogu oznacza kłopot albo trwające sprawdzanie.
+    /// Ten sam brokuł ze znaków co w karcie przeglądarki (panel/icon.svg): „oOo”, a pod nim „^ ^” i „u”.
+    /// Kropka w rogu oznacza kłopot albo trwające sprawdzanie.
     pub fn picture(size: usize, dot: Option<[u8; 3]>) -> Vec<u8> {
         const SUB: usize = 4;
+        const TILE: [u8; 3] = [11, 18, 13];
         let shape = |x: f32, y: f32| -> Option<[u8; 3]> {
-            let hit = |cx: f32, cy: f32, r: f32| (x - cx).powi(2) + (y - cy).powi(2) <= r * r;
+            let far = |cx: f32, cy: f32| (x - cx).hypot(y - cy);
+            // Kreska z zaokrąglonymi końcami od punktu a do b.
+            let line = |a: (f32, f32), b: (f32, f32), w: f32| {
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                far(a.0 + t * dx, a.1 + t * dy) <= w / 2.0
+            };
+            let o = |cx: f32, cy: f32, rx: f32, ry: f32| {
+                let inside = |d: f32| ((x - cx) / (rx + d)).hypot((y - cy) / (ry + d)) <= 1.0;
+                inside(1.3) && !inside(-1.3)
+            };
+            let eye = |l: f32| line((l, 22.0), (l + 3.0, 17.4), 2.6) || line((l + 3.0, 17.4), (l + 6.0, 22.0), 2.6);
+            // Kafelek z zaokrąglonymi rogami.
+            if far(x.clamp(7.0, 25.0), y.clamp(7.0, 25.0)) > 7.0 {
+                return None;
+            }
             if let Some(c) = dot {
-                if hit(24.5, 24.5, 7.0) {
-                    return Some(c);
+                let d = far(24.5, 24.5);
+                if d <= 8.5 {
+                    return Some(if d <= 6.5 { c } else { TILE });
                 }
             }
-            // Trzy różyczki „o”: jasny brzeg i ciemny środek; środkowa leży z przodu.
-            for (cx, cy, r) in [(16.0, 9.5, 9.0), (8.0, 13.0, 7.5), (24.0, 13.0, 7.5)] {
-                if hit(cx, cy, r) {
-                    return Some(if hit(cx, cy, r - 3.0) { [35, 122, 59] } else { [95, 203, 112] });
-                }
+            if o(6.6, 9.6, 3.0, 3.5) || o(16.0, 8.2, 3.6, 5.0) || o(25.4, 9.6, 3.0, 3.5) {
+                return Some([95, 203, 112]);
             }
-            ((10.0..22.0).contains(&x) && (18.0..30.5).contains(&y)).then_some([197, 232, 165])
+            let mouth = y >= 25.5 && (far(16.0, 25.5) - 2.8).abs() <= 1.2;
+            let ends = line((13.2, 24.3), (13.2, 25.5), 2.4) || line((18.8, 24.3), (18.8, 25.5), 2.4);
+            Some(if eye(6.0) || eye(20.0) || mouth || ends { [197, 232, 165] } else { TILE })
         };
         let mut out = Vec::with_capacity(size * size * 4);
         for y in 0..size {
@@ -308,7 +325,9 @@ mod tray {
         fn picture_has_shape_and_dot() {
             let at = |p: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&p[(y * 32 + x) * 4..][..4]).unwrap();
             let p = super::picture(32, None);
-            assert_eq!((p.len(), at(&p, 0, 0)[3], at(&p, 16, 16)), (4096, 0, [112, 203, 95, 255]));
+            // Przezroczysty róg, brzeg środkowego „O”, jego środek i lewe oko.
+            assert_eq!((p.len(), at(&p, 0, 0)[3], at(&p, 16, 3)), (4096, 0, [112, 203, 95, 255]));
+            assert_eq!((at(&p, 16, 8), at(&p, 8, 18)), ([13, 18, 11, 255], [165, 232, 197, 255]));
             assert_eq!(at(&super::picture(32, Some([1, 2, 3])), 24, 24), [3, 2, 1, 255]);
         }
     }
