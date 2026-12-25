@@ -3,32 +3,10 @@ use broccolino::server::{Keep, Server};
 use broccolino::util::to_hex;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::Write;
 
-struct Http(SocketAddr, String);
-
-impl Http {
-    /// Zwraca kod, nagłówki i treść.
-    fn raw(&self, method: &str, path: &str, extra: &str, body: &str) -> (u16, String, Vec<u8>) {
-        let mut s = TcpStream::connect(self.0).unwrap();
-        let cookie = &self.1;
-        write!(s, "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nCookie: {cookie}\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        let mut b = Vec::new();
-        s.read_to_end(&mut b).unwrap();
-        let end = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let head = String::from_utf8(b[..end].to_vec()).unwrap();
-        (head[9..12].parse().unwrap(), head, b[end + 4..].to_vec())
-    }
-    fn get(&self, path: &str) -> (u16, Value) {
-        let (code, _, b) = self.raw("GET", path, "", "");
-        (code, serde_json::from_slice(&b).unwrap_or_default())
-    }
-    fn post(&self, path: &str, body: Value) -> (u16, Value, String) {
-        let (code, head, b) = self.raw("POST", path, "X-Broccolino: 1\r\n", &body.to_string());
-        (code, serde_json::from_slice(&b).unwrap_or_default(), head)
-    }
-}
+mod common;
+use common::Http;
 
 #[test]
 fn panel_guards_and_serves_files() {

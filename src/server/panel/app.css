@@ -89,7 +89,9 @@ td a { color: var(--stem); font-weight: 700; text-decoration: none; overflow-wra
 td a::after { content: ""; position: absolute; inset: 0; }
 td a:focus-visible { outline: 0; }
 td a:focus-visible::after { outline: 3px solid var(--green); outline-offset: -3px; }
-td .sub { display: none; overflow-wrap: anywhere; }
+td .sub.shared { display: block; }
+.folder-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+td .sub:not(.shared) { display: none; overflow-wrap: anywhere; }
 nav.tabs { display: flex; gap: 4px; margin: 18px 0; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 nav.tabs a { padding: 9px 14px; color: var(--soft); text-decoration: none; text-transform: lowercase; font-weight: 600; border-bottom: 3px solid transparent; white-space: nowrap; }
 nav.tabs a[aria-current] { color: var(--stem); border-color: var(--green); }
@@ -130,9 +132,12 @@ dialog ul.rows > li { padding-inline: 0; }
   nav.tabs a { padding: 9px 8px; font-size: .92rem; }
   .wide { display: none; }
   td .sub { display: block; }
-  td, th { padding-inline: 12px; }
+  td, th { padding-inline: 8px; }
+  td .small { overflow-wrap: anywhere; }
+  dialog ul.rows > li { grid-template-columns: auto auto 1fr; }
+  dialog ul.rows > li > .name { grid-column: 1 / -1; }
   main .actions, dialog .actions { flex-direction: column; }
-  header { flex-wrap: wrap; gap: 8px; } header .button, header button { padding: 4px 9px; font-size: .85rem; min-height: 36px; }
+  header { flex-wrap: wrap; gap: 8px; } header .actions { gap: 6px; } header .button, header button { padding: 4px 7px; font-size: .85rem; min-height: 36px; }
 }
 @media (max-width: 860px) {
   #layout:has(> nav:not([hidden])) { display: block; }

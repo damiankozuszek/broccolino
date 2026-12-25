@@ -119,6 +119,9 @@ fn show(s: &Stats, pending: &[&str]) {
     if s.over_quota > 0 && !pending.is_empty() {
         line(&format!("Na koncie brakuje miejsca; nie wysłano plików: {}. Opróżnij kosz albo poproś administratora o więcej.", s.over_quota));
     }
+    if s.read_only > 0 && !pending.is_empty() {
+        line(&format!("Folder udostępniony tylko do odczytu; zmiany zostają na tym komputerze: {}.", s.read_only));
+    }
     for p in pending {
         line(&format!("  oczekuje: {p}"));
     }

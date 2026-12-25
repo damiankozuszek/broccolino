@@ -62,6 +62,8 @@ pub enum OpResult {
     Conflict,
     /// Na koncie nie ma już miejsca. Dostają to tylko urządzenia połączone przez logowanie.
     Full,
+    /// Folder udostępniono tylko do odczytu.
+    Denied,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,7 +107,8 @@ pub enum Resp {
     Versions { items: Vec<Version>, keep_secs: u64 },
     Count(u64),
     Err(String),
-    Room { used: u64, limit: Option<u64> },
+    /// `room`: ile jeszcze się zmieści. `shared`: cudze foldery, ich prawo zapisu i miejsce u właściciela.
+    Room { room: Option<u64>, shared: Vec<(String, bool, Option<u64>)> },
 }
 
 /// Logowanie nowego urządzenia hasłem. Samo hasło nie opuszcza urządzenia: obie strony

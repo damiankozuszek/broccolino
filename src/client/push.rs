@@ -1,6 +1,7 @@
 use super::scan::{Found, Scan};
 use super::*;
 use crate::chunk;
+use crate::meta::within;
 use crate::state::Update;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -70,6 +71,7 @@ impl Client {
         // Katalogi i pliki przeniesione nie wymagają czytania treści.
         batch.iter().for_each(|f| {
             self.over.remove(&f.path);
+            self.denied.remove(&f.path);
         });
         let (root, cloud) = (&self.root, self.cloud.as_ref());
         let quick: Vec<Result<Local, Found>> = batch.into_par_iter().map(|f| without_reading(root, gone, cloud, f)).collect();
@@ -82,13 +84,19 @@ impl Client {
         }
         util::trace("wysyłanie: rozpoznanie przenosin");
         if slow.iter().map(|f| f.size).sum::<u64>() > ASK_ROOM {
-            if let Resp::Room { used, limit: Some(limit) } = self.net.call(&[], &Req::Room)? {
-                let mut room = limit.saturating_sub(used + out.uploaded);
+            if let Resp::Room { room, mut shared } = self.net.call(&[], &Req::Room)? {
+                let mut room = room.map(|r| r.saturating_sub(out.uploaded));
                 slow.retain(|f| {
+                    let zone = shared.iter_mut().find(|z| within(&f.path, &z.0));
+                    if zone.as_ref().is_some_and(|z| !z.1) {
+                        self.denied.insert(f.path.clone());
+                        return false;
+                    }
+                    let Some(room) = zone.map_or(&mut room, |z| &mut z.2) else { return true };
                     let more = f.size.saturating_sub(self.st.map.get(&f.path).map_or(0, |e| e.size));
-                    let fits = more <= room;
+                    let fits = more <= *room;
                     if fits {
-                        room -= more;
+                        *room -= more;
                     } else {
                         self.over.insert(f.path.clone());
                     }
@@ -182,6 +190,18 @@ impl Client {
                     }
                     OpResult::Full => {
                         self.over.insert(path);
+                    }
+                    // Usunięty wróci z serwera, a zmieniony zostaje tutaj i czeka.
+                    OpResult::Denied if deleted => {
+                        conflict = true;
+                        if let Some(e) = self.st.map.get(&path) {
+                            let content = Content { kind: e.kind, size: e.size, mtime: e.mtime, chunks: e.chunks.clone() };
+                            up.defer.push(Change { path: path.clone(), rev: e.rev, content: Some(content) });
+                            up.entries.push((path, None));
+                        }
+                    }
+                    OpResult::Denied => {
+                        self.denied.insert(path);
                     }
                     // Czekamy na odblokowanie pliku; ponawianie od razu nic nie da.
                     OpResult::Conflict if self.st.deferred.contains_key(&path) => {

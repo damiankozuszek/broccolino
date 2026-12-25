@@ -396,12 +396,48 @@ impl Panel {
                 let _ = self.sh.clean.send(());
                 Ok(json!({ "count": n }))
             }
+            (false, "/api/shares") => {
+                let g = self.sh.shares.read().unwrap().clone();
+                let person = |id: i64| anyhow::Ok(self.sh.accounts.get(id)?.map_or(json!({}), |u| json!({ "id": id, "name": u.name, "email": u.email })));
+                let mut out = Vec::new();
+                for m in g.iter().filter(|m| m.user == user.id) {
+                    let mut v = json!({ "id": m.share, "path": m.path, "mine": m.owner, "write": m.write });
+                    if m.owner {
+                        let guests = g.iter().filter(|x| x.share == m.share && !x.owner).map(|x| {
+                            let mut p = person(x.user)?;
+                            p["write"] = json!(x.write);
+                            Ok(p)
+                        });
+                        v["guests"] = guests.collect::<Result<Vec<Value>>>()?.into();
+                    } else if let Some(o) = g.iter().find(|x| x.share == m.share && x.owner) {
+                        v["from"] = person(o.user)?;
+                    }
+                    out.push(v);
+                }
+                Ok(json!(out))
+            }
+            (true, "/api/share") => {
+                if !valid_path(at) {
+                    return refuse(400, "wskaż folder do udostępnienia");
+                }
+                let guest = self.sh.accounts.by_email(text("email"))?;
+                let Some(guest) = guest else { return refuse(404, "na tym serwerze nie ma konta z takim adresem") };
+                self.sh.share(&user, at, &guest, body["write"] == true).map_err(|e| Refuse(409, format!("{e:#}")))?;
+                Ok(json!({ "name": guest.name }))
+            }
+            (true, "/api/unshare") => {
+                // Bez `user`: rezygnacja z folderu, który udostępnił ktoś inny.
+                let guest = body["user"].as_i64().unwrap_or(user.id);
+                self.sh.unshare(&user, body["id"].as_i64().unwrap_or(0), guest).map_err(|e| Refuse(409, format!("{e:#}")))?;
+                Ok(json!({}))
+            }
             (true, "/api/delete") => {
                 if !valid_path(at) {
                     return refuse(400, "wskaż plik lub folder do usunięcia");
                 }
                 let ops = meta.delete_ops(at)?;
                 match self.sh.commit(&space, &Mount::default(), "Panel WWW", &ops, None)? {
+                    Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "ten folder jest udostępniony tylko do odczytu"),
                     Resp::Committed { results, .. } if !results.contains(&OpResult::Conflict) => Ok(json!({})),
                     _ => refuse(409, "coś się tu właśnie zmieniło; sprawdź zawartość i spróbuj ponownie"),
                 }

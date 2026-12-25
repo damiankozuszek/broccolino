@@ -22,10 +22,26 @@ const TABLES: &str = "
         id BLOB PRIMARY KEY, user INTEGER NOT NULL, name TEXT NOT NULL, key BLOB NOT NULL,
         created INTEGER NOT NULL, seen INTEGER NOT NULL) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS codes(hash BLOB PRIMARY KEY, user INTEGER NOT NULL, until INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS members(
+        share INTEGER NOT NULL, user INTEGER NOT NULL, path TEXT NOT NULL, owner INTEGER NOT NULL,
+        write INTEGER NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(share, user)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
     PRAGMA user_version=1;";
 // users.space: katalog z danymi konta; pusty oznacza właściciela serwera i dane sprzed wprowadzenia kont.
 // codes: jednorazowe linki do ustawienia hasła; zapisany jest tylko ich skrót.
+
+/// Udział w udostępnionym folderze: czyj, gdzie leży w drzewie tego konta i co wolno.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub share: i64,
+    pub user: i64,
+    pub space: String,
+    pub path: String,
+    pub owner: bool,
+    pub write: bool,
+    /// Rewizja w drzewie tego konta, do której zmiany dotarły już do pozostałych.
+    pub seen: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct User {
@@ -201,7 +217,7 @@ impl Accounts {
     pub fn delete(&self, id: i64) -> Result<()> {
         let mut c = self.db.lock().unwrap();
         let tx = c.transaction()?;
-        for t in ["DELETE FROM codes WHERE user=?", "DELETE FROM devices WHERE user=?", "DELETE FROM users WHERE id=?"] {
+        for t in ["DELETE FROM members WHERE user=?", "DELETE FROM codes WHERE user=?", "DELETE FROM devices WHERE user=?", "DELETE FROM users WHERE id=?"] {
             tx.execute(t, [id])?;
         }
         Ok(tx.commit()?)
@@ -283,6 +299,29 @@ impl Accounts {
 
     pub fn remove_device(&self, user: i64, id: &[u8; 16]) -> Result<bool> {
         Ok(self.db.lock().unwrap().execute("DELETE FROM devices WHERE id=? AND user=?", params![id, user])? > 0)
+    }
+
+    pub fn members(&self) -> Result<Vec<Member>> {
+        let c = self.db.lock().unwrap();
+        let get = |r: &Row| Ok(Member { share: r.get(0)?, user: r.get(1)?, space: r.get(2)?, path: r.get(3)?, owner: r.get(4)?, write: r.get(5)?, seen: r.get(6)? });
+        let v = c.prepare("SELECT share, user, space, path, owner, write, seen FROM members JOIN users ON id=user ORDER BY share, owner DESC")?.query_map([], get)?.collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn save_member(&self, m: &Member) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.prepare_cached("INSERT OR REPLACE INTO members VALUES(?, ?, ?, ?, ?, ?)")?.execute(params![m.share, m.user, m.path, m.owner, m.write, m.seen])?;
+        Ok(())
+    }
+
+    pub fn remove_member(&self, share: i64, user: i64) -> Result<()> {
+        self.db.lock().unwrap().execute("DELETE FROM members WHERE share=? AND user=?", [share, user])?;
+        Ok(())
+    }
+
+    pub fn remove_share(&self, share: i64) -> Result<()> {
+        self.db.lock().unwrap().execute("DELETE FROM members WHERE share=?", [share])?;
+        Ok(())
     }
 
     pub fn mail(&self) -> Result<Option<Mail>> {

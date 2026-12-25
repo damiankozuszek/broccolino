@@ -277,7 +277,8 @@ const at = (tab, path = "") => path || tab !== "pliki" ? "#/" + tab + (path ? "/
 const tabs = [["pliki", "Pliki"], ["zmiany", "Ostatnie zmiany"], ["kosz", "Kosz"]];
 
 async function page(tab, path) {
-  const o = await api("overview");
+  const [o, shares] = await Promise.all([api("overview"), api("shares")]);
+  o.shares = shares;
   plant(o);
   const name = path ? base(path) : "Pliki";
   document.title = path ? name + " – Broccolino" : "Broccolino";
@@ -291,16 +292,76 @@ async function page(tab, path) {
     usage(o.used, o.limit)));
   const view = { pliki: path ? filesView : homeView, zmiany: recentView, kosz: trashView }[tab] || filesView;
   return [
-    crumbs, head,
+    crumbs, head, path && shareLine(path, shares),
     el("nav", { class: "tabs", "aria-label": "Widok folderu" }, tabs.map(([t, n]) => el("a", { href: at(t, path), "aria-current": t === tab && "page" }, n))),
     ...await view(path, o),
   ];
+}
+
+const rights = w => w ? "może zmieniać" : "tylko odczyt";
+const inShare = (path, s) => path === s.path || path.startsWith(s.path + "/");
+
+/** Co można zrobić z całym folderem. */
+function folderActions(path, o) {
+  const theirs = o.shares.find(s => !s.mine && (inShare(path, s) || inShare(s.path, { path })));
+  const own = theirs && theirs.path === path;
+  return el("div", { class: "end folder-actions" },
+    !theirs && action("Udostępnij…", "quiet", () => shareDialog(path)),
+    own && action("Zrezygnuj z folderu…", "quiet", () => leaveDialog(theirs)),
+    !own && !(theirs && !theirs.write) && action("Usuń folder…", "quiet", () => removeFolder(path, o.keep.deleted, o.shares)));
+}
+
+/** Kto jeszcze widzi ten folder. */
+function shareLine(path, shares) {
+  const s = shares.find(s => inShare(path, s));
+  if (!s) return null;
+  return el("p", { class: "soft small" }, s.mine
+    ? "Udostępniasz: " + s.guests.map(g => g.name + " (" + rights(g.write) + ")").join(", ") + "."
+    : "Udostępnia: " + s.from.name + " · " + rights(s.write) + ". Nie zajmuje Twojego miejsca.");
+}
+
+/** Komu udostępniony jest folder; pozwala dodawać osoby i zmieniać ich prawa. */
+async function shareDialog(path) {
+  const s = (await api("shares")).find(s => s.mine && s.path === path);
+  const [mailRow, mail] = input("E-mail osoby z kontem na tym serwerze", { type: "email", required: true, autocomplete: "off" });
+  const [writeRow, write] = select("Co może robić", [["yes", "Oglądać i zmieniać"], ["no", "Tylko oglądać"]], "yes");
+  const give = (email, w) => api("share", null, { path, email, write: w });
+  const again = async () => { await render(); await shareDialog(path); };
+  openDialog("Udostępnij „" + base(path) + "”",
+    s && el("ul", { class: "rows" }, s.guests.map(g => el("li", {},
+      el("span", { class: "name" }, g.name, el("span", { class: "sub soft small" }, g.email + " · " + rights(g.write))),
+      action(g.write ? "Tylko odczyt" : "Pozwól zmieniać", "quiet", async () => { await give(g.email, !g.write); await again(); }),
+      action("Odbierz", "quiet", async () => { await api("unshare", null, { id: s.id, user: g.id }); toast(g.name + " nie ma już dostępu do tego folderu."); await again(); })))),
+    form("Udostępnij", async () => {
+      const r = await give(mail.value, write.value === "yes");
+      toast("Folder pojawi się u: " + r.name + ".");
+      await again();
+    }, mailRow, writeRow),
+    el("p", { class: "soft small" }, "Folder pojawi się u tej osoby obok jej własnych, także na komputerze. Miejsce zajmuje tylko u Ciebie. Po odebraniu dostępu zniknie u niej."),
+    el("div", { class: "foot" }, closeButton()));
+}
+
+function leaveDialog(s) {
+  openDialog("Zrezygnować z folderu „" + base(s.path) + "”?",
+    el("p", {}, "Zniknie z Twoich plików i urządzeń. " + s.from.name + " i pozostałe osoby nadal będą go mieć."),
+    el("div", { class: "foot" }, closeButton("Anuluj"), action("Zrezygnuj", "danger", async () => {
+      await api("unshare", null, { id: s.id });
+      dialog.close();
+      toast("Folder zniknie z Twoich urządzeń.");
+      location.hash = at("pliki", parent(s.path));
+      await render();
+    })));
 }
 
 /** Zajęte miejsce: pasek pokazujemy tylko przy limicie. */
 const usage = (used, limit) => el("div", { class: "usage" },
   el("p", { class: "soft small" }, "Zajęte miejsce: " + size(used) + (limit === null ? "" : " z " + size(limit)) + ", razem z koszem."),
   limit !== null && el("progress", { max: Math.max(limit, 1), value: used, class: used > limit * 0.9 && "full", "aria-label": "Zajęte miejsce" }));
+
+const sharedMark = (path, shares) => {
+  const s = shares.find(s => s.path === path);
+  return s && el("span", { class: "sub soft small shared" }, s.mine ? "udostępniony: " + s.guests.map(g => g.name).join(", ") : "od: " + s.from.name);
+};
 
 /** Foldery główne z podsumowaniem, a pod nimi pliki leżące luzem. */
 async function homeView(_, o) {
@@ -310,7 +371,7 @@ async function homeView(_, o) {
       el("thead", {}, el("tr", {}, el("th", {}, "folder"), el("th", { class: "wide" }, "pliki"), el("th", {}, "rozmiar"),
         el("th", { class: "wide" }, "połączone"), el("th", {}, "zmiana"))),
       el("tbody", {}, o.folders.sort((a, b) => a.name.localeCompare(b.name, "pl", { numeric: true })).map(l => el("tr", {},
-        el("td", {}, el("a", { href: at("pliki", l.name) }, l.name),
+        el("td", {}, el("a", { href: at("pliki", l.name) }, l.name), sharedMark(l.name, o.shares),
           l.devices.length > 0 && el("span", { class: "sub soft small" }, "połączone: " + l.devices.join(", "))),
         el("td", { class: "num wide" }, l.files.toLocaleString("pl")),
         el("td", { class: "num" }, size(l.bytes)),
@@ -344,13 +405,15 @@ async function filesView(path, o) {
   items.sort(order);
   return [
     items.length ? long(items, f => fileRow(path, f)) : empty("ok", "Ten folder jest pusty."),
-    el("p", { class: "end" }, action("Usuń folder…", "quiet", () => removeFolder(path, o.keep.deleted))),
+    folderActions(path, o),
   ];
 }
 
-function removeFolder(path, keep) {
+function removeFolder(path, keep, shares) {
+  const shared = shares.some(s => inShare(path, s) || inShare(s.path, { path }));
   openDialog("Usunąć folder „" + base(path) + "”?",
     el("p", {}, "Zniknie z serwera i z urządzeń, które synchronizują go jako część większego folderu. Pliki będą w koszu przez " + plural(Math.round(keep / 86400), "dzień", "dni", "dni") + "."),
+    shared && el("p", {}, "Zniknie też u osób, którym jest udostępniony."),
     el("p", {}, "Urządzenia połączone dokładnie z tym folderem albo z jego częścią zachowają swoje pliki, ale przestaną je synchronizować."),
     el("div", { class: "foot" }, closeButton("Anuluj"), action("Usuń folder", "danger", async () => {
       await api("delete", null, { path });

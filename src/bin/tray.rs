@@ -178,6 +178,7 @@ mod tray {
                                     before = pending.iter().map(|p| p.to_string()).collect();
                                 }
                                 self.set(match s.over_quota {
+                                    0 if s.read_only > 0 => State::Trouble(format!("folder udostępniony tylko do odczytu; zmiany zostają na tym komputerze: {}", s.read_only)),
                                     0 => State::Fine(pending.len()),
                                     n => State::Trouble(format!("na koncie brakuje miejsca; niewysłanych plików: {n}")),
                                 });

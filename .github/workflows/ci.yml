@@ -122,7 +122,7 @@ jobs:
           out/broccolino-Linux/broc --version
           tar -czf broccolino-linux-x86_64.tar.gz -C out/broccolino-Linux .
           (cd out/broccolino-Windows && ls broc.exe broc-server.exe broc-tray.exe && zip -q ../../broccolino-windows-x86_64.zip *)
-          ls out/instalator/Broccolino-*-instalator.exe
+          ls out/instalator/Broccolino-client-*.exe
           docker load < out/image/image.tar.gz
           docker run --rm --entrypoint broc broccolino:test --version
       - uses: docker/login-action@v4
@@ -146,4 +146,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "Broccolino $GITHUB_REF_NAME" --generate-notes \
-            out/instalator/Broccolino-*-instalator.exe broccolino-linux-x86_64.tar.gz broccolino-windows-x86_64.zip compose.yaml
+            out/instalator/Broccolino-client-*.exe broccolino-linux-x86_64.tar.gz broccolino-windows-x86_64.zip compose.yaml

@@ -2,7 +2,7 @@
 use crate::proto::*;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -19,6 +19,8 @@ struct Inner {
     /// Rozmiar bieżących plików i rozmiar kosza, jeśli są już policzone.
     live: Option<u64>,
     trash: Option<u64>,
+    /// Foldery udostępnione przez innych; zajmują miejsce u właściciela, nie tutaj.
+    guest: Vec<String>,
 }
 
 /// Folder na serwerze, z którym łączy się urządzenie; pusta ścieżka to całe drzewo.
@@ -47,6 +49,28 @@ impl Mount {
 /// Granice ścieżek leżących wewnątrz folderu; '0' następuje zaraz po '/'.
 fn inside(dir: &str) -> (String, String) {
     if dir.is_empty() { (String::new(), "\u{10FFFF}".repeat(4)) } else { (format!("{dir}/"), format!("{dir}0")) }
+}
+
+/// Czy ścieżka leży w tym folderze albo nim jest?
+pub fn within(p: &str, dir: &str) -> bool {
+    dir.is_empty() || p.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+/// Cudzy, udostępniony folder: inne prawa i cudzy limit miejsca.
+pub struct Zone {
+    /// Obecne miejsce i ewentualnie to, dokąd folder właśnie się przenosi.
+    pub paths: Vec<String>,
+    pub write: bool,
+    pub room: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Rules {
+    /// Ile jeszcze wolno zająć; `None`: bez limitu.
+    pub room: Option<u64>,
+    pub zones: Vec<Zone>,
+    /// Zmiana już uzgodniona gdzie indziej: nie sprawdzaj, na jakiej wersji powstała.
+    pub force: bool,
 }
 
 // Dlaczego wersja przestała być aktualna (kolumna `how`).
@@ -176,7 +200,7 @@ fn finish_layout(tx: &Connection, rev: u64) -> Result<()> {
 }
 
 /// Dawna nazwa biblioteki mogła być dowolna; folder musi dać się utworzyć na każdym systemie.
-fn folder_name(name: &str) -> String {
+pub fn folder_name(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let s = s.trim_end_matches(['.', ' ']);
     if valid_path(s) && crate::util::windows_name(s) && !crate::client::ignored(s) { s.into() } else { format!("_{s}") }
@@ -199,19 +223,22 @@ impl Inner {
 
     /// Zajęte miejsce: bieżące pliki i kosz, bez poprzednich wersji.
     fn used(&mut self) -> Result<u64> {
-        fn sum(c: &Connection, q: &str) -> Result<u64> {
+        fn sum(c: &Connection, q: &str, guest: &[String]) -> Result<u64> {
             let (mut q, mut n) = (c.prepare_cached(q)?, 0);
             let mut rows = q.query([])?;
             while let Some(r) = rows.next()? {
-                n += postcard::from_bytes::<Content>(r.get_ref(0)?.as_blob()?)?.size;
+                let path = r.get_ref(1)?.as_str()?;
+                if !guest.iter().any(|g| within(path, g)) {
+                    n += postcard::from_bytes::<Content>(r.get_ref(0)?.as_blob()?)?.size;
+                }
             }
             Ok(n)
         }
         if self.live.is_none() {
-            self.live = Some(sum(&self.c, "SELECT content FROM entries WHERE content IS NOT NULL")?);
+            self.live = Some(sum(&self.c, "SELECT content, path FROM entries WHERE content IS NOT NULL", &self.guest)?);
         }
         if self.trash.is_none() {
-            self.trash = Some(sum(&self.c, &format!("SELECT content FROM history h INDEXED BY history_trash WHERE {IN_TRASH}"))?);
+            self.trash = Some(sum(&self.c, &format!("SELECT content, path FROM history h INDEXED BY history_trash WHERE {IN_TRASH}"), &self.guest)?);
         }
         Ok(self.live.unwrap() + self.trash.unwrap())
     }
@@ -264,7 +291,7 @@ impl Meta {
                 c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             }
         }
-        Ok(Meta { db: Mutex::new(Inner { c, last: HashMap::new(), live: None, trash: None }), file: p.into() })
+        Ok(Meta { db: Mutex::new(Inner { c, last: HashMap::new(), live: None, trash: None, guest: Vec::new() }), file: p.into() })
     }
 
     /// Folder, z którym chce się połączyć urządzenie, i jego ostatnia rewizja. `/` to całe
@@ -336,11 +363,13 @@ impl Meta {
     ///
     /// Ścieżki są pełne, a `before` i `after` to ostatnie rewizje wewnątrz `m`.
     pub fn commit(&self, m: &Mount, device: &str, ops: &[Op]) -> Result<Committed> {
-        self.commit_within(m, device, ops, None)
+        self.commit_within(m, device, ops, Rules::default())
     }
 
-    /// Jak `commit`, ale plik, na który zabrakłoby miejsca, dostaje `Full`.
-    pub fn commit_within(&self, m: &Mount, device: &str, ops: &[Op], limit: Option<u64>) -> Result<Committed> {
+    /// Jak `commit`, ale plik, na który zabrakłoby miejsca, dostaje `Full`, a zmiana w folderze
+    /// tylko do odczytu `Denied`.
+    pub fn commit_within(&self, m: &Mount, device: &str, ops: &[Op], rules: Rules) -> Result<Committed> {
+        let Rules { mut room, mut zones, force } = rules;
         for op in ops {
             if !valid_path(&op.path) {
                 bail!("niedozwolona ścieżka: {:?}", op.path);
@@ -348,8 +377,7 @@ impl Meta {
         }
         let mut g = self.db.lock().unwrap();
         let before = g.last(&m.path, m.born)?;
-        let mut room = limit.map(|l| anyhow::Ok(l.saturating_sub(g.used()?))).transpose()?;
-        let Inner { c, last, live, trash } = &mut *g;
+        let Inner { c, last, live, trash, guest } = &mut *g;
         let (mut added, mut taken, mut trash_changed) = (0, 0, false);
         let tx = c.transaction()?;
         check_mount(&tx, m)?;
@@ -371,7 +399,8 @@ impl Meta {
             )?;
             let mut retire = tx.prepare_cached("UPDATE history SET until=?, how=? WHERE rev=?")?;
             // Usunięte w tym commicie: ta sama treść dodana gdzie indziej to zmiana nazwy.
-            let mut removed: HashMap<Vec<ChunkRef>, Vec<u64>> = HashMap::new();
+            // Między swoim a cudzym folderem to jednak usunięcie i nowy plik.
+            let mut removed: HashMap<(Option<usize>, Vec<ChunkRef>), Vec<u64>> = HashMap::new();
             let mut current = |path: &str| -> Result<Option<(u64, Option<Content>)>> {
                 let row: Option<(u64, Option<Vec<u8>>)> =
                     get.query_row([path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -391,7 +420,12 @@ impl Meta {
                     results.push(OpResult::Accepted(cur_rev));
                     continue;
                 }
-                let mut ok = cur.is_none() || cur_rev == op.base;
+                let zone = zones.iter().position(|z| z.paths.iter().any(|p| within(&op.path, p)));
+                if zone.is_some_and(|z| !zones[z].write) {
+                    results.push(OpResult::Denied);
+                    continue;
+                }
+                let mut ok = force || cur.is_none() || cur_rev == op.base;
                 let is_dir = matches!(&op.content, Some(c) if c.kind == Kind::Dir);
                 if ok && !is_dir {
                     // plik (lub usunięcie) nie może zastąpić niepustego katalogu
@@ -414,7 +448,8 @@ impl Meta {
                 let new = op.content.as_ref().map_or(0, |c| c.size);
                 let old = cur.as_ref().map_or(0, |c| c.size);
                 // Przeniesienie nie zajmuje miejsca, a usunięty plik nadal je zajmuje w koszu.
-                let moving = cur.is_none() && op.content.as_ref().is_some_and(|c| removed.get(&c.chunks).is_some_and(|v| !v.is_empty()));
+                let moving = cur.is_none() && op.content.as_ref().is_some_and(|c| removed.get(&(zone, c.chunks.clone())).is_some_and(|v| !v.is_empty()));
+                let room = zone.map_or(&mut room, |z| &mut zones[z].room);
                 if let Some(room) = room.as_mut().filter(|_| op.content.is_some() && !is_dir && !moving) {
                     if new > *room + old {
                         results.push(OpResult::Full);
@@ -422,8 +457,10 @@ impl Meta {
                     }
                     *room = *room + old - new;
                 }
-                added += new;
-                taken += old;
+                if !guest.iter().any(|g| within(&op.path, g)) {
+                    added += new;
+                    taken += old;
+                }
                 trash_changed |= cur_rev > 0 && (cur.is_none() || op.content.is_none() || is_dir);
                 if !is_dir {
                     dirs.remove(op.path.as_str());
@@ -438,9 +475,9 @@ impl Meta {
                     let how = if gone { DELETED } else { REPLACED };
                     retire.execute(params![now, how, cur_rev])?;
                     if how == DELETED && old.kind == Kind::File {
-                        removed.entry(old.chunks).or_default().push(cur_rev);
+                        removed.entry((zone, old.chunks)).or_default().push(cur_rev);
                     }
-                } else if let Some(from) = op.content.as_ref().filter(|c| c.kind == Kind::File).and_then(|c| removed.get_mut(&c.chunks)?.pop()) {
+                } else if let Some(from) = op.content.as_ref().filter(|c| c.kind == Kind::File).and_then(|c| removed.get_mut(&(zone, c.chunks.clone()))?.pop()) {
                     src = from;
                     retire.execute(params![now, MOVED, from])?;
                 }
@@ -594,6 +631,74 @@ impl Meta {
         tx.commit()?;
         g.trash = None;
         Ok(paths.len() as u64)
+    }
+
+    /// Zwalnia pliki bazy przed ich usunięciem, nawet jeśli ktoś trzyma jeszcze ten obiekt.
+    pub fn close(&self) -> Result<()> {
+        self.db.lock().unwrap().c = Connection::open_in_memory()?;
+        Ok(())
+    }
+
+    pub fn is_dir(&self, path: &str) -> Result<bool> {
+        Ok(living_dir(&self.db.lock().unwrap().c, path)?.is_some())
+    }
+
+    pub fn set_guest(&self, dirs: Vec<String>) {
+        let mut g = self.db.lock().unwrap();
+        if g.guest != dirs {
+            (g.guest, g.live, g.trash) = (dirs, None, None);
+        }
+    }
+
+    pub fn make_dir(&self, path: &str, device: &str) -> Result<()> {
+        if self.is_dir(path)? {
+            return Ok(());
+        }
+        let r = self.commit_within(&Mount::default(), device, &[Op { path: path.into(), base: 0, content: Some(DIR) }], Rules { force: true, ..Default::default() })?;
+        if !matches!(r.results[0], OpResult::Accepted(_)) {
+            bail!("nie udało się utworzyć folderu „{path}”");
+        }
+        Ok(())
+    }
+
+    /// Wszystko, co zmieniło się w folderze po rewizji `since`, w kolejności zmian.
+    pub fn changed(&self, dir: &str, since: u64) -> Result<Vec<(String, Option<Content>)>> {
+        let g = self.db.lock().unwrap();
+        let mut q = g.c.prepare_cached("SELECT path, content FROM entries INDEXED BY entries_rev WHERE rev>? AND path>=? AND path<? ORDER BY rev")?;
+        let (a, b) = inside(dir);
+        let mut rows = q.query(params![since, a, b])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let content = r.get_ref(1)?.as_blob_or_null()?.map(postcard::from_bytes).transpose()?;
+            out.push((r.get_ref(0)?.as_str()?[a.len()..].to_string(), content));
+        }
+        Ok(out)
+    }
+
+    /// Cała bieżąca zawartość folderu, ze ścieżkami względem niego.
+    pub fn tree(&self, dir: &str) -> Result<BTreeMap<String, Content>> {
+        let g = self.db.lock().unwrap();
+        let mut q = g.c.prepare_cached("SELECT path, content FROM entries WHERE path>=? AND path<? AND content IS NOT NULL")?;
+        let (a, b) = inside(dir);
+        let mut rows = q.query([&a, &b])?;
+        let mut out = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            out.insert(r.get_ref(0)?.as_str()?[a.len()..].to_string(), postcard::from_bytes(r.get_ref(1)?.as_blob()?)?);
+        }
+        Ok(out)
+    }
+
+    /// Wymazuje kosz tego folderu, a z `all` całą historię nieistniejących już plików.
+    pub fn forget(&self, dir: &str, all: bool) -> Result<()> {
+        let mut g = self.db.lock().unwrap();
+        let (a, b) = inside(dir);
+        g.c.execute(
+            "DELETE FROM history WHERE path>=?1 AND path<?2 AND content IS NOT NULL AND (?3 OR how=2)
+             AND NOT EXISTS(SELECT 1 FROM entries e WHERE e.path=history.path AND e.content IS NOT NULL)",
+            params![a, b, all],
+        )?;
+        g.trash = None;
+        Ok(())
     }
 
     /// Układa zmiany usuwające plik albo folder z całą zawartością. Wszystko trafia do kosza.
@@ -871,7 +976,7 @@ mod tests {
         let big = |n: u8, size| Some(Content { kind: Kind::File, size, mtime: 0, chunks: vec![ChunkRef { hash: [n; 32], len: size as u32 }] });
         let c = |ops: &[(&str, u64, Option<Content>)]| {
             let ops: Vec<Op> = ops.iter().map(|o| Op { path: o.0.into(), base: o.1, content: o.2.clone() }).collect();
-            m.commit_within(&all, "t", &ops, Some(100)).unwrap().results
+            m.commit_within(&all, "t", &ops, Rules { room: Some(100u64.saturating_sub(m.used().unwrap())), ..Default::default() }).unwrap().results
         };
         assert_eq!(c(&[("a", 0, big(1, 60)), ("b", 0, big(2, 50)), ("c", 0, big(3, 40))]), [Accepted(1), Full, Accepted(2)]);
         assert_eq!((m.used().unwrap(), c(&[("d", 0, big(4, 1))])[0], c(&[("d", 0, big(4, 0))])[0]), (100, Full, Accepted(3)));

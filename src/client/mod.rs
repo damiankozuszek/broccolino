@@ -50,6 +50,8 @@ pub struct Stats {
     pub conflicts: usize,
     /// Pliki, na które na koncie nie ma już miejsca.
     pub over_quota: usize,
+    /// Zmiany w folderach udostępnionych tylko do odczytu; zostają na tym komputerze.
+    pub read_only: usize,
     /// Bajty treści faktycznie przesłane (po deduplikacji, przed kompresją).
     pub bytes_up: u64,
     pub bytes_down: u64,
@@ -60,7 +62,7 @@ pub struct Stats {
 impl Stats {
     /// Opis dla użytkownika; `None`, gdy nic się nie zmieniło.
     pub fn summary(&self) -> Option<String> {
-        if (Stats { over_quota: 0, ..*self }) == Stats::default() {
+        if (Stats { over_quota: 0, read_only: 0, ..*self }) == Stats::default() {
             return None;
         }
         let mb = |b: u64| b as f64 / 1e6;
@@ -82,6 +84,7 @@ pub struct Client {
     retry: BTreeSet<String>,
     /// Pliki, na które na serwerze brakuje miejsca; sprawdzamy je rzadziej.
     over: BTreeSet<String>,
+    denied: BTreeSet<String>,
     stats: Stats,
     /// Zmiany wypchnięte przez serwer: rewizja, od której się zaczynają, i treść.
     pushed: Option<(u64, Page)>,
@@ -255,7 +258,7 @@ impl Client {
         std::fs::create_dir_all(root.join(META_DIR).join("tmp"))?;
         let net = Net::new(cfg.clone());
         let cloud = st.get("virtual")?.map(|_| Cloud::connect(&root, cfg.clone())).transpose()?;
-        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), over: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), reread: false, cloud, _lock: lock })
+        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), over: BTreeSet::new(), denied: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), reread: false, cloud, _lock: lock })
     }
 
     /// Pełna synchronizacja w obie strony.
@@ -265,7 +268,7 @@ impl Client {
 
     /// Ścieżki, których nie udało się teraz zsynchronizować.
     pub fn pending(&self) -> Vec<&str> {
-        let s: BTreeSet<&str> = self.retry.iter().chain(&self.over).chain(self.st.deferred.keys()).map(String::as_str).collect();
+        let s: BTreeSet<&str> = self.retry.iter().chain(&self.over).chain(&self.denied).chain(self.st.deferred.keys()).map(String::as_str).collect();
         s.into_iter().collect()
     }
 
@@ -285,6 +288,7 @@ impl Client {
         }
         if matches!(scope, Scope::Full) {
             self.over.clear();
+            self.denied.clear();
         }
         for _ in 0..10 {
             if pull {
@@ -301,6 +305,7 @@ impl Client {
             if !conflict {
                 self.reread = false;
                 self.stats.over_quota = self.over.len();
+                self.stats.read_only = self.denied.len();
                 if self.st.deferred.is_empty() {
                     self.clear_tmp();
                 }

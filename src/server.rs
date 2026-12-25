@@ -1,7 +1,9 @@
+mod shares;
 mod web;
 
 use crate::accounts::{Accounts, User};
-use crate::meta::{Meta, Mount, Total};
+use crate::accounts::Member;
+use crate::meta::{Committed, Meta, Mount, Total};
 use crate::net::{Accepted, Conn, Frame};
 use crate::proto::*;
 use crate::store::{Store, PACK_SIZE};
@@ -13,7 +15,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 struct Shared {
@@ -22,6 +24,8 @@ struct Shared {
     /// Otwarte dane kont, według `User::space`.
     spaces: Mutex<HashMap<String, Arc<Space>>>,
     data: PathBuf,
+    /// Udostępnione foldery. Zapis trzyma blokadę do końca, żeby kopie zawsze były zgodne.
+    shares: RwLock<Vec<Member>>,
     tries: Tries,
     store: Store,
     /// Budzi połączenia czekające na zmiany.
@@ -36,6 +40,7 @@ struct Shared {
 
 /// Dane jednego konta: własne drzewo plików, historia i kosz.
 struct Space {
+    name: String,
     meta: Meta,
     /// Bloki, które to konto zna: z jego plików albo przez nie wysłane. O innych serwer milczy,
     /// więc nie da się sprawdzić, czy ktoś inny ma dany plik, ani dostać jego treści.
@@ -137,6 +142,7 @@ impl Default for Keep {
 }
 
 struct Session {
+    proto: u32,
     space: Arc<Space>,
     who: Who,
     /// Klient podaje ścieżki i rewizje względem tego folderu.
@@ -170,6 +176,7 @@ impl Server {
             accounts: Accounts::open(&data.join("accounts.db"))?,
             spaces: Mutex::default(),
             data: data.into(),
+            shares: RwLock::default(),
             tries: Tries::default(),
             store: Store::open_sized(&data.join("packs"), keep.pack_size)?,
             news: Mutex::default(),
@@ -181,6 +188,7 @@ impl Server {
             _lock: lock,
         };
         sh.space("")?; // zmiana układu bazy i ewentualne błędy mają wyjść od razu przy starcie
+        sh.open_shares()?;
         let listener = TcpListener::bind(addr).with_context(|| format!("nie można nasłuchiwać na {addr}"))?;
         Ok(Server { listener, sh: Arc::new(sh), clean })
     }
@@ -295,7 +303,7 @@ impl Shared {
             n => bail!("nieprawidłowy katalog konta: {n}"),
         };
         std::fs::create_dir_all(&dir)?;
-        let s = Arc::new(Space { meta: Meta::open(&dir.join("meta.db"))?, known: Mutex::default(), totals: Mutex::default() });
+        let s = Arc::new(Space { name: name.into(), meta: Meta::open(&dir.join("meta.db"))?, known: Mutex::default(), totals: Mutex::default() });
         g.insert(name.into(), s.clone());
         Ok(s)
     }
@@ -312,13 +320,16 @@ impl Shared {
         if u.owner() {
             bail!("konta właściciela serwera nie można usunąć");
         }
+        self.drop_shares(u.id)?;
         self.accounts.delete(u.id)?;
         self.hang_up(|o| o.space == u.space);
         let dir = self.data.join("spaces").join(&u.space);
         // Kończące się właśnie połączenia mogą jeszcze przez chwilę trzymać bazę.
         for _ in 0..50 {
             let mut g = self.spaces.lock().unwrap();
-            g.remove(&u.space);
+            if let Some(s) = g.remove(&u.space) {
+                s.meta.close()?;
+            }
             if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
                 let _ = self.clean.send(());
                 return Ok(());
@@ -411,7 +422,7 @@ impl Shared {
         }
         let space = self.space(who.user.as_ref().map_or("", |u| &u.space))?;
         let (at, rev) = space.meta.mount(&folder)?;
-        Ok((Resp::Hello { folder_id: at.id, rev: rev.saturating_sub(at.offset) }, Session { space, who, at, device, since }))
+        Ok((Resp::Hello { folder_id: at.id, rev: rev.saturating_sub(at.offset) }, Session { proto, space, who, at, device, since }))
     }
 
     fn session(&self, c: &mut Conn, s: Session) -> Result<()> {
@@ -464,7 +475,7 @@ impl Shared {
                     let _ = self.clean.send(());
                     c.msg(&Resp::Count(n))?;
                 }
-                Req::Room => c.msg(&Resp::Room { used: s.space.meta.used()?, limit: self.limit(&s)? })?,
+                Req::Room => c.msg(&Resp::Room { room: self.room(&s)?, shared: self.rooms(&s.space, &s.at)? })?,
                 Req::Forget => {
                     if let (Some(u), Some(d)) = (&s.who.user, &s.who.device) {
                         self.accounts.remove_device(u.id, d)?;
@@ -495,6 +506,10 @@ impl Shared {
         Ok(self.accounts.get(u.id)?.context("to konto już nie istnieje")?.limit())
     }
 
+    fn room(&self, s: &Session) -> Result<Option<u64>> {
+        self.limit(s)?.map(|l| Ok(l.saturating_sub(s.space.meta.used()?))).transpose()
+    }
+
     fn client_commit(&self, s: &Session, mut ops: Vec<Op>) -> Result<Resp> {
         let m = &s.at;
         for op in &mut ops {
@@ -504,8 +519,12 @@ impl Shared {
             op.path = m.full(&op.path);
             op.base = if op.base == 0 { 0 } else { op.base.saturating_add(m.offset) };
         }
-        let mut r = self.commit(&s.space, m, &s.device, &ops, self.limit(s)?)?;
+        let mut r = self.commit(&s.space, m, &s.device, &ops, self.room(s)?)?;
         if let Resp::Committed { before, after, results } = &mut r {
+            // Starsze programy nie znają tych odpowiedzi.
+            if s.proto < 5 && results.iter().any(|r| matches!(r, OpResult::Full | OpResult::Denied)) {
+                bail!("zmiana w folderze udostępnionym tylko do odczytu albo bez wolnego miejsca; zaktualizuj Broccolino na tym urządzeniu");
+            }
             *before = before.saturating_sub(m.offset);
             *after = after.saturating_sub(m.offset);
             for r in results {
@@ -555,6 +574,12 @@ impl Shared {
         match self.commit(space, &Mount::default(), device, &ops, None)? {
             Resp::Committed { results, .. } => {
                 let done = |(o, r): &(&Op, &OpResult)| matches!(r, OpResult::Accepted(_)) && o.content.as_ref().unwrap().kind == Kind::File;
+                if results.contains(&OpResult::Denied) {
+                    bail!("ten folder jest udostępniony tylko do odczytu");
+                }
+                if results.contains(&OpResult::Full) {
+                    bail!("właściciel udostępnionego folderu nie ma już miejsca");
+                }
                 if results.iter().all(|r| *r == OpResult::Conflict) {
                     bail!("w tym miejscu jest teraz coś innego; zmień temu nazwę i spróbuj ponownie");
                 }
@@ -564,7 +589,7 @@ impl Shared {
         }
     }
 
-    fn commit(&self, space: &Space, m: &Mount, device: &str, ops: &[Op], limit: Option<u64>) -> Result<Resp> {
+    fn commit(&self, space: &Space, m: &Mount, device: &str, ops: &[Op], room: Option<u64>) -> Result<Resp> {
         // Od tej chwili czyszczenie nie ruszy bloków, na które wskażą nowe metadane.
         let contents = || ops.iter().filter_map(|o| o.content.as_ref());
         self.store.touch(contents().flat_map(|c| &c.chunks).map(|c| &c.hash));
@@ -588,7 +613,7 @@ impl Shared {
         }
         // Najpierw dane na dysk, dopiero potem metadane, które na nie wskazują.
         disk(self.store.sync())?;
-        let r = space.meta.commit_within(m, device, ops, limit)?;
+        let r = self.apply(space, m, device, ops, room)?;
         if r.after > r.before {
             let _g = self.news.lock().unwrap();
             self.changed.notify_all();

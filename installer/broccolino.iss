@@ -20,7 +20,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Dyski wirtualne działają tak od Windows 10 1809.
 MinVersion=10.0.17763
-OutputBaseFilename=Broccolino-{#Version}-instalator
+OutputBaseFilename=Broccolino-client-{#Version}
 OutputDir=output
 SetupIconFile=broccolino.ico
 UninstallDisplayIcon={app}\broc-tray.exe

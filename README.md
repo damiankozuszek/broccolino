@@ -66,7 +66,20 @@ Każde konto ma własne pliki, historię i kosz. Nikt, także administrator, nie
   w panelu na stronie „Konto”. Zmiana hasła nie rozłącza urządzeń.
 - Po 10 nieudanych próbach logowanie na dany adres jest wstrzymane na kwadrans.
 
-Jeszcze nie ma: udostępniania folderów między kontami.
+### Udostępnianie
+
+W panelu otwórz folder, wybierz „Udostępnij…” i podaj e-mail osoby, która ma konto na tym serwerze. Wybierasz, czy może
+zmieniać pliki, czy tylko je oglądać.
+
+- Folder pojawia się od razu wśród plików tej osoby, w panelu i na jej komputerach. Może go u siebie przenieść albo zmienić
+  mu nazwę; u innych nic się wtedy nie zmienia.
+- Miejsce zajmuje tylko u właściciela, także to, co dodadzą inni.
+- Usunięcie pliku w folderze usuwa go u wszystkich. Wraca z kosza, także z kosza właściciela.
+- Usunięcie całego folderu przez odbiorcę oznacza rezygnację i nie rusza plików pozostałych. Bezpieczniej zrobić to
+  przyciskiem „Zrezygnuj z folderu…” w panelu.
+- Usunięcie folderu przez właściciela albo odebranie dostępu usuwa go u odbiorców.
+- Zmiany w folderze tylko do odczytu nie są wysyłane: zmienione pliki zostają na komputerze, a usunięte wracają.
+- Cudzego folderu nie można udostępnić dalej.
 
 ### Kolejność aktualizacji
 
@@ -85,7 +98,7 @@ dopisek `(2)`, a znaki niedozwolone w Windows zmieniają się w `_`.
 
 ## Program dla Windows
 
-Pobierz `Broccolino-…-instalator.exe` z [wydań](https://github.com/damiankozuszek/broccolino/releases) i uruchom. Nie wymaga
+Pobierz `Broccolino-client-….exe` z [wydań](https://github.com/damiankozuszek/broccolino/releases) i uruchom. Nie wymaga
 uprawnień administratora; potrzebny jest Windows 10 1809 lub nowszy. Program nie ma podpisu cyfrowego, więc Windows może ostrzec
 przed nieznanym wydawcą („Więcej informacji” → „Uruchom mimo to”).
 
@@ -215,7 +228,7 @@ Zmiana samego czasu modyfikacji nie jest przesyłana.
 ## Czego brakuje
 
 - **Sprawdzanie spójności** danych serwera i ich kopia zapasowa.
-- Udostępnianie folderów między kontami, szyfrowanie na dysku serwera, aplikacje mobilne, wysyłanie plików przez panel.
+- Szyfrowanie na dysku serwera, aplikacje mobilne, wysyłanie plików przez panel.
 
 ## Kod
 
