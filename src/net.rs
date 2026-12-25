@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(web_address("https://a.pl"), Some((true, "a.pl", "a.pl:443".into())));
         assert_eq!(web_address("http://a.pl:7421/x"), Some((false, "a.pl:7421", "a.pl:7421".into())));
         assert_eq!(web_address("a.pl:7420"), None);
-        for (typed, want) in [(" 192.168.0.100 ", "192.168.0.100:7420"), ("http://dom:9000/", "dom:9000"), ("http://10.0.0.1:7421/", "http://10.0.0.1:7421"), ("HTTPS://A.pl/", "https://a.pl"), ("nas", "nas:7420")] {
+        for (typed, want) in [(" 192.168.1.10 ", "192.168.1.10:7420"), ("http://dom:9000/", "dom:9000"), ("http://10.0.0.1:7421/", "http://10.0.0.1:7421"), ("HTTPS://A.pl/", "https://a.pl"), ("nas", "nas:7420")] {
             assert_eq!(find_server(typed).unwrap(), want);
         }
     }

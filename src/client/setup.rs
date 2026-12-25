@@ -197,7 +197,7 @@ unsafe fn build(w: HWND, hooks: Hooks) {
     let (server, email) = super::autostart::last_login();
     let mut y = 152;
     for (id, label, value, extra) in [
-        (SERVER, "Adres serwera, np. 192.168.0.100 albo pliki.example.com", server, 0),
+        (SERVER, "Adres serwera, np. 192.168.1.10 albo pliki.example.com", server, 0),
         (EMAIL, "E-mail", email, 0),
         (PASSWORD, "Hasło", String::new(), ES_PASSWORD as u32),
         (DEVICE, "Nazwa tego komputera", device, 0),
