@@ -22,7 +22,7 @@ header, main { width: 100%; max-width: 900px; margin: 0 auto; padding-inline: 24
 header { display: flex; align-items: center; justify-content: space-between; padding-top: 26px; }
 .brand { display: flex; align-items: center; gap: 16px; color: var(--stem); font-size: 1.35rem; font-weight: 700; text-decoration: none; }
 .brand pre { font-size: 8px; }
-main { padding-block: 26px 80px; outline: none; }
+main { flex: 1; padding-block: 26px 80px; outline: none; }
 #icons { position: absolute; width: 0; height: 0; }
 .icon { flex: none; width: 24px; height: 24px; fill: currentColor; }
 .i-folder, .i-folder-shared { width: 26px; height: 26px; }
@@ -154,7 +154,7 @@ dialog .foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 
 dialog ul.rows { overflow: visible; }
 dialog form + p { margin-top: 14px; }
 dialog ul.rows > li { padding-inline: 0; }
-#toast { position: fixed; inset: auto auto 24px 50%; margin: 0; border: 0; transform: translateX(-50%); max-width: calc(100vw - 32px); padding: 12px 18px; border-radius: 4px; background: var(--stem); color: var(--bg); }
+#toast { position: fixed; inset: auto auto 24px 50%; width: max-content; margin: 0; border: 0; transform: translateX(-50%); max-width: calc(100vw - 32px); padding: 12px 18px; border-radius: 4px; background: var(--stem); color: var(--bg); }
 .i-image { color: var(--leaf); } .i-text { color: var(--soft); }
 .path .gap { margin-left: auto; } .path .plus .icon { width: 24px; height: 24px; } .path a.dots { text-decoration: none; } .path a.dots:hover { color: var(--green); }
 .path > .button, .path > button:not(.dots) { margin-left: 8px; }
@@ -162,9 +162,16 @@ dialog ul.rows > li { padding-inline: 0; }
 
 .row { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .row.on { background: color-mix(in srgb, var(--green) 20%, transparent); box-shadow: inset 3px 0 var(--green); }
+.row.cut .name, .row.cut .num { opacity: .5; }
+.row.drop, .path a.drop { background: color-mix(in srgb, var(--green) 14%, transparent); outline: 2px solid var(--green); outline-offset: -2px; border-radius: 6px; }
+main.drop { box-shadow: inset 0 0 0 2px var(--green); border-radius: 8px; }
+#ghost { position: fixed; top: -200px; left: 0; max-width: 300px; padding: 7px 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--green); border-radius: 6px; background: var(--raised); color: var(--stem); font-weight: 600; }
+:root:has(.solo) { scrollbar-gutter: auto; }
+.solo main { display: none; }
+.solo dialog { width: 100%; max-width: none; height: 100%; max-height: none; margin: 0; border: 0; border-radius: 0; }
 .row.on:hover { background: color-mix(in srgb, var(--green) 27%, transparent); }
 li:has(> .row.on) + li > .row.on, .tree .row.on { border-radius: 4px; }
-#picked { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 20px); padding: 8px 12px 8px 6px; border: 1px solid var(--mid); border-radius: 10px; background: var(--raised); box-shadow: 0 8px 28px rgb(0 0 0 / .35); }
+#picked { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 20px); padding: 8px 12px 8px 6px; border: 1px solid var(--mid); border-radius: 10px; background: var(--raised); box-shadow: 0 8px 28px rgb(0 0 0 / .35); }
 #picked .count { margin-right: 10px; white-space: nowrap; color: var(--stem); font-weight: 600; }
 #picked .count .soft { font-weight: 400; }
 #picked button { white-space: nowrap; }
@@ -196,10 +203,10 @@ input[type=number] { appearance: textfield; } input::-webkit-inner-spin-button, 
 
 .broad header, .broad main { max-width: 1240px; }
 .broad main { padding-block: 18px 24px; }
-.photo { display: grid; place-items: center; min-height: 40vh; height: calc(100dvh - 250px); outline: none; }
-.photo img { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; border-radius: 4px; cursor: zoom-in; }
-.photo.full { position: fixed; inset: 0; z-index: 2; height: auto; overflow: auto; background: var(--bg); }
-.photo.full img { max-width: none; max-height: none; cursor: zoom-out; }
+.photo { display: grid; place-items: center; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-height: 40vh; height: calc(100dvh - 250px); overflow: hidden; outline: none; touch-action: none; -webkit-user-select: none; user-select: none; }
+.photo img { max-width: 100%; max-height: 100%; min-height: 0; object-fit: contain; border-radius: 4px; cursor: zoom-in; -webkit-touch-callout: none; }
+.photo.near img { cursor: grab; } .photo.near:active img { cursor: grabbing; }
+@media (prefers-reduced-motion: no-preference) { .photo img.smooth { transition: transform .16s; } }
 .steps { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 14px; }
 .editor { display: flex; flex-direction: column; height: calc(100dvh - 200px); min-height: 320px; overflow: hidden; }
 .strip { display: flex; align-items: center; gap: 4px 12px; padding: 5px 8px; border-bottom: 1px solid var(--line); }
@@ -226,7 +233,8 @@ input[type=number] { appearance: textfield; } input::-webkit-inner-spin-button, 
 .wide-table { overflow-x: auto; margin-bottom: 14px; } .page table { border-collapse: collapse; } .page :is(th, td) { padding: 6px 12px; border: 1px solid var(--line); text-align: left; } .page .to-right { text-align: right; } .page .to-center { text-align: center; }
 
 @media (max-width: 640px) {
-  #picked { left: 0; right: 0; bottom: 0; transform: none; max-width: none; flex-wrap: wrap; gap: 6px; padding: 6px 10px calc(10px + env(safe-area-inset-bottom)); border-width: 1px 0 0; border-radius: 14px 14px 0 0; }
+  .photo { margin-inline: -14px; }
+  #picked { left: 0; right: 0; bottom: 0; transform: none; width: auto; max-width: none; gap: 6px; padding: 6px 10px calc(10px + env(safe-area-inset-bottom)); border-width: 1px 0 0; border-radius: 14px 14px 0 0; }
   #picked .count { flex: 1 0 calc(100% - 60px); margin: 0; }
   #picked > button:not(.dots) { flex: 1 1 auto; padding-inline: 8px; }
   .picking #toast { bottom: 122px; }

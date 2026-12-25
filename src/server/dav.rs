@@ -459,13 +459,7 @@ impl Panel {
         if from.is_empty() || t.path == from || within(&t.path, &from) || within(&from, &t.path) {
             return refuse(403, "w to miejsce nie można tego przenieść");
         }
-        let zones = self.sh.rooms(&s.space, &Mount::default())?;
-        let zone = |p: &str| zones.iter().find(|z| within(p, &z.0)).map(|z| z.0.as_str());
-        let whole = zones.iter().any(|z| z.0 == from); // cudzy folder w całości: to zmiana jego miejsca, a nie treści
         if moving {
-            if !whole {
-                s.need(&self.sh, &from, may::EDIT)?;
-            }
             self.unlocked_for(rq, s, &from, true)?;
         }
         let mut ops = Vec::new();
@@ -474,28 +468,15 @@ impl Panel {
                 return refuse(412, "jest tu już coś o tej nazwie");
             }
             s.need(&self.sh, &t.path, may::EDIT)?;
-            if zones.iter().any(|z| within(&z.0, &t.path)) {
+            if self.sh.rooms(&s.space, &Mount::default())?.iter().any(|z| within(&z.0, &t.path)) {
                 return refuse(403, "tego folderu nie można zastąpić");
             }
             ops.extend(meta.delete_ops(&t.path)?);
         }
         self.may_create(s, &t.path)?;
         self.unlocked_for(rq, s, &t.path, true)?;
-        let mut new = vec![(t.path.clone(), c.clone())];
-        if c.kind == Kind::Dir && (moving || find(rq, "Depth") != Some("0")) {
-            new.extend(meta.tree(&from)?.into_iter().map(|(r, c)| (format!("{}/{r}", t.path), c)));
-        }
-        // Sprawdzamy z góry: gdyby zabrakło miejsca w połowie, część plików zostałaby tylko w koszu.
-        if !moving || !whole && zone(&from) != zone(&t.path) {
-            let need: u64 = new.iter().map(|x| x.1.size).sum();
-            if s.room(&self.sh, &t.path)?.is_some_and(|r| r < need) {
-                return refuse(507, "brakuje miejsca na serwerze");
-            }
-        }
-        if moving {
-            ops.extend(meta.delete_ops(&from)?);
-        }
-        ops.extend(new.into_iter().map(|(path, c)| Op { path, base: 0, content: Some(c) }));
+        let deep = moving || find(rq, "Depth") != Some("0");
+        ops.extend(self.relocate(s, &[(from.clone(), c, t.path.clone())], moving, deep)?);
         self.dav_commit(s, &ops)?;
         if moving {
             self.drop_locks(s, &from);

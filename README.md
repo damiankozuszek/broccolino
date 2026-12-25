@@ -32,13 +32,13 @@ Do internetu wystawiaj panel tylko [przez proxy z HTTPS](docs/instrukcja.md#dost
 
 Pobierz `Broccolino-client-….exe` z [wydań](https://github.com/damiankozuszek/broccolino/releases), uruchom i zaloguj się swoim
 e-mailem. W Eksploratorze pojawi się dysk ze wszystkimi plikami. „Zawsze zachowuj na tym urządzeniu” trzyma wybrane także
-bez internetu.
+bez internetu. Prawym przyciskiem udostępnisz plik albo przywrócisz jego poprzednią wersję.
 
 <p><img src="docs/img/instrukcja.svg" width="100%" alt="Instrukcja"></p>
 
 | Temat | |
 |---|---|
-| [Panel WWW](docs/instrukcja.md#panel-www) | pliki, edytor, wyszukiwanie |
+| [Panel WWW](docs/instrukcja.md#panel-www) | pliki, przenoszenie, edytor, wyszukiwanie |
 | [Konta](docs/instrukcja.md#konta) | użytkownicy, limity miejsca, hasła |
 | [Udostępnianie](docs/instrukcja.md#udostępnianie) | osobom i linkiem publicznym |
 | [Dysk sieciowy](docs/instrukcja.md#dysk-sieciowy-webdav) | WebDAV bez instalowania programu |

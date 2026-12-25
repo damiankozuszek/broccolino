@@ -177,13 +177,15 @@ const item = (label, run, cls = "") => typeof run === "string"
 
 function openMenu(button, kids, point) {
   // Naciśnięcie przycisku otwartego menu już je zamknęło; nie otwieramy go od razu na nowo.
-  if (shown.button === button && Date.now() - shown.closed < 250) return;
-  popup.replaceChildren(...kids.filter(Boolean));
+  if (!point && shown.button === button && Date.now() - shown.closed < 250) return;
+  // Kreska tylko między pozycjami: nie na brzegu i nie dwie obok siebie.
+  const line = k => !k || k.tagName === "HR";
+  popup.replaceChildren(...kids.filter(Boolean).filter((k, i, all) => !line(k) || (i > 0 && !line(all[i - 1]) && i < all.length - 1)));
   // Otwarte okno wyłącza resztę strony, więc jego menu musi leżeć w nim samym.
   (dialog.open ? dialog : document.body).append(popup);
   popup.showPopover();
   shown = { button, closed: 0 };
-  button.setAttribute("aria-expanded", "true");
+  button?.setAttribute("aria-expanded", "true");
   const b = point ? new DOMRect(point.x, point.y, popup.offsetWidth, 0) : button.getBoundingClientRect(), m = popup.getBoundingClientRect(), gap = 8;
   popup.style.left = Math.max(gap, Math.min(b.right - m.width, innerWidth - m.width - gap)) + "px";
   popup.style.top = (b.bottom + m.height + gap <= innerHeight ? b.bottom + 4 : Math.max(gap, b.top - m.height - 4)) + "px";
@@ -200,11 +202,12 @@ $("me").addEventListener("click", e => openMenu(e.currentTarget, [
   item("Udostępnienia", "#/udostepnione"),
   item("Kosz", "#/kosz"),
   el("hr"),
-  item("Konto i urządzenia", "#/konto"),
-  me.admin && item("Administracja", "#/admin"),
+  // Wejście z programu na komputerze nie daje dostępu do konta; do tego trzeba się zalogować.
+  !me.window && item("Konto i urządzenia", "#/konto"),
+  !me.window && me.admin && item("Administracja", "#/admin"),
   themes(),
   el("hr"),
-  item("Wyloguj", async () => { await api("logout", null, {}); me = null; await signIn(); })]));
+  item(me.window ? "Zaloguj się" : "Wyloguj", async () => { await api("logout", null, {}); me = null; await signIn(); })]));
 
 // ---- logowanie ----
 
@@ -308,12 +311,12 @@ const go = async hash => { if (location.hash === hash || (hash === "#/" && !loca
 
 /** Ścieżka: gdzie jestem i jak wrócić. `end` to nazwa widoku innego niż pliki. */
 function pathLine(path, end, ...tools) {
-  const steps = [[scope.link ? scope.link.title : "Pliki", at("pliki")], ...(path ? path.split("/") : []).map((p, i, all) => [p, at("pliki", all.slice(0, i + 1).join("/"))])];
+  const steps = [[scope.link ? scope.link.title : "Pliki", { href: at("pliki"), dir: "" }], ...(path ? path.split("/") : []).map((p, i, all) => [p, { href: at("pliki", all.slice(0, i + 1).join("/")), dir: all.slice(0, i + 1).join("/") }])];
   if (scope.token && !scope.page) steps.unshift(["Pliki", "#/"]);
   if (end) steps.push([end]);
   const [last] = steps.pop();
   return el("div", { class: "path" },
-    el("nav", { "aria-label": "Ścieżka" }, steps.flatMap(([n, to]) => [el("a", { href: to }, n), el("span", { class: "soft", "aria-hidden": "true" }, "/")]), el("h1", {}, last)),
+    el("nav", { "aria-label": "Ścieżka" }, steps.flatMap(([n, to]) => [el("a", { href: to.href ?? to, "data-dir": to.dir, draggable: "false" }, n), el("span", { class: "soft", "aria-hidden": "true" }, "/")]), el("h1", {}, last)),
     ...tools);
 }
 
@@ -365,6 +368,10 @@ function folderMenu(f) {
     menuNote(shareText(path)),
     !!(can & SHARE) && !(theirs && !inShare(path, theirs)) && item("Udostępnij…", () => shareDialog([f])),
     !!(can & DOWNLOAD) && item("Pobierz jako ZIP", download(path)),
+    el("hr"),
+    ...moveItems([f]),
+    pasteItem(path),
+    el("hr"),
     !scope.token && item("Ostatnie zmiany", at("zmiany", path)),
     !scope.token && item("Usunięte pliki", at("kosz", path)),
     own && item("Zrezygnuj z folderu…", () => leaveDialog(theirs), "red"),
@@ -381,6 +388,9 @@ function fileMenu(f) {
     !!(can & SHARE) && item("Udostępnij…", () => shareDialog([f])),
     !!(can & DOWNLOAD) && item("Pobierz", download(f.path)),
     !scope.token && item("Poprzednie wersje", () => details(f.path)),
+    el("hr"),
+    ...moveItems([f]),
+    el("hr"),
     !!(can & EDIT) && !(scope.link && !scope.link.folder && !f.path.includes("/")) && item("Przenieś do kosza…", () => removeDialog([f]), "red"),
   ];
 }
@@ -528,8 +538,9 @@ async function details(path) {
         el("a", { class: "button quiet", href: download(path, x.until === null ? undefined : x.rev), download: true }, "Pobierz"),
         x.until !== null && action("Przywróć", "quiet", async () => {
           await api("restore", null, { path, rev: x.rev });
-          dialog.close();
           toast("Przywrócono wersję z " + date(x.time) + ". Trafi na wszystkie urządzenia.");
+          if (solo) return details(path);
+          dialog.close();
           await render();
         })),
     ))),
@@ -674,7 +685,7 @@ function showLink(email, r) {
 
 function userDialog(u, mine) {
   const [mailRow, mail] = input("E-mail", { type: "email", required: true, value: u?.email });
-  const [nameRow, name] = input("Imię i nazwisko", { maxlength: 80, value: u?.name });
+  const [nameRow, name] = input("Imię", { maxlength: 80, value: u?.name });
   const [rankRow, rank] = select("Ranga", [["user", "Użytkownik"], ["admin", "Administrator"]], u?.admin ? "admin" : "user");
   const [quotaRow, quota] = input("Miejsce w GB (puste: bez limitu)", { inputmode: "decimal", pattern: "[0-9]+([.,][0-9]+)?", title: "Liczba, np. 50", autocomplete: "off", value: u && u.quota !== null ? String(u.quota / GB).replace(".", ",") : "" });
   const adjust = () => { quotaRow.hidden = rank.value === "admin"; };
@@ -765,6 +776,7 @@ const publicToken = location.pathname.match(/^\/s\/([0-9a-z]+)$/)?.[1];
 
 let turn = 0;
 async function render() {
+  if (solo) return void await loadInfo();
   const mine = ++turn;
   const { token, tab, path } = route();
   let view;
@@ -816,21 +828,27 @@ async function start() {
   }
   const code = location.hash.match(/^#\/haslo\/([0-9a-f]+)$/);
   if (code) return codeGate(code[1]);
+  if (location.hash.startsWith("#/okno/")) return openWindow();
   let st;
   try { st = await api("state"); } catch { return signIn(); }
   if (!st.user) return signIn();
   me = st.user;
-  $("top").hidden = false;
+  me.window = st.window;
+  const own = st.window && !!sessionStorage.window;
+  document.body.classList.toggle("window", own);
+  document.body.classList.toggle("solo", !!solo);
+  $("top").hidden = own;
   $("me").replaceChildren(avatar(me.avatar));
   $("me").title = me.name;
   $("top").querySelector(".brand").title = "Wersja " + st.version;
   await render();
+  if (solo) await showSolo(solo.what, solo.paths);
 }
 window.addEventListener("hashchange", () => {
   if (keepEditing()) return;
   dialog.close();
   popup.hidePopover();
-  if (location.hash.startsWith("#/haslo/") || (!me && !publicToken)) return start();
+  if (/^#\/(haslo|okno)\//.test(location.hash) || (!me && !publicToken)) return start();
   render();
   window.scrollTo(0, 0);
 });

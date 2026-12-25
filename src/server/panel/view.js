@@ -15,6 +15,7 @@ function countPicked() {
     const f = rows.get(r), on = picked.has(f.path);
     shown.add(f.path);
     r.classList.toggle("on", on);
+    r.classList.toggle("cut", isCut(f.path));
     r.querySelector(".name").setAttribute("aria-current", on);
   }
   // To, co schowało się w zwiniętym folderze, nie może zostać zaznaczone: nikt by tego nie widział.
@@ -30,6 +31,9 @@ function countPicked() {
     ...[
       can & SHARE && action("Udostępnij", "quiet", () => shareDialog(topOnly(items))),
       can & DOWNLOAD && action("Pobierz", "quiet", () => downloadAll(topOnly(items))),
+      items.every(canMove) && action("Wytnij", "quiet", () => keepClip(topOnly(items), true)),
+      items.every(canCopy) && action("Kopiuj", "quiet", () => keepClip(topOnly(items), false)),
+      items.length === 1 && canMove(items[0]) && action("Zmień nazwę", "quiet", () => renameDialog(items[0])),
       can & EDIT && !roots && action("Przenieś do kosza", "quiet red", () => removeDialog(topOnly(items))),
     ].filter(Boolean));
 }
@@ -99,6 +103,7 @@ main.addEventListener("contextmenu", e => {
     menuNote(plural(items.length, "pozycja", "pozycje", "pozycji")),
     !!(can & SHARE) && item("Udostępnij…", () => shareDialog(items)),
     !!(can & DOWNLOAD) && item("Pobierz", () => downloadAll(items)),
+    ...moveItems(items),
     !!(can & EDIT) && item("Przenieś do kosza…", () => removeDialog(items), "red"),
   ], { x: e.clientX, y: e.clientY });
 });
@@ -182,7 +187,7 @@ async function fileView(path) {
   const name = base(path), can = allowed(path), alone = scope.link && !scope.link.folder && scope.link.count === 1;
   document.title = name + " – Broccolino";
   const f = { path, name };
-  const line = (...tools) => pathLine(alone ? "" : path, null, ...tools, can & DOWNLOAD && alone && el("a", { class: "button", href: download(path), download: true }, "Pobierz"), !alone && dots(name, () => fileMenu(f).filter(x => x.textContent !== "Otwórz")));
+  const line = (...tools) => pathLine(alone ? "" : path, null, ...tools, can & DOWNLOAD && alone && el("a", { class: "button", href: download(path), download: true }, "Pobierz"), !alone && dots(name, () => fileMenu(f).filter(x => x?.textContent !== "Otwórz")));
   if (imageName(name)) return imageView(path, line);
   const cannot = text => [line(), empty(el("p", {}, text), can & DOWNLOAD ? el("a", { class: "button", href: download(path), download: true }, "Pobierz plik") : null)];
   if (never(name)) return cannot("Tego rodzaju plików nie da się tu wyświetlić.");
@@ -207,17 +212,10 @@ async function fileView(path) {
 async function imageView(path, line) {
   const dir = parent(path);
   const all = (await api("list", { path: dir || undefined, link: scope.token }).catch(() => [])).filter(f => !f.dir && imageName(f.name)).sort(order).map(f => inside(dir, f.name));
-  const i = all.indexOf(path), show = n => { if (all[n]) location.replace(at("plik", all[n])); };
-  const img = el("img", { src: viewUrl(path), alt: base(path), onerror: () => img.replaceWith(el("p", { class: "soft" }, "Nie udało się wyświetlić tego obrazu.")) });
+  const i = all.indexOf(path), show = n => { if (all[n]) location.replace(at("plik", all[n])); return !!all[n]; };
+  const img = el("img", { src: viewUrl(path), alt: base(path), draggable: "false", onerror: () => img.replaceWith(el("p", { class: "soft" }, "Nie udało się wyświetlić tego obrazu.")) });
   const frame = el("div", { class: "photo", tabindex: "-1" }, img);
-  img.addEventListener("click", () => frame.classList.toggle("full"));
-  let x0 = null;
-  frame.addEventListener("touchstart", e => { x0 = e.touches.length === 1 && !frame.classList.contains("full") ? e.touches[0].clientX : null; }, { passive: true });
-  frame.addEventListener("touchend", e => {
-    const d = x0 === null ? 0 : e.changedTouches[0].clientX - x0;
-    if (Math.abs(d) > 60) show(i + (d < 0 ? 1 : -1));
-  });
-  frame.addEventListener("keydown", e => { if (e.key === "ArrowRight") show(i + 1); if (e.key === "ArrowLeft") show(i - 1); });
+  zoomable(frame, img, (by, ask) => ask ? !!all[i + by] : show(i + by));
   const step = (label, n) => el("button", { class: "quiet", type: "button", disabled: !all[n], onclick: () => show(n) }, label);
   const out = [line(), frame, all.length > 1 && el("div", { class: "steps" }, step("‹ poprzedni", i - 1), el("span", { class: "soft small" }, i + 1 + " z " + all.length), step("następny ›", i + 1))];
   out.ready = () => frame.focus({ preventScroll: true });
@@ -380,10 +378,10 @@ function chooseFiles(dir) {
   i.click();
 }
 
-function nameDialog(title, value, label, run) {
+function nameDialog(title, value, label, run, whole) {
   const [row, name] = input("Nazwa", { required: true, value, maxlength: 200, autocomplete: "off", spellcheck: "false" });
   openDialog(title, form(label, async () => { await run(name.value.trim()); }, row), el("div", { class: "foot" }, closeButton("Anuluj")));
-  const dot = value.lastIndexOf(".");
+  const dot = whole ? 0 : value.lastIndexOf(".");
   name.focus();
   name.setSelectionRange(0, dot > 0 ? dot : value.length);
 }
@@ -395,6 +393,8 @@ const newFile = (dir, value) => nameDialog("Nowy plik", value, "Utwórz", async 
 });
 
 const newMenu = dir => [
+  pasteItem(dir),
+  el("hr"),
   item("Nowy plik Markdown", () => newFile(dir, "notatka.md")),
   item("Nowy plik tekstowy", () => newFile(dir, "notatka.txt")),
   item("Nowy folder", () => nameDialog("Nowy folder", "Nowy folder", "Utwórz", async name => {
@@ -408,15 +408,6 @@ const newMenu = dir => [
 
 /** Link, który pozwala tylko dodawać pliki. */
 const dropBox = () => [empty(el("p", {}, scope.link.from + " prosi o pliki. Możesz je tu wysłać, ale nie zobaczysz, co już jest w folderze."), el("button", { type: "button", onclick: () => chooseFiles("") }, "Wybierz pliki"))];
-
-// Pliki przeciągnięte z komputera trafiają do otwartego folderu.
-const dropDir = e => !editing && !dialog.open && e.dataTransfer?.types.includes("Files") && (me || scope.page) && ["pliki"].includes(route().tab) && allowed(route().path) & UPLOAD;
-addEventListener("dragover", e => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = dropDir(e) ? "copy" : "none"; } });
-addEventListener("drop", e => {
-  if (!e.dataTransfer?.types.includes("Files")) return;
-  e.preventDefault();
-  if (dropDir(e) && e.dataTransfer.files.length) send(route().path, e.dataTransfer.files);
-});
 
 function lockedGate(token) {
   const [row, pass] = input("Hasło", { type: "password", autocomplete: "off", required: true });

@@ -204,6 +204,12 @@ fn public_links_give_exactly_what_they_say() {
     assert_eq!(opened.raw("GET", &format!("/s/{secret}/get/lista.md"), "", "").2, b"# Lista");
     let old = e.link(json!({ "paths": ["Dom/lista.md"], "perms": VIEW, "until": 1000 }));
     assert_eq!(anyone.get(&format!("/api/list?link={old}")).0, 410);
+    // Nowy termin ożywia wygasły link pod tym samym adresem.
+    let all = e.ala.get("/api/links").1;
+    let l_old = all.as_array().unwrap().iter().find(|l| l["token"] == old.as_str()).unwrap();
+    assert_eq!(l_old["dead"], true);
+    let r = e.ala.post("/api/link", json!({ "id": l_old["id"], "perms": VIEW, "until": 9_999_999_999i64 }));
+    assert_eq!((r.0, &r.1["token"], anyone.get(&format!("/api/list?link={old}")).0), (200, &json!(old), 200));
 
     // Usunięty link przestaje działać od razu.
     assert_eq!(e.ola.post("/api/unlink", json!({ "id": id })).0, 404);

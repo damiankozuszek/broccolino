@@ -26,10 +26,16 @@ Panel działa pod adresem `http://ADRES_SERWERA:7421`. Loguje się do niego e-ma
 
 - **Zaznaczanie** działa jak w Windows: kliknięcie zaznacza, Ctrl i Shift zaznaczają więcej, a podwójne kliknięcie otwiera.
   Na telefonie stuknięcie otwiera, przytrzymanie zaznacza, a przeciągnięcie bez odrywania palca obejmuje kolejne pozycje.
-  Zaznaczone można razem udostępnić, pobrać (jako ZIP) albo przenieść do kosza.
+  Zaznaczone można razem udostępnić, pobrać (jako ZIP), wyciąć, skopiować albo przenieść do kosza.
+- **Przenoszenie:** Ctrl+X, Ctrl+C i Ctrl+V albo przeciąganie myszą na folder lub element ścieżki, także kilku pozycji naraz.
+  Ctrl podczas przeciągania kopiuje, a zatrzymanie się nad zwiniętym folderem rozwija go. Wklejać można też prawym przyciskiem
+  w pustym miejscu listy, a na telefonie z menu „+”. F2 zmienia nazwę. Nic nie jest przy tym zastępowane: zajęta nazwa
+  dostaje dopisek `(2)`. Kopia nie zajmuje dodatkowego dysku na serwerze, ale liczy się do limitu konta.
 - **Trzy kropki** albo prawy przycisk myszy: wszystkie czynności na pliku lub folderze, także poprzednie wersje.
-- **Plus**: nowy plik Markdown lub tekstowy, nowy folder i wysyłanie plików. Pliki można też przeciągnąć na stronę.
-- **Obrazy** otwierają się na stronie, a **pliki tekstowe** w edytorze z kolorowaniem składni, wyszukiwaniem i zamianą.
+- **Plus**: nowy plik Markdown lub tekstowy, nowy folder i wysyłanie plików. Pliki można też przeciągnąć na stronę, od razu na wybrany folder.
+- **Obrazy** otwierają się na stronie. Kółko myszy, podwójne kliknięcie albo uszczypnięcie przybliża, a przesunięcie w bok
+  pokazuje następne zdjęcie.
+- **Pliki tekstowe** otwierają się w edytorze z kolorowaniem składni, wyszukiwaniem i zamianą.
   Markdown ma też podgląd, także obok tekstu. Ctrl+S zapisuje. Jeśli ktoś w tym czasie zmienił ten sam plik, panel o tym
   uprzedza i niczego nie nadpisuje.
 - **Lupa** szuka w nazwach plików i folderów oraz w treści plików tekstowych do 8 MB (Markdown, TXT, CSV, kod i podobne).
@@ -87,7 +93,7 @@ edytować (razem z usuwaniem), udostępniać dalej, a w folderach także wysyła
 - Udostępniając dalej, można dać najwyżej tyle praw, ile się ma. Odebranie ich tej osobie odbiera je też wszystkim po niej.
 
 **Linkiem publicznym** – dla każdego, kto dostanie adres. Działa 90 dni, chyba że wpiszesz inną liczbę albo zostawisz
-pole puste (bez terminu). Można dodać hasło. Strzałka przy „Kopiuj link” daje osobne adresy, które otwierają sam obraz
+pole puste (bez terminu). Przy zmianie linku widać, ile dni zostało; wygasły odnowisz, wpisując zamiast 0 inną liczbę. Można dodać hasło. Strzałka przy „Kopiuj link” daje osobne adresy, które otwierają sam obraz
 w przeglądarce albo od razu pobierają plik. Link działa też po zmianie nazwy lub przeniesieniu pliku na komputerze. Z samym prawem do wysyłania
 folder staje się skrzynką, do której można wrzucać pliki, nie widząc jej zawartości.
 
@@ -118,6 +124,9 @@ dostaje czytelny komunikat. Przed zmianą układu bazy serwer zapisuje jej kopi�
 nie uruchomi się na nowszej bazie, więc po takiej aktualizacji nie wystarczy wrócić do poprzedniego obrazu. Przywrócenie
 kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczność.
 
+**Z wersji 0.4.2 na 0.4.3:** nic nie trzeba zmieniać. Synchronizacja działa z każdym serwerem 0.4, ale okna programu dla Windows
+(udostępnianie, wersje, kosz) i dane konta w menu ikony wymagają serwera 0.4.3.
+
 **Z wersji 0.4.0 na 0.4.1:** konta i udostępnienia przechodzą same, a serwer zapisuje obok kopię `accounts.db.uklad1`. Dotychczasowe
 programy działają dalej; do łączenia się adresem `https://` potrzebny jest program 0.4.1.
 
@@ -135,18 +144,29 @@ Pobierz `Broccolino-client-….exe` z [wydań](https://github.com/damiankozuszek
 uprawnień administratora; potrzebny jest Windows 10 1809 lub nowszy. Program nie ma podpisu cyfrowego, więc Windows może ostrzec
 przed nieznanym wydawcą („Więcej informacji” → „Uruchom mimo to”).
 
-W oknie połączenia podaj adres serwera (np. `192.168.1.10` albo `https://pliki.example.com`), e-mail i hasło. W Eksploratorze pojawi się Broccolino ze wszystkimi plikami z serwera:
+W oknie konfiguracji podaj adres serwera (np. `192.168.1.10` albo `https://pliki.example.com`), e-mail i hasło. W Eksploratorze pojawi się Broccolino ze wszystkimi plikami z serwera:
 
 - **Chmurka:** plik jest tylko na serwerze i nie zajmuje miejsca. Pobiera się przy otwarciu, więc wymaga wtedy połączenia.
 - **Ptaszek:** plik jest też na dysku i otwiera się bez sieci. Zmiany wysyłają się same.
 - **„Zawsze zachowuj na tym urządzeniu”** w menu pliku lub folderu pobiera go na stałe, razem z tym, co dojdzie do folderu później.
 - **„Zwolnij miejsce”** usuwa treść z dysku, a plik zostaje na serwerze.
 
-**„Trzymaj wszystko na tym komputerze”** (w oknie połączenia i w menu ikony przy zegarze) pobiera wszystko, także to, co pojawi
+**„Trzymaj wszystko na tym komputerze”** (w oknie konfiguracji) pobiera wszystko, także to, co pojawi
 się później. „Zwolnij miejsce” działa wtedy jako wyjątek. Wyłączenie opcji niczego nie usuwa z dysku.
 
-Kliknięcie ikony przy zegarze pokazuje stan, liczbę plików do pobrania, dzienniki i odłączanie. Odłączenie i odinstalowanie zostawiają pliki pobrane na
-dysk i nie zmieniają niczego na serwerze. Aktualizacja to uruchomienie nowszego instalatora.
+**Ikona przy zegarze** pokazuje konto, zajęte miejsce i stan synchronizacji, a w menu ma ostatnie zmiany, udostępnienia, kosz,
+panel w przeglądarce, folder lokalny i konfigurację.
+
+**Prawy przycisk w Eksploratorze:** pozycja „Broccolino” na plikach i folderach z serwera pozwala je udostępnić albo przywrócić
+poprzednią wersję pliku. W Windows 11 jest pod „Pokaż więcej opcji” (albo Shift i prawy przycisk).
+
+Te okna rysuje przeglądarka. Edge, Chrome, Brave i Vivaldi pokazują je jako osobne okna, a inne, np. Firefox, jako kartę.
+Nie trzeba się w nich logować, ale dają dostęp tylko do plików: ustawienia konta i administracja wymagają hasła w panelu.
+
+**Konfiguracja** pokazuje połączenie. Program nie przechowuje hasła, tylko klucz tego komputera, więc kropki w polu hasła są
+symboliczne. „Odłącz” i odinstalowanie zostawiają pliki pobrane na dysk i nie zmieniają niczego na serwerze.
+
+Aktualizacja to uruchomienie nowszego instalatora.
 
 Usunięcie pliku z chmurką usuwa go także z serwera (trafia tam do kosza), tak samo jak każdego innego.
 
@@ -265,7 +285,7 @@ Zmiana samego czasu modyfikacji nie jest przesyłana.
 
 `chunk` bloki · `store` paczki · `meta` rewizje i reguły konfliktów · `net` szyfrowanie i ramki · `accounts` konta i poczta · `server` · `server/web` panel · `server/dav` WebDAV · `server/search` wyszukiwanie · `face` brokuł i kolory terminala ·
 `client/scan` wykrywanie zmian · `client/push` · `client/pull` · `client/transfer` równoległość · `client/watch` ·
-`bin/tray` ikona w Windows
+`client/setup`, `client/traymenu`, `client/explorer`, `client/browser` okna i menu w Windows · `bin/tray` ikona w Windows
 
 ```powershell
 cargo test

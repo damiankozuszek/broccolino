@@ -46,6 +46,11 @@ Filename: "{app}\broc-tray.exe"; Description: "Uruchom Broccolino"; Flags: nowai
 [UninstallRun]
 Filename: "{app}\broc-tray.exe"; Parameters: "--uninstall"; Flags: waituntilterminated; RunOnceId: "leave"
 
+[UninstallDelete]
+; Dane okien otwieranych przez program, np. zapamiętany motyw.
+Type: filesandordirs; Name: "{localappdata}\Broccolino\okna"
+Type: dirifempty; Name: "{localappdata}\Broccolino"
+
 [Code]
 // Działający program trzyma swoje pliki, więc przed aktualizacją trzeba go zatrzymać.
 function PrepareToInstall(var NeedsRestart: Boolean): String;

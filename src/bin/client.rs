@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use broccolino::client::{find_server, forget, init, init_virtual, login, remote::Remote, Client, Config, Stats};
 use broccolino::face::{fail, line, say, warn, Mood};
 use broccolino::proto::Version;
+use broccolino::util::size;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -84,15 +85,6 @@ enum Cmd {
 
 fn date(secs: i64) -> String {
     chrono::DateTime::from_timestamp(secs, 0).map_or("?".into(), |t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-}
-
-fn size(b: u64) -> String {
-    match b {
-        0..1000 => format!("{b} B"),
-        1000..1_000_000 => format!("{:.1} KB", b as f64 / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.1} MB", b as f64 / 1e6),
-        _ => format!("{:.2} GB", b as f64 / 1e9),
-    }
 }
 
 /// Jeden wiersz na plik, a dla folderu, którego nie ma już na dysku, jeden z sumą.

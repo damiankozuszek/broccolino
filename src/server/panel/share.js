@@ -106,7 +106,7 @@ async function shareDialog(items, edit) {
   const [passRow, pass] = input("Hasło do linku" + (saved?.password ? " (puste: bez zmiany)" : " (nieobowiązkowe)"), { type: "text", autocomplete: "off", maxlength: 200 });
   // Pole pokazuje pełne dni do końca; nietknięte zostawia dokładny termin istniejącego linku.
   const left = saved ? saved.until ? String(Math.max(0, Math.ceil((saved.until - Date.now() / 1000) / DAY))) : "" : "90";
-  const [untilRow, until] = input("Ile dni działa (puste: bez terminu)", { inputmode: "numeric", autocomplete: "off", maxlength: 5, value: left });
+  const [untilRow, until] = input(saved ? "Pozostało dni (puste: bez terminu)" : "Ile dni działa (puste: bez terminu)", { inputmode: "numeric", autocomplete: "off", maxlength: 5, value: left });
   const noPass = saved?.password && el("label", { class: "choice" }, el("input", { type: "checkbox" }), el("span", {}, "Usuń dotychczasowe hasło"));
   let last = null;
   async function save() {
@@ -135,9 +135,16 @@ async function shareDialog(items, edit) {
   const page = () => copyLink(linkUrl, "Skopiowano link.");
   const openCopy = () => copyLink(l => images.map(f => directUrl(l, "open", f.name)).join("\n"), images.length > 1 ? "Skopiowano adresy obrazów." : "Skopiowano adres obrazu.");
   const getCopy = () => copyLink(l => directUrl(l, "get", single ? single.dir ? single.name + ".zip" : single.name : "Broccolino.zip"), "Skopiowano link do pobrania.");
+  const keep = async () => {
+    err.textContent = "";
+    try { await save(); } catch (e) { err.textContent = e.message; return; }
+    toast("Zapisano zmiany linku.");
+    dialog.close();
+    await render();
+  };
   const forLink = el("div", {}, address, err,
     untilRow, passRow, noPass,
-    el("div", { class: "foot" }, closeButton(), el("span", { class: "split" }, action("Kopiuj link", "", page),
+    el("div", { class: "foot" }, closeButton(), edit && action("Zapisz", "quiet", keep), el("span", { class: "split" }, action("Kopiuj link", "", page),
       el("button", { type: "button", "aria-haspopup": "menu", "aria-expanded": "false", "aria-label": "Inne rodzaje linku", onclick: e => openMenu(e.currentTarget, [
         !!(perms & VIEW) && item("Kopiuj link do podglądu", page),
         !!(perms & VIEW) && images.length > 0 && item("Kopiuj link do otwarcia w przeglądarce", openCopy),

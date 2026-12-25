@@ -2,7 +2,11 @@
 #[cfg(windows)]
 pub mod autostart;
 #[cfg(windows)]
+pub mod browser;
+#[cfg(windows)]
 mod cloud;
+#[cfg(windows)]
+pub mod explorer;
 #[cfg(not(windows))]
 #[path = "no_cloud.rs"]
 mod cloud;
@@ -13,6 +17,8 @@ mod scan;
 #[cfg(windows)]
 pub mod setup;
 mod transfer;
+#[cfg(windows)]
+pub mod traymenu;
 mod watch;
 
 pub use crate::net::{find_server, AccessKey};
@@ -97,6 +103,21 @@ pub struct Client {
     _lock: File,
 }
 
+/// Nasze dane nie mają rzucać się w oczy. W Linuksie wystarcza kropka w nazwie.
+#[cfg(windows)]
+fn hide(dir: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let p = autostart::wide(&dir.to_string_lossy());
+    unsafe {
+        let a = GetFileAttributesW(p.as_ptr());
+        if a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_HIDDEN == 0 {
+            SetFileAttributesW(p.as_ptr(), a | FILE_ATTRIBUTE_HIDDEN);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn hide(_: &Path) {}
+
 fn state_path(root: &Path) -> PathBuf {
     root.join(META_DIR).join("state.db")
 }
@@ -125,6 +146,7 @@ pub fn init(root: &Path, cfg: &Config) -> Result<()> {
         cfg.remote = format!("/{path}");
     }
     std::fs::create_dir_all(root.join(META_DIR))?;
+    hide(&root.join(META_DIR));
     let st = State::open(&state_path(root))?;
     st.set("server", cfg.server.as_bytes())?;
     st.set("library", cfg.remote.as_bytes())?;
@@ -256,6 +278,11 @@ fn half_left(root: &Path) -> bool {
     db.exists() && State::open(&db).and_then(|s| s.get(LEAVING)).is_ok_and(|v| v.is_some())
 }
 
+/// Adres serwera i nazwa tego urządzenia.
+pub fn connection(root: &Path) -> Result<(String, String)> {
+    load_config(root).map(|c| (c.server, c.device))
+}
+
 /// Czyta same ustawienia, także gdy folder jest właśnie synchronizowany.
 fn load_config(root: &Path) -> Result<Config> {
     let db = rusqlite::Connection::open(state_path(root))?;
@@ -287,6 +314,7 @@ impl Client {
         }
         let root = std::path::absolute(root)?;
         let lock = File::create(root.join(META_DIR).join("lock"))?;
+        hide(&root.join(META_DIR)); // foldery połączone starszym programem
         lock.try_lock().ok().context("ten folder jest już synchronizowany przez inny proces")?;
         let st = State::open(&p)?;
         let cfg = load_config(&root)?;

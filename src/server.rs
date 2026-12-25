@@ -5,7 +5,7 @@ mod search;
 mod web;
 mod zip;
 
-use crate::accounts::{Accounts, User};
+use crate::accounts::{self, Accounts, User};
 use crate::accounts::Member;
 use crate::meta::{Committed, Meta, Mount, Total};
 use crate::net::{read_head, Accepted, Conn, Frame, TUNNEL};
@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -40,6 +40,9 @@ struct Shared {
     started: Instant,
     clean: Sender<()>,
     online: Mutex<HashMap<u64, Online>>,
+    /// Jednorazowe wejścia do panelu dla okien programu: konto, urządzenie i czas wydania.
+    windows: Mutex<HashMap<blake3::Hash, (i64, Option<[u8; 16]>, Instant)>>,
+    web_port: AtomicU16,
     _lock: File,
 }
 
@@ -199,6 +202,8 @@ impl Server {
             started: Instant::now(),
             clean: tx,
             online: Mutex::default(),
+            windows: Mutex::default(),
+            web_port: AtomicU16::new(0),
             _lock: lock,
         };
         sh.space("")?; // zmiana układu bazy i ewentualne błędy mają wyjść od razu przy starcie
@@ -228,6 +233,7 @@ impl Server {
         let http = tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow!("panel nie działa: {e}"))?;
         let inner = http.server_addr().to_ip().context("nieobsługiwany adres")?;
         let at = front.local_addr()?;
+        self.sh.web_port.store(at.port(), Relaxed);
         let panel = Arc::new(web::Panel::new(self.sh.clone()));
         std::thread::spawn(move || panel.run(http));
         let sh = self.sh.clone();
@@ -265,6 +271,8 @@ impl Server {
     }
 }
 
+/// Tyle czasu ma okno programu na wejście do panelu.
+const WINDOW_TIME: Duration = Duration::from_secs(60);
 /// Ile połączeń naraz przyjmuje port panelu.
 const MAX_WEB: usize = 1000;
 
@@ -573,6 +581,19 @@ impl Shared {
                     }
                     c.msg(&Resp::Done)?
                 }
+                Req::Me => {
+                    let u = self.member(&s)?;
+                    c.msg(&Resp::Me { used: s.space.meta.used()?, limit: u.limit(), avatar: accounts::avatar(&u), name: u.name, email: u.email })?
+                }
+                Req::Window => {
+                    let code = util::to_hex(&util::random::<32>());
+                    let mut g = self.windows.lock().unwrap();
+                    g.retain(|_, w| w.2.elapsed() < WINDOW_TIME);
+                    g.insert(blake3::hash(code.as_bytes()), (self.member(&s)?.id, s.who.device, Instant::now()));
+                    drop(g);
+                    let address = self.accounts.mail()?.map(|m| m.address);
+                    c.msg(&Resp::Window { code, path: s.at.path.clone(), port: self.web_port.load(Relaxed), address })?
+                }
                 Req::Hello { .. } => bail!("powtórzone Hello"),
             }
             c.flush()?;
@@ -592,6 +613,11 @@ impl Shared {
 
     /// Aktualny limit miejsca; administrator mógł go zmienić w trakcie połączenia. Klucz serwera
     /// znają też starsze klienty, które nie rozumieją odmowy, ale to konto właściciela, bez limitu.
+    fn member(&self, s: &Session) -> Result<User> {
+        let id = s.who.user.as_ref().context("na serwerze nie założono jeszcze konta")?.id;
+        self.accounts.get(id)?.context("to konto już nie istnieje")
+    }
+
     fn limit(&self, s: &Session) -> Result<Option<u64>> {
         let Some(u) = s.who.user.as_ref().filter(|_| s.who.device.is_some()) else { return Ok(None) };
         Ok(self.accounts.get(u.id)?.context("to konto już nie istnieje")?.limit())

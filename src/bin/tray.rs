@@ -15,8 +15,10 @@ fn main() {
 
 #[cfg(windows)]
 mod tray {
-    use broccolino::client::autostart::{folders, save, stop, wide, window, WINDOW};
-    use broccolino::client::{is_virtual, keeps_all, leave_virtual, set_keep_all, setup, Client};
+    use broccolino::client::autostart::{folders, last_login, remember, save, stop, wide, window, WINDOW};
+    use broccolino::client::{browser, connection, explorer, is_virtual, leave_virtual, setup, Client};
+    use broccolino::client::remote::{Account, Remote};
+    use broccolino::client::traymenu::{self, Mood, Row};
     use broccolino::proto::META_DIR;
     use std::io::Write;
     use std::mem::{size_of, zeroed};
@@ -24,9 +26,11 @@ mod tray {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::*;
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
     use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -35,13 +39,19 @@ mod tray {
     /// Ktoś uruchomił program drugi raz, np. z menu Start.
     const OPEN: u32 = WM_APP + 3;
     const ADDED: u32 = WM_APP + 4;
+    /// Eksplorator uruchamia program osobno dla każdego zaznaczonego pliku; tyle ms czekamy na resztę.
+    const GATHER: u32 = 400;
+    const GATHER_TIMER: usize = 2;
     const LOG_LIMIT: u64 = 1 << 20;
     const QUIT: usize = 1;
-    const ADD: usize = 2;
-    const FOLDER: usize = 100;
-    const LOG: usize = 10_000;
-    const LEAVE: usize = 20_000;
-    const KEEP: usize = 30_000;
+    const BROWSER: usize = 2;
+    const PAGES: usize = 10;
+    const FOLDER: usize = 1_000;
+    const CONFIG: usize = 2_000;
+    /// Okna z panelu: nazwa w menu, nazwa w adresie.
+    const WINDOWS: [(&str, &str); 3] = [("Ostatnie zmiany", "zmiany"), ("Udostępnienia", "udostepnione"), ("Kosz", "kosz")];
+    /// Polecenia z menu Eksploratora.
+    const VERBS: [&str; 2] = ["udostepnij", "wersje"];
 
     #[derive(Clone, PartialEq)]
     enum State {
@@ -64,6 +74,10 @@ mod tray {
     }
 
     static FOLDERS: Mutex<Vec<&'static Folder>> = Mutex::new(Vec::new());
+    /// Konto z pierwszego folderu i kiedy o nie zapytano.
+    static ACCOUNT: Mutex<(Option<Account>, Option<Instant>)> = Mutex::new((None, None));
+    /// Pliki wskazane w Eksploratorze, czekające na resztę zaznaczenia.
+    static ASKED: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
     static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static HWND_: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR: AtomicU32 = AtomicU32::new(0);
@@ -82,21 +96,81 @@ mod tray {
         unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("Broccolino").as_ptr(), style | MB_SETFOREGROUND) }
     }
 
-    /// Zapisuje nowy folder na liście uruchamianych z Windows i zaczyna go synchronizować.
-    fn connect_window() {
-        setup::show(|folder| {
-            let r = (|| {
-                let mut list = folders()?;
-                list.push(folder.clone());
-                save(&list, &std::env::current_exe()?)
-            })();
-            if let Err(e) = r {
-                message(&format!("Folder działa, ale nie uruchomi się razem z Windows: {e:#}"), MB_ICONWARNING);
-            }
-            add_folder(folder.clone());
-            open(&folder);
-            unsafe { PostMessageW(HWND_.load(Relaxed) as HWND, ADDED, 0, 0) };
+    fn config_window(root: Option<&Path>) {
+        let linked = root.map(|r| {
+            let (server, device) = connection(r).unwrap_or_default();
+            let email = ACCOUNT.lock().unwrap().0.as_ref().map(|a| a.email.clone());
+            setup::Linked { root: r.into(), server, device, email: email.unwrap_or_else(|| last_login().1) }
         });
+        setup::show(linked, setup::Hooks { connected, leave, open, log: |r| open(&log_path(r)) });
+    }
+
+    /// Zapisuje nowy folder na liście uruchamianych z Windows i zaczyna go synchronizować.
+    fn connected(folder: PathBuf) {
+        let r = (|| {
+            let mut list = folders()?;
+            list.push(folder.clone());
+            save(&list, &std::env::current_exe()?)
+        })();
+        if let Err(e) = r {
+            message(&format!("Folder działa, ale nie uruchomi się razem z Windows: {e:#}"), MB_ICONWARNING);
+        }
+        add_folder(folder);
+        unsafe { PostMessageW(HWND_.load(Relaxed) as HWND, ADDED, 0, 0) };
+    }
+
+    /// Pyta serwer o konto, najwyżej raz na pół minuty. Menu pokazuje to, co już wiadomo.
+    fn ask_account(now: bool) {
+        let Some(f) = all().first().copied() else { return };
+        {
+            let mut a = ACCOUNT.lock().unwrap();
+            if !now && a.1.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+                return;
+            }
+            a.1 = Some(Instant::now());
+        }
+        std::thread::spawn(|| {
+            if let Ok(a) = Remote::open(&f.root).and_then(|mut r| r.account()) {
+                ACCOUNT.lock().unwrap().0 = Some(a);
+            }
+        });
+    }
+
+    /// Otwiera okno panelu: stronę albo rzecz dotyczącą plików.
+    fn panel(what: &str, files: &[PathBuf]) -> anyhow::Result<()> {
+        let first = files.first().cloned().or_else(|| all().first().map(|f| f.root.clone()));
+        let first = first.ok_or_else(|| anyhow::anyhow!("ten komputer nie jest połączony z serwerem"))?;
+        let mut r = Remote::open(&first)?;
+        let mut paths = Vec::new();
+        for f in files {
+            let (root, path) = Remote::place(f)?;
+            if root == r.root && !path.is_empty() {
+                paths.push(path);
+            }
+        }
+        anyhow::ensure!(files.is_empty() || !paths.is_empty(), "wybierz plik albo folder ze środka połączonego folderu");
+        let w = r.window()?;
+        let size = if files.is_empty() { "940,760" } else { "600,760" };
+        browser::app_window(&w.url(what, &paths, true), size).unwrap_or_else(|| browser::open(&w.url(what, &paths, false)))
+    }
+
+    /// Łączenie się z serwerem może potrwać, więc menu i okna na nie nie czekają.
+    fn in_background(f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+        std::thread::spawn(|| {
+            if let Err(e) = f() {
+                message(&format!("Nie udało się tego otworzyć: {e:#}"), MB_ICONWARNING);
+            }
+        });
+    }
+
+    /// Przekazuje działającemu programowi polecenie z menu Eksploratora.
+    fn pass_on(to: HWND, verb: usize, file: &Path) {
+        let text = wide(&file.to_string_lossy());
+        let d = COPYDATASTRUCT { dwData: verb, cbData: text.len() as u32 * 2, lpData: text.as_ptr() as *mut _ };
+        unsafe {
+            AllowSetForegroundWindow(ASFW_ANY); // okno otworzy kto inny, a ma być na wierzchu
+            SendMessageW(to, WM_COPYDATA, 0, &d as *const _ as LPARAM);
+        }
     }
 
     /// Osobny proces, bo ShellExecute potrafi czekać na odpowiedź dysku, który sami obsługujemy.
@@ -105,16 +179,23 @@ mod tray {
     }
 
     /// Odłącza dysk. Musi to zrobić osobne uruchomienie, bo to jeszcze trzyma folder.
-    fn leave(root: &Path) -> bool {
-        let q = format!(
-            "Odłączyć {}?\n\nPliki na serwerze zostaną bez zmian. Te, które są pobrane na ten komputer, zostaną w folderze jako zwykłe pliki, a pozostałe znikną z niego do ponownego połączenia.",
-            root.display()
-        );
+    fn leave(root: &Path) {
+        let rest = if is_virtual(root) {
+            "Te, które są pobrane na ten komputer, zostaną w folderze jako zwykłe pliki, a pozostałe znikną z niego do ponownego połączenia."
+        } else {
+            "Pliki w folderze też zostaną, ale przestaną się synchronizować."
+        };
+        let q = format!("Odłączyć {}?\n\nPliki na serwerze zostaną bez zmian. {rest}", root.display());
         if message(&q, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
-            return false;
+            return;
         }
         let r = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg("--leave").arg(root).spawn());
-        r.is_ok()
+        match r {
+            Ok(_) => unsafe {
+                PostMessageW(HWND_.load(Relaxed) as HWND, WM_CLOSE, 0, 0);
+            },
+            Err(e) => drop(message(&format!("Nie udało się odłączyć folderu: {e}"), MB_ICONERROR)),
+        }
     }
 
     /// Usuwa folder z listy, a dysk wirtualny zamienia w zwykły folder.
@@ -152,8 +233,12 @@ mod tray {
                 State::Fine(_) if !matches!(*old, State::Fine(_)) => log(&self.root, "synchronizacja działa"),
                 _ => {}
             }
+            let online = matches!(s, State::Fine(_)) && !matches!(*old, State::Fine(_));
             *old = s;
             drop(old);
+            if online {
+                ask_account(true);
+            }
             refresh();
         }
 
@@ -197,15 +282,17 @@ mod tray {
             }
         }
 
-        fn label(&self) -> String {
-            let s = match &*self.state.lock().unwrap() {
-                State::Starting => "sprawdzanie zmian…".into(),
-                State::Fine(_) if self.left() > 0 => format!("do pobrania: {}", self.left()),
-                State::Fine(0) => "aktualne".into(),
-                State::Fine(n) => format!("oczekujących plików: {n}"),
-                State::Trouble(e) => e.chars().take(90).collect(),
-            };
-            format!("{}  –  {s}", self.root.display())
+        fn status(&self) -> (Mood, String) {
+            match &*self.state.lock().unwrap() {
+                State::Starting => (Mood::Busy, "Sprawdzanie zmian…".into()),
+                State::Fine(_) if self.left() > 0 => (Mood::Busy, format!("Do pobrania plików: {}", self.left())),
+                State::Fine(0) => (Mood::Fine, "Wszystko aktualne".into()),
+                State::Fine(n) => (Mood::Busy, format!("Oczekujących plików: {n}")),
+                State::Trouble(e) => {
+                    let mut c = e.chars();
+                    (Mood::Bad, c.next().into_iter().flat_map(char::to_uppercase).chain(c).take(200).collect())
+                }
+            }
         }
     }
 
@@ -320,68 +407,81 @@ mod tray {
     }
 
     unsafe fn menu(w: HWND) {
-        let m = CreatePopupMenu();
-        let add = |id: usize, text: &str| AppendMenuW(m, MF_STRING, id, wide(&text.replace('&', "&&")).as_ptr());
-        for (i, f) in all().iter().enumerate() {
-            add(FOLDER + i, &f.label());
-        }
-        add(ADD, "Połącz z serwerem…");
-        AppendMenuW(m, MF_SEPARATOR, 0, null());
-        for (i, f) in all().iter().enumerate() {
-            add(LOG + i, &format!("Dziennik: {}", f.root.display()));
-        }
         let list = all();
-        let drives = || list.iter().enumerate().filter(|f| is_virtual(&f.1.root));
-        for (i, f) in drives() {
-            let one = if list.len() > 1 { format!(": {}", f.root.display()) } else { String::new() };
-            add(KEEP + i, &format!("Trzymaj wszystko na tym komputerze{one}"));
-            CheckMenuItem(m, (KEEP + i) as u32, if keeps_all(&f.root) { MF_CHECKED } else { MF_UNCHECKED });
+        let mut rows = Vec::new();
+        if let Some(a) = ACCOUNT.lock().unwrap().0.clone().filter(|_| !list.is_empty()) {
+            rows.push(Row::Account(a));
         }
-        for (i, f) in drives() {
-            add(LEAVE + i, &format!("Odłącz: {}…", f.root.display()));
+        let many = list.len() > 1;
+        for f in &list {
+            let (mood, t) = f.status();
+            rows.push(Row::Status(mood, if many { format!("{}: {t}", f.root.display()) } else { t }));
         }
-        AppendMenuW(m, MF_SEPARATOR, 0, null());
-        add(QUIT, "Zakończ");
-        let mut p: POINT = zeroed();
-        GetCursorPos(&mut p);
-        SetForegroundWindow(w); // inaczej menu nie zniknie po kliknięciu obok
-        let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, w, null()) as usize;
-        PostMessageW(w, WM_NULL, 0, 0);
-        DestroyMenu(m);
-        let target = match id {
-            QUIT => {
-                DestroyWindow(w);
-                return;
+        let each = |rows: &mut Vec<Row>, id: usize, label: &str| {
+            for (i, f) in list.iter().enumerate() {
+                rows.push(Row::Item(id + i, if many { format!("{label}: {}", f.root.display()) } else { label.into() }));
             }
-            ADD => {
-                connect_window();
-                return;
-            }
-            KEEP.. => {
-                if let Some(f) = list.get(id - KEEP) {
-                    if let Err(e) = set_keep_all(&f.root, !keeps_all(&f.root)) {
-                        message(&format!("Nie udało się zmienić ustawienia: {e:#}"), MB_ICONWARNING);
-                    }
-                }
-                return;
-            }
-            LEAVE.. => {
-                if all().get(id - LEAVE).is_some_and(|f| leave(&f.root)) {
-                    DestroyWindow(w);
-                }
-                return;
-            }
-            LOG.. => all().get(id - LOG).map(|f| log_path(&f.root)),
-            FOLDER.. => all().get(id - FOLDER).map(|f| f.root.clone()),
-            _ => None,
         };
-        if let Some(t) = target {
-            open(&t);
+        if list.is_empty() {
+            rows.push(Row::Status(Mood::Busy, "Ten komputer nie jest połączony z serwerem".into()));
+            rows.push(Row::Line);
+            rows.push(Row::Item(CONFIG, "Konfiguracja".into()));
+        } else {
+            rows.push(Row::Line);
+            rows.extend(WINDOWS.iter().enumerate().map(|(i, x)| Row::Item(PAGES + i, x.0.into())));
+            rows.push(Row::Line);
+            rows.push(Row::Item(BROWSER, "Otwórz w przeglądarce".into()));
+            each(&mut rows, FOLDER, "Otwórz folder lokalny");
+            each(&mut rows, CONFIG, "Konfiguracja");
+        }
+        rows.push(Row::Line);
+        rows.push(Row::Item(QUIT, "Zakończ".into()));
+        ask_account(false);
+        match traymenu::track(w, rows) {
+            0 => {}
+            QUIT => drop(DestroyWindow(w)),
+            BROWSER => in_background(move || browser::open(&Remote::open(&list[0].root)?.window()?.web)),
+            id @ CONFIG.. => config_window(list.get(id - CONFIG).map(|f| f.root.as_path())),
+            id @ FOLDER.. => {
+                if let Some(f) = list.get(id - FOLDER) {
+                    open(&f.root);
+                }
+            }
+            id => {
+                if let Some(x) = WINDOWS.get(id - PAGES) {
+                    in_background(|| panel(x.1, &[]));
+                }
+            }
         }
     }
 
     unsafe extern "system" fn on_message(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
+            WM_MEASUREITEM => traymenu::measure(&mut *(lp as *mut MEASUREITEMSTRUCT)),
+            WM_DRAWITEM => traymenu::draw(&*(lp as *const DRAWITEMSTRUCT)),
+            WM_COPYDATA => {
+                let d = &*(lp as *const COPYDATASTRUCT);
+                if d.dwData < VERBS.len() && d.cbData < 1 << 17 && !d.lpData.is_null() {
+                    let t = std::slice::from_raw_parts(d.lpData as *const u16, d.cbData as usize / 2);
+                    let t = String::from_utf16_lossy(t.strip_suffix(&[0]).unwrap_or(t));
+                    ASKED.lock().unwrap().push((d.dwData, t.into()));
+                    SetTimer(w, GATHER_TIMER, GATHER, None);
+                }
+                return 1;
+            }
+            WM_TIMER if wp == GATHER_TIMER => {
+                KillTimer(w, GATHER_TIMER);
+                let all = std::mem::take(&mut *ASKED.lock().unwrap());
+                for (i, verb) in VERBS.into_iter().enumerate() {
+                    let files: Vec<PathBuf> = all.iter().filter(|a| a.0 == i).map(|a| a.1.clone()).collect();
+                    // Wersje dotyczą jednego pliku, więc każdy dostaje swoje okno.
+                    let each = if verb == "wersje" { 1 } else { files.len().max(1) };
+                    for part in files.chunks(each).take(5) {
+                        let part = part.to_vec();
+                        in_background(move || panel(verb, &part));
+                    }
+                }
+            }
             ON_ICON if [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(lp as u32)) => menu(w),
             REFRESH => update(w, NIM_MODIFY),
             WM_TIMER => {
@@ -397,7 +497,7 @@ mod tray {
             }
             OPEN => match all().first() {
                 Some(f) => open(&f.root),
-                None => connect_window(),
+                None => config_window(None),
             },
             WM_DESTROY => {
                 let mut d: NOTIFYICONDATAW = zeroed();
@@ -420,6 +520,8 @@ mod tray {
                 let r = stop().and_then(|_| folders()).and_then(|v| v.iter().try_for_each(|f| forget(f)));
                 if let Err(e) = r {
                     message(&format!("Nie udało się odłączyć folderu: {e:#}"), MB_ICONWARNING);
+                } else {
+                    let _ = remember(None);
                 }
                 return;
             }
@@ -427,6 +529,16 @@ mod tray {
                 if let Err(e) = stop().and_then(|_| forget(Path::new(&args[1]))) {
                     message(&format!("Nie udało się odłączyć folderu: {e:#}"), MB_ICONERROR);
                 }
+            }
+            Some("--window") if args.len() == 3 => {
+                let Some(verb) = VERBS.iter().position(|v| args[1] == *v) else { return };
+                let (to, file) = (window(), PathBuf::from(&args[2]));
+                if !to.is_null() {
+                    pass_on(to, verb, &file);
+                } else if let Err(e) = panel(VERBS[verb], &[file]) {
+                    message(&format!("Nie udało się tego otworzyć: {e:#}"), MB_ICONWARNING);
+                }
+                return;
             }
             _ => {}
         }
@@ -450,11 +562,14 @@ mod tray {
             }
             HWND_.store(w as isize, Relaxed);
             let first = list.is_empty();
+            // Po aktualizacji programu albo zmianie nazwy konta Windows menu mogłoby wskazywać stare miejsce.
+            let menu_for = list.clone();
+            std::thread::spawn(move || std::env::current_exe().map(|e| explorer::register(&menu_for, &e)));
             list.into_iter().for_each(add_folder);
             update(w, NIM_ADD);
             SetTimer(w, 1, 2000, None);
             if first {
-                connect_window();
+                config_window(None);
             }
             let mut m: MSG = zeroed();
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {

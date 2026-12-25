@@ -24,7 +24,7 @@ fn check(code: WIN32_ERROR) -> Result<()> {
 }
 
 /// Lista tekstów w rejestrze. Pusta usuwa wartość.
-fn write(key: &str, name: &str, kind: REG_VALUE_TYPE, items: &[String]) -> Result<()> {
+pub(super) fn write(key: &str, name: &str, kind: REG_VALUE_TYPE, items: &[String]) -> Result<()> {
     let (key, name) = (wide(key), wide(name));
     unsafe {
         if items.is_empty() {
@@ -54,6 +54,30 @@ fn read(key: &str, name: &str) -> Result<Vec<String>> {
     Ok(b[..n as usize / 2].split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect())
 }
 
+#[cfg(test)]
+pub(super) fn read_text(key: &str, name: &str) -> Result<Option<String>> {
+    let (key, name) = (wide(key), wide(name));
+    let mut b = vec![0u16; 8192];
+    let mut n = b.len() as u32 * 2;
+    match unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), b.as_mut_ptr().cast(), &mut n) } {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
+        e => check(e).map(|_| Some(String::from_utf16_lossy(&b[..n as usize / 2 - 1]))),
+    }
+}
+
+/// Ostatnio podany adres serwera i e-mail, żeby po odłączeniu nie wpisywać ich od nowa.
+pub fn last_login() -> (String, String) {
+    let one = |n: &str| read(SETTINGS, n).ok().and_then(|v| v.into_iter().next()).unwrap_or_default();
+    (one("Server"), one("Email"))
+}
+
+/// Zapamiętuje je, a `None` wymazuje.
+pub fn remember(login: Option<(&str, &str)>) -> Result<()> {
+    let list = |s: Option<&str>| s.map(|s| vec![s.to_string()]).unwrap_or_default();
+    write(SETTINGS, "Server", REG_MULTI_SZ, &list(login.map(|l| l.0)))?;
+    write(SETTINGS, "Email", REG_MULTI_SZ, &list(login.map(|l| l.1)))
+}
+
 /// Foldery synchronizowane w tle.
 pub fn folders() -> Result<Vec<PathBuf>> {
     Ok(read(SETTINGS, "Folders")?.into_iter().map(PathBuf::from).collect())
@@ -64,7 +88,8 @@ pub fn save(folders: &[PathBuf], tray: &Path) -> Result<()> {
     let text = text.context("nazwa spoza Unicode")?;
     write(SETTINGS, "Folders", REG_MULTI_SZ, &text)?;
     let run = if text.is_empty() { vec![] } else { vec![format!("\"{}\"", tray.display())] };
-    write(RUN, "Broccolino", REG_SZ, &run)
+    write(RUN, "Broccolino", REG_SZ, &run)?;
+    explorer::register(folders, tray)
 }
 
 pub fn window() -> HWND {

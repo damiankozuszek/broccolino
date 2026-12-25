@@ -487,6 +487,111 @@ impl Panel {
         }
     }
 
+    /// Zmiany, które przeniosą albo skopiują pliki i foldery w nowe miejsca; wszystkie do tego samego
+    /// folderu. Usunięcie i zapis w jednym commicie sprawiają, że historia idzie za plikiem.
+    pub(super) fn relocate(&self, s: &Scope, items: &[(String, Content, String)], moving: bool, deep: bool) -> Res<Vec<Op>> {
+        let meta = &s.space.meta;
+        let zones = self.sh.rooms(&s.space, &Mount::default())?;
+        let zone = |p: &str| zones.iter().find(|z| within(p, &z.0)).map(|z| z.0.as_str());
+        let (mut ops, mut new, mut need) = (Vec::new(), Vec::new(), 0);
+        for (from, c, to) in items {
+            // Cudzy folder w całości: to zmiana jego miejsca u mnie, a nie treści.
+            let whole = zones.iter().any(|z| z.0 == *from);
+            let right = if moving { may::EDIT } else { may::VIEW | may::DOWNLOAD };
+            if !(moving && whole) && s.may(&self.sh, from) & right != right {
+                return refuse(403, "nie masz do tego uprawnień");
+            }
+            let first = new.len();
+            new.push((to.clone(), c.clone()));
+            if c.kind == Kind::Dir && deep {
+                new.extend(meta.tree(from)?.into_iter().map(|(r, c)| (format!("{to}/{r}"), c)));
+            }
+            if !moving || !whole && zone(from) != zone(to) {
+                need += new[first..].iter().map(|x| x.1.size).sum::<u64>();
+            }
+            if moving {
+                ops.extend(meta.delete_ops(from)?);
+            }
+        }
+        // Sprawdzamy z góry: gdyby zabrakło miejsca w połowie, część plików zostałaby tylko w koszu.
+        if need > 0 && s.room(&self.sh, &items[0].2)?.is_some_and(|r| r < need) {
+            return refuse(507, "brakuje miejsca na serwerze");
+        }
+        ops.extend(new.into_iter().map(|(path, c)| Op { path, base: 0, content: Some(c) }));
+        Ok(ops)
+    }
+
+    /// Miejsce czegoś, co ma zmienić położenie. Udostępnionych przez link pozycji głównych nie ruszamy.
+    fn taken(&self, s: &Scope, rel: &str) -> Res<(String, Content)> {
+        let p = s.need(&self.sh, rel, 0)?;
+        if p.is_empty() || s.link.as_ref().is_some_and(|l| l.paths.contains(&p)) {
+            return refuse(400, "tego nie można stąd przenieść");
+        }
+        let Some(c) = s.space.meta.content(&p, None)? else { return refuse(404, "tego już tu nie ma") };
+        Ok((p, c))
+    }
+
+    fn apply_moves(&self, s: &Scope, items: &[(String, Content, String)], moving: bool) -> Res<()> {
+        let ops = self.relocate(s, items, moving, true)?;
+        match self.sh.commit(&s.space, &Mount::default(), &s.device(), &ops, s.own_room()?)? {
+            Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "nie masz do tego uprawnień"),
+            Resp::Committed { results, .. } if results.contains(&OpResult::Full) => refuse(507, "brakuje miejsca na serwerze"),
+            Resp::Committed { results, .. } if !results.contains(&OpResult::Conflict) => Ok(()),
+            _ => refuse(409, "coś się tu właśnie zmieniło; sprawdź zawartość i spróbuj ponownie"),
+        }
+    }
+
+    /// Przenosi albo kopiuje do folderu. Niczego nie zastępuje: zajęta nazwa dostaje dopisek „(2)”.
+    pub(super) fn paste(&self, s: &Scope, rels: &[String], to: &str, moving: bool) -> Reply {
+        let dir = s.need(&self.sh, to, may::UPLOAD)?;
+        if !dir.is_empty() && !s.space.meta.is_dir(&dir)? {
+            return refuse(404, "nie ma już tego folderu");
+        }
+        let (mut items, mut done, mut used) = (Vec::new(), Vec::new(), HashSet::new());
+        for r in rels {
+            // Zaznaczony folder i coś w jego środku to jedno przeniesienie.
+            if rels.iter().any(|q| q != r && within(r, q)) {
+                continue;
+            }
+            let (from, c) = self.taken(s, r)?;
+            if within(&dir, &from) {
+                return refuse(400, "folderu nie można umieścić w nim samym");
+            }
+            let at = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
+            if moving && at(base(&from)) == from {
+                continue; // już tu jest
+            }
+            let name = (1..1000).map(|i| numbered(base(&from), i)).find_map(|n| match s.space.meta.find(&at(&n)) {
+                Ok(None) if used.insert(n.to_lowercase()) => Some(Ok(n)),
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            });
+            let Some(name) = name.transpose()? else { return refuse(409, "jest tu już za dużo plików o tej nazwie") };
+            done.push(json!([r, if to.is_empty() { name.clone() } else { format!("{to}/{name}") }]));
+            items.push((from, c, at(&name)));
+        }
+        if !items.is_empty() {
+            self.apply_moves(s, &items, moving)?;
+        }
+        Ok(json!({ "items": done }))
+    }
+
+    pub(super) fn rename(&self, s: &Scope, rel: &str, name: &str) -> Reply {
+        let (from, c) = self.taken(s, rel)?;
+        if name.is_empty() || name.len() > 250 || name.contains('/') || !valid_path(name) || !util::windows_name(name) || crate::client::ignored(name) {
+            return refuse(400, "takiej nazwy nie da się użyć");
+        }
+        let near = |p: &str| p.rsplit_once('/').map_or(name.to_string(), |x| format!("{}/{name}", x.0));
+        let to = near(&from);
+        if to != from {
+            if s.space.meta.find(&to)?.is_some_and(|f| f.0 != from) {
+                return refuse(409, "jest tu już coś o tej nazwie");
+            }
+            self.apply_moves(s, &[(from, c, to)], true)?;
+        }
+        Ok(json!({ "items": [[rel, near(rel)]] }))
+    }
+
     pub(super) fn delete(&self, s: &Scope, rels: &[String]) -> Reply {
         let mut real = Vec::new();
         for r in rels {
@@ -627,7 +732,7 @@ impl Panel {
 
     /// Czynności na plikach wspólne dla własnego drzewa i linków. `None`: to nie jest żadna z nich.
     pub(super) fn file_api(&self, rq: &Request, post: bool, path: &str, token: &str, at: &str, args: &HashMap<String, String>, body: &Value) -> Res<Option<Value>> {
-        let known = matches!((post, path), (false, "/api/list" | "/api/search") | (true, "/api/pick" | "/api/mkdir" | "/api/delete" | "/api/share" | "/api/link"));
+        let known = matches!((post, path), (false, "/api/list" | "/api/search") | (true, "/api/pick" | "/api/mkdir" | "/api/paste" | "/api/rename" | "/api/delete" | "/api/share" | "/api/link"));
         if !known {
             return Ok(None);
         }
@@ -639,6 +744,8 @@ impl Panel {
             "/api/search" => self.search(&s, args.get("q").map_or("", String::as_str), args.contains_key("inside"))?,
             "/api/pick" => self.pick(&s, paths(body))?,
             "/api/mkdir" => self.mkdir(&s, at)?,
+            "/api/paste" => self.paste(&s, &paths(body), body["to"].as_str().unwrap_or(""), body["copy"] != true)?,
+            "/api/rename" => self.rename(&s, at, body["name"].as_str().unwrap_or("").trim())?,
             "/api/delete" => self.delete(&s, &paths(body))?,
             "/api/link" => self.save_public(&s, &me()?, body)?,
             _ => {

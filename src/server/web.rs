@@ -14,8 +14,8 @@ const MAX_REQUESTS: usize = 64;
 
 pub struct Panel {
     pub(super) sh: Arc<Shared>,
-    /// Skróty wydanych ciasteczek, konto i czas ostatniego użycia.
-    sessions: Mutex<HashMap<blake3::Hash, (i64, Instant)>>,
+    /// Zalogowane przeglądarki według skrótów wydanych ciasteczek.
+    sessions: Mutex<HashMap<blake3::Hash, Login>>,
     /// Kiedy ostatnio wysłano link na dany adres.
     mailed: Mutex<HashMap<String, Instant>>,
     busy: AtomicUsize,
@@ -23,6 +23,15 @@ pub struct Panel {
     pub(super) picks: Mutex<HashMap<String, files::Pick>>,
     pub(super) locks: Mutex<Vec<dav::Lock>>,
     pub(super) searching: Mutex<()>,
+}
+
+#[derive(Clone, Copy)]
+struct Login {
+    user: i64,
+    used: Instant,
+    /// Okno otwarte przez program na komputerze: ma dostęp do plików, ale nie do konta ani administracji,
+    /// bo sam klucz urządzenia też go nie daje. Odłączenie urządzenia zamyka też jego okna.
+    window: Option<Option<[u8; 16]>>,
 }
 
 /// Odpowiedź odmowna: kod HTTP i komunikat dla użytkownika.
@@ -159,6 +168,9 @@ impl Panel {
             "/app.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/app.js"))),
             "/share.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/share.js"))),
             "/search.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/search.js"))),
+            "/move.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/move.js"))),
+            "/photo.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/photo.js"))),
+            "/window.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/window.js"))),
             "/view.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/view.js"))),
             "/theme.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/theme.js"))),
             "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("panel/app.css"))),
@@ -246,14 +258,24 @@ impl Panel {
     /// odebranie uprawnień działa od razu.
     pub(super) fn user(&self, rq: &Request) -> Result<Option<User>> {
         let Some(t) = Self::token(rq) else { return Ok(None) };
-        let id = match self.sessions.lock().unwrap().get_mut(&t) {
-            Some((id, used)) if used.elapsed() < SESSION => {
-                *used = Instant::now();
-                *id
+        let l = match self.sessions.lock().unwrap().get_mut(&t) {
+            Some(l) if l.used.elapsed() < SESSION => {
+                l.used = Instant::now();
+                *l
             }
             _ => return Ok(None),
         };
-        Ok(self.sh.accounts.get(id)?.filter(|u| !u.blocked))
+        if let Some(Some(d)) = l.window {
+            if self.sh.accounts.device(&d)?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(self.sh.accounts.get(l.user)?.filter(|u| !u.blocked))
+    }
+
+    /// Czy to okno otwarte przez program, a nie zalogowana przeglądarka?
+    fn is_window(&self, rq: &Request) -> bool {
+        Self::token(rq).is_some_and(|t| self.sessions.lock().unwrap().get(&t).is_some_and(|l| l.window.is_some()))
     }
 
     fn space(&self, u: &User) -> Result<Arc<Space>> {
@@ -265,18 +287,18 @@ impl Panel {
         header("Set-Cookie", &format!("{COOKIE}={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"))
     }
 
-    fn open_session(&self, rq: &Request, user: i64, extra: &mut Vec<Header>) {
+    fn open_session(&self, rq: &Request, user: i64, window: Option<Option<[u8; 16]>>, extra: &mut Vec<Header>) {
         let t = util::to_hex(&util::random::<32>());
         let mut s = self.sessions.lock().unwrap();
-        s.retain(|_, v| v.1.elapsed() < SESSION);
-        s.insert(blake3::hash(t.as_bytes()), (user, Instant::now()));
+        s.retain(|_, l| l.used.elapsed() < SESSION);
+        s.insert(blake3::hash(t.as_bytes()), Login { user, used: Instant::now(), window });
         extra.push(Self::cookie(rq, &t, SESSION.as_secs()));
     }
 
     /// Nowe hasło unieważnia wszystkie dotychczasowe logowania do panelu.
     fn set_password(&self, user: i64, password: &str) -> Result<()> {
         self.sh.accounts.set_password(user, password)?;
-        self.sessions.lock().unwrap().retain(|_, v| v.0 != user);
+        self.sessions.lock().unwrap().retain(|_, l| l.user != user);
         Ok(())
     }
 
@@ -332,11 +354,17 @@ impl Panel {
                 )?;
                 self.set_password(u.id, text("password"))?;
                 let _ = std::fs::remove_file(self.sh.data.join("panel.json"));
-                self.open_session(rq, u.id, extra);
+                self.open_session(rq, u.id, None, extra);
             }
             "/api/login" => {
                 let u = tried(self.sh.tries.guard(text("email"), || acc.check_password(text("email"), text("password"))), "nieprawidłowy e-mail lub hasło")?;
-                self.open_session(rq, u.id, extra);
+                self.open_session(rq, u.id, None, extra);
+            }
+            // Okno otwarte przez program na komputerze.
+            "/api/window" => {
+                let w = self.sh.windows.lock().unwrap().remove(&blake3::hash(text("code").as_bytes()));
+                let Some((user, device, _)) = w.filter(|w| w.2.elapsed() < WINDOW_TIME) else { return refuse(410, "to okno już wygasło; otwórz je jeszcze raz") };
+                self.open_session(rq, user, Some(device), extra);
             }
             "/api/forgot" => {
                 let Some(mail) = acc.mail()? else { return refuse(409, "serwer nie wysyła e-maili; poproś administratora o link do ustawienia hasła") };
@@ -362,7 +390,7 @@ impl Panel {
                 }
                 password()?;
                 self.set_password(u.id, text("password"))?;
-                self.open_session(rq, u.id, extra);
+                self.open_session(rq, u.id, None, extra);
             }
             _ => return Ok(None),
         }
@@ -393,6 +421,7 @@ impl Panel {
                 "mail": self.sh.accounts.mail()?.is_some(),
                 "user": me,
                 "version": crate::VERSION,
+                "window": self.is_window(rq),
             }));
         }
         if post {
@@ -411,6 +440,9 @@ impl Panel {
             return Ok(v);
         }
         let Some(user) = user else { return refuse(401, "zaloguj się") };
+        if self.is_window(rq) && (path.starts_with("/api/admin/") || matches!(path, "/api/password" | "/api/add_dav" | "/api/remove_dav" | "/api/remove_device")) {
+            return refuse(403, "to można zmienić tylko po zalogowaniu się w przeglądarce");
+        }
         if let Some(p) = path.strip_prefix("/api/admin/") {
             return if user.admin { self.admin(&user, post, p, &body) } else { refuse(403, "to może zrobić tylko administrator") };
         }
@@ -443,7 +475,7 @@ impl Panel {
                     Err(e) => return refuse(429, &format!("{e:#}")),
                 }
                 self.set_password(user.id, text("password"))?;
-                self.open_session(rq, user.id, extra);
+                self.open_session(rq, user.id, None, extra);
                 Ok(json!({}))
             }
             (true, "/api/remove_device") => {

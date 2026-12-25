@@ -1,7 +1,8 @@
 //! Typy wspólne dla klienta i serwera oraz komunikaty protokołu.
 use serde::{Deserialize, Serialize};
 
-/// Zwiększaj przy każdej zmianie komunikatów. Serwer aktualizuje się pierwszy i nadal
+/// Zwiększaj, gdy bez nowych komunikatów klient nie może synchronizować. Te, bez których się
+/// obejdzie (`Me`, `Window`), po prostu nie działają ze starszym serwerem. Serwer aktualizuje się pierwszy i nadal
 /// obsługuje klientów od `MIN_PROTO`, więc nowe warianty `Req` i `Resp` dopisuj wyłącznie
 /// na końcu, a istniejących nie zmieniaj. Klient nie może dostać wariantu, którego nie zna.
 /// Gdy zgodności nie da się zachować, podnieś też `MIN_PROTO`.
@@ -91,6 +92,10 @@ pub enum Req {
     Room,
     /// To urządzenie odłącza się od konta na stałe.
     Forget,
+    /// Czyje to konto i ile zajmuje?
+    Me,
+    /// Jednorazowe wejście do panelu dla okna otwieranego przez program.
+    Window,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,6 +114,9 @@ pub enum Resp {
     Err(String),
     /// `room`: ile jeszcze się zmieści. `shared`: cudze foldery, ich prawo zapisu i miejsce u właściciela.
     Room { room: Option<u64>, shared: Vec<(String, bool, Option<u64>)> },
+    Me { name: String, email: String, avatar: String, used: u64, limit: Option<u64> },
+    /// `path`: gdzie w całym drzewie leży folder klienta. `port`: panelu na serwerze, `address`: z ustawień poczty.
+    Window { code: String, path: String, port: u16, address: Option<String> },
 }
 
 /// Logowanie nowego urządzenia hasłem. Samo hasło nie opuszcza urządzenia: obie strony
@@ -173,7 +181,7 @@ mod tests {
         assert_eq!(req(hello), [0, 3, 2, b'a', b'b', 1, b'c', 1, 0xac, 2]);
         let content = Content { kind: Kind::Dir, size: 1, mtime: -1, chunks: vec![] };
         assert_eq!(req(Req::Commit(vec![Op { path: "p".into(), base: 5, content: Some(content) }])), [4, 1, 1, b'p', 5, 1, 1, 1, 1, 0]);
-        assert_eq!(req(Req::EmptyTrash), [10]);
+        assert_eq!((req(Req::EmptyTrash), req(Req::Me), req(Req::Window)), (vec![10], vec![13], vec![14]));
         let resp = |r: Resp| postcard::to_stdvec(&r).unwrap()[0];
         assert_eq!([resp(Resp::Rev(1)), resp(Resp::Missing), resp(Resp::Count(1)), resp(Resp::Err("".into()))], RESP);
     }

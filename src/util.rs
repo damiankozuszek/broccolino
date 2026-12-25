@@ -263,6 +263,22 @@ pub fn trace(stage: &str) {
     }
 }
 
+/// Rozmiar dla ludzi, tak samo jak w panelu.
+pub fn size(b: u64) -> String {
+    if b < 1000 {
+        return format!("{b} B");
+    }
+    let (mut v, mut unit) = (b as f64 / 1e3, "KB");
+    for u in ["MB", "GB", "TB"] {
+        if v < 999.5 {
+            break;
+        }
+        (v, unit) = (v / 1e3, u);
+    }
+    let s = if v < 9.95 { format!("{v:.1}") } else { format!("{v:.0}") };
+    format!("{} {unit}", s.trim_end_matches(".0").replace('.', ","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
