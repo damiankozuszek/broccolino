@@ -1,7 +1,7 @@
 //! Dysk wirtualny. Pliki czyta i zmienia osobny proces, bo tylko dla cudzych programów
 //! system pobiera treść sam; tak samo jak dla Eksploratora i Worda.
 #![cfg(windows)]
-use broccolino::client::{init, init_virtual, leave_virtual, Client, Config, Stats};
+use broccolino::client::{init, init_virtual, leave_virtual, set_keep_all, Client, Config, Stats};
 use broccolino::server::{Keep, Server};
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,7 +32,7 @@ impl Env {
     fn client(&mut self, n: &str, cloud: bool) -> (Client, PathBuf) {
         let root = self.dir.path().join(n);
         fs::create_dir_all(&root).unwrap();
-        let cfg = Config { server: self.addr.clone(), remote: "/".into(), device: n.into(), key: self.key };
+        let cfg = Config { server: self.addr.clone(), remote: "/".into(), device: n.into(), key: self.key.into() };
         if cloud {
             init_virtual(&root, &cfg, false).unwrap();
             self.roots.push(root.clone());
@@ -318,6 +318,45 @@ fn chaos_many() {
     });
 }
 
+/// „Trzymaj wszystko na tym komputerze”: także to, co pojawi się później w głównym folderze.
+#[test]
+fn keep_everything_here() {
+    let mut e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a", false), e.client("b", true));
+    fs::create_dir(ra.join("d")).unwrap();
+    for n in ["x", "y", "d/z"] {
+        fs::write(ra.join(n), bytes(1, 60_000)).unwrap();
+    }
+    a.sync().unwrap();
+    b.sync().unwrap();
+    assert!(online(&rb.join("x")) && online(&rb.join("d/z")));
+    set_keep_all(&rb, true).unwrap();
+    settle(&mut b);
+    for n in ["x", "y", "d/z"] {
+        assert!(!online(&rb.join(n)), "{n}");
+    }
+    // Wyjątek wybrany w menu Eksploratora zostaje wyjątkiem, a nowe rzeczy pobierają się same.
+    attrib("+u", &rb.join("y"));
+    attrib("+u", &rb.join("d"));
+    attrib("+u", &rb.join("d/z"));
+    settle(&mut b);
+    fs::create_dir(ra.join("nowy")).unwrap();
+    fs::write(ra.join("nowy/n"), bytes(2, 60_000)).unwrap();
+    fs::write(ra.join("d/n"), bytes(3, 60_000)).unwrap();
+    a.sync().unwrap();
+    settle(&mut b);
+    settle(&mut b);
+    assert!(online(&rb.join("y")) && online(&rb.join("d/z")) && online(&rb.join("d/n")));
+    assert!(!online(&rb.join("nowy/n")) && !online(&rb.join("x")));
+    // Wyłączenie niczego nie usuwa z dysku; kolejne nowości są już tylko na serwerze.
+    set_keep_all(&rb, false).unwrap();
+    fs::write(ra.join("późny"), bytes(4, 60_000)).unwrap();
+    a.sync().unwrap();
+    settle(&mut b);
+    assert!(!online(&rb.join("x")) && online(&rb.join("późny")));
+    assert_eq!(tree(&ra), seen(&rb));
+}
+
 #[test]
 fn restart_offline_and_leaving() {
     let mut e = Env::new();
@@ -379,7 +418,7 @@ fn explorer_entry_comes_and_goes() {
     let e = Env::new();
     let root = e.dir.path().join("Broccolino-test");
     fs::create_dir(&root).unwrap();
-    let cfg = Config { server: e.addr.clone(), remote: "/".into(), device: "x".into(), key: e.key };
+    let cfg = Config { server: e.addr.clone(), remote: "/".into(), device: "x".into(), key: e.key.into() };
     let listed = || {
         let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
         let o = Command::new("reg").args(["query", key, "/s", "/f"]).arg(&root).output().unwrap();

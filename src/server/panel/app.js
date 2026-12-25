@@ -8,7 +8,7 @@ function el(tag, props = {}, ...kids) {
   for (const [k, v] of Object.entries(props)) {
     if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (k === "class") e.className = v;
-    else if (v !== undefined && v !== false) e.setAttribute(k, v === true ? "" : v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
   }
   e.append(...kids.flat().filter(k => k !== null && k !== undefined && k !== false));
   return e;
@@ -38,7 +38,7 @@ async function api(path, args, body) {
     throw new ApiError(0, "Serwer nie odpowiada. Sprawdź połączenie i spróbuj ponownie.");
   }
   const v = await r.json().catch(() => ({}));
-  if (r.status === 401) { signIn(); throw new ApiError(401, ""); }
+  if (r.status === 401) { me = null; signIn(); throw new ApiError(401, ""); }
   if (!r.ok) throw new ApiError(r.status, v.error || "Błąd serwera " + r.status);
   return v;
 }
@@ -89,7 +89,7 @@ function action(label, cls, run) {
 }
 
 function openDialog(title, ...body) {
-  dialog.replaceChildren(el("h2", { id: "dialog-title" }, title), ...body);
+  dialog.replaceChildren(el("h2", { id: "dialog-title" }, title), ...body.filter(Boolean));
   if (!dialog.open) dialog.showModal();
 }
 const closeButton = (label = "Zamknij") => el("button", { class: "quiet", type: "button", onclick: () => dialog.close() }, label);
@@ -182,42 +182,94 @@ $("side-open").addEventListener("click", () => drawer(!$("side").classList.conta
 
 // ---- logowanie ----
 
-async function signIn(reset) {
+let me = null;
+
+function gate(title, ...form) {
   dialog.close();
   $("top").hidden = true;
   uproot();
-  let st;
-  try { st = await api("state"); } catch (e) { return void main.replaceChildren(empty("bad", el("p", {}, e.message), action("Spróbuj ponownie", "", start))); }
-  if (st.login) return start();
-  const setup = !st.configured || reset;
-  const err = el("p", { class: "error", role: "alert" });
-  const key = el("input", { type: "password", autocomplete: "off", spellcheck: "false", required: true });
-  const pass = el("input", { type: "password", autocomplete: setup ? "new-password" : "current-password", minlength: setup ? 10 : false, required: true });
-  const send = el("button", { type: "submit" }, setup ? "Ustaw hasło" : "Zaloguj");
-  main.replaceChildren(el("div", { class: "gate" }, $("big").content.cloneNode(true), el("form", {
-    class: "card login",
-    onsubmit: async e => {
-      e.preventDefault();
-      send.disabled = true;
-      err.textContent = "";
-      try {
-        await api(setup ? "setup" : "login", null, setup ? { key: key.value.trim(), password: pass.value } : { password: pass.value });
-        await start();
-      } catch (x) { err.textContent = x.message; } finally { send.disabled = false; }
-    },
-  },
-    el("p", { class: "word" }, "broccolino"),
-    el("h1", {}, setup ? "Ustaw hasło panelu" : "Zaloguj się"),
-    setup && el("p", { class: "soft" }, "Potwierdź kluczem dostępu z pliku key.txt, że to Twój serwer. Potem wystarczy hasło."),
-    setup && el("label", {}, "Klucz dostępu", key),
-    el("label", {}, setup ? "Nowe hasło (co najmniej 10 znaków)" : "Hasło", pass),
-    err, send,
-    st.configured && el("button", { type: "button", class: "quiet", onclick: () => signIn(!reset) }, reset ? "Wróć do logowania" : "Nie pamiętam hasła"),
-  )));
-  (setup ? key : pass).focus();
+  main.replaceChildren(el("div", { class: "gate" }, $("big").content.cloneNode(true),
+    el("div", { class: "card login" }, el("p", { class: "word" }, "broccolino"), el("h1", {}, title), ...form)));
+  main.querySelector(".login input")?.focus();
 }
 
-$("logout").addEventListener("click", async () => { try { await api("logout", null, {}); } catch (e) { failed(e); } signIn(); });
+const input = (label, props) => { const i = el("input", props); return [el("label", {}, label, i), i]; };
+const newPassword = label => input(label + " (co najmniej 10 znaków)", { type: "password", autocomplete: "new-password", minlength: 10, maxlength: 200, required: true });
+
+/** Formularz, którego błędy pokazują się nad przyciskiem. */
+function form(label, send, ...kids) {
+  const err = el("p", { class: "error", role: "alert" });
+  const b = el("button", { type: "submit" }, label);
+  return el("form", {
+    onsubmit: async e => {
+      e.preventDefault();
+      b.disabled = true;
+      err.textContent = "";
+      try { await send(); } catch (x) { err.textContent = x.message; } finally { b.disabled = false; }
+    },
+  }, ...kids, err, b);
+}
+const link = (label, run) => el("button", { type: "button", class: "quiet", onclick: run }, label);
+
+async function signIn() {
+  let st;
+  try { st = await api("state"); } catch (e) { return void main.replaceChildren(empty("bad", el("p", {}, e.message), action("Spróbuj ponownie", "", start))); }
+  if (st.user) return start();
+  if (st.setup) return setupGate(st);
+  const [mailRow, mail] = input("E-mail", { type: "email", autocomplete: "username", required: true });
+  const [passRow, pass] = input("Hasło", { type: "password", autocomplete: "current-password", required: true });
+  gate("Zaloguj się",
+    form("Zaloguj", async () => { await api("login", null, { email: mail.value, password: pass.value }); await start(); }, mailRow, passRow),
+    link("Nie pamiętam hasła", () => forgotGate(st, mail.value)));
+}
+
+/** Pierwsze konto administratora albo odzyskanie go kluczem serwera. */
+function setupGate(st) {
+  const [keyRow, key] = input(st.setup && st.old_password ? "Dotychczasowe hasło panelu albo klucz dostępu" : "Klucz dostępu z pliku key.txt", { type: "password", autocomplete: "off", spellcheck: "false", required: true });
+  const [mailRow, mail] = input("Twój e-mail", { type: "email", autocomplete: "username", required: true });
+  const [nameRow, name] = input("Imię", { autocomplete: "given-name", maxlength: 80 });
+  const [passRow, pass] = newPassword("Nowe hasło");
+  gate(st.setup ? "Załóż konto administratora" : "Odzyskaj konto właściciela",
+    el("p", { class: "soft" }, st.setup
+      ? "Pliki, które są już na serwerze, i podłączone urządzenia będą należeć do tego konta."
+      : "Kluczem serwera można ustawić nowe hasło konta, które założono jako pierwsze."),
+    form("Ustaw hasło", async () => {
+      await api("setup", null, { key: key.value.trim(), email: mail.value, name: name.value, password: pass.value });
+      await start();
+    }, keyRow, st.setup && mailRow, st.setup && nameRow, passRow),
+    !st.setup && link("Wróć do logowania", signIn));
+}
+
+function forgotGate(st, known) {
+  const [mailRow, mail] = input("E-mail", { type: "email", autocomplete: "username", required: true, value: known });
+  gate("Nowe hasło",
+    st.mail
+      ? form("Wyślij link", async () => {
+        await api("forgot", null, { email: mail.value });
+        gate("Sprawdź pocztę", el("p", {}, "Jeśli konto " + mail.value + " istnieje, za chwilę dostaniesz link do ustawienia nowego hasła. Działa przez godzinę."), link("Wróć do logowania", signIn));
+      }, mailRow)
+      : el("p", {}, "Ten serwer nie wysyła e-maili. Poproś administratora o link do ustawienia nowego hasła."),
+    link("Wróć do logowania", signIn),
+    link("Mam klucz serwera", () => setupGate(st)));
+}
+
+/** Strona z jednorazowego linku. */
+async function codeGate(code) {
+  let who;
+  try { who = await api("code", null, { code }); } catch (e) {
+    return gate("Link nie działa", el("p", {}, e.message), link("Przejdź do logowania", () => { location.hash = "#/"; start(); }));
+  }
+  const [passRow, pass] = newPassword("Hasło");
+  gate(who.first ? "Cześć, " + who.name + "!" : "Ustaw nowe hasło",
+    el("p", { class: "soft" }, "Konto: " + who.email),
+    form("Ustaw hasło", async () => {
+      await api("use_code", null, { code, password: pass.value });
+      history.replaceState(null, "", "#/"); // zużyty kod nie ma zostać w pasku adresu
+      await start();
+    }, el("input", { type: "email", autocomplete: "username", value: who.email, hidden: true }), passRow));
+}
+
+$("logout").addEventListener("click", async () => { try { await api("logout", null, {}); } catch (e) { failed(e); } me = null; signIn(); });
 
 // ---- widoki ----
 
@@ -236,7 +288,7 @@ async function page(tab, path) {
   const head = path ? el("h1", {}, name) : el("div", { class: "hello" }, face(o.folders.length && !n ? "sleep" : "ok"), el("div", {},
     el("h1", {}, name),
     el("p", {}, n ? "Połączone urządzenia: " + o.devices.join(", ") + "." : "Żadne urządzenie nie jest teraz połączone."),
-    el("p", { class: "soft small" }, "Dane na dysku serwera: " + size(o.disk) + ", razem z koszem i poprzednimi wersjami.")));
+    usage(o.used, o.limit)));
   const view = { pliki: path ? filesView : homeView, zmiany: recentView, kosz: trashView }[tab] || filesView;
   return [
     crumbs, head,
@@ -244,6 +296,11 @@ async function page(tab, path) {
     ...await view(path, o),
   ];
 }
+
+/** Zajęte miejsce: pasek pokazujemy tylko przy limicie. */
+const usage = (used, limit) => el("div", { class: "usage" },
+  el("p", { class: "soft small" }, "Zajęte miejsce: " + size(used) + (limit === null ? "" : " z " + size(limit)) + ", razem z koszem."),
+  limit !== null && el("progress", { max: Math.max(limit, 1), value: used, class: used > limit * 0.9 && "full", "aria-label": "Zajęte miejsce" }));
 
 /** Foldery główne z podsumowaniem, a pod nimi pliki leżące luzem. */
 async function homeView(_, o) {
@@ -261,7 +318,7 @@ async function homeView(_, o) {
         el("td", {}, l.last ? ago(l.last.time) : "brak", l.last && el("div", { class: "soft small" }, l.last.device)),
       ))))),
     loose.length > 0 && el("section", {}, long(loose, f => fileRow("", f))),
-    !o.folders.length && !loose.length && el("div", { class: "card empty" }, "Nie ma jeszcze żadnych plików. Pojawią się, gdy połączysz pierwszy folder poleceniem broc init."),
+    !o.folders.length && !loose.length && el("div", { class: "card empty" }, "Nie ma jeszcze żadnych plików. Pojawią się, gdy zainstalujesz Broccolino na komputerze i zalogujesz się w nim swoim e-mailem."),
   ];
 }
 
@@ -383,6 +440,140 @@ async function trashView(dir) {
   ];
 }
 
+// ---- konto ----
+
+async function accountPage() {
+  const a = await api("me");
+  const [oldRow, old] = input("Obecne hasło", { type: "password", autocomplete: "current-password", required: true });
+  const [passRow, pass] = newPassword("Nowe hasło");
+  return [
+    el("h1", {}, me.name), el("p", { class: "soft" }, me.email + (me.admin ? " · administrator" : "")),
+    usage(a.used, a.limit),
+    el("section", {}, el("h2", {}, "Moje urządzenia"),
+      a.devices.length ? el("ul", { class: "card rows" }, a.devices.map(d => el("li", {},
+        el("span", { class: "name" }, d.name, el("span", { class: "sub soft small" }, (d.online ? "połączone teraz" : "ostatnio: " + ago(d.seen)) + " · dodane " + date(d.created))),
+        action("Odłącz", "quiet", () => openDialog("Odłączyć „" + d.name + "”?",
+          el("p", {}, "To urządzenie straci dostęp do konta. Pliki, które ma już na dysku, na nim zostaną. Aby połączyć je ponownie, trzeba będzie podać hasło."),
+          el("div", { class: "foot" }, closeButton("Anuluj"), action("Odłącz urządzenie", "danger", async () => {
+            await api("remove_device", null, { id: d.id });
+            dialog.close();
+            await render();
+          })))),
+      ))) : el("p", { class: "soft" }, "Nie ma jeszcze urządzeń zalogowanych na to konto."),
+      me.owner && el("p", { class: "soft small" }, "Urządzenia połączone dawniej kluczem serwera działają dalej, ale nie ma ich na tej liście.")),
+    el("section", {}, el("h2", {}, "Zmiana hasła"), el("div", { class: "card narrow" }, form("Zmień hasło", async () => {
+      await api("password", null, { old: old.value, password: pass.value });
+      toast("Hasło zmienione. Połączone komputery działają dalej.");
+      await render();
+    }, oldRow, passRow))),
+  ];
+}
+
+// ---- administracja ----
+
+const GB = 1e9;
+
+function select(label, options, value) {
+  const s = el("select", {}, options.map(([v, t]) => el("option", { value: v, selected: v === value }, t)));
+  return [el("label", {}, label, s), s];
+}
+
+/** Link do ustawienia hasła; pokazuje się tylko raz, bo serwer pamięta sam jego skrót. */
+function showLink(email, r) {
+  const url = location.origin + "/#/haslo/" + r.code;
+  const box = el("input", { value: url, readonly: true, onfocus: e => e.target.select(), "aria-label": "Link do ustawienia hasła" });
+  openDialog("Link do ustawienia hasła",
+    el("p", {}, r.sent === true ? "Wysłano go na adres " + email + ". Możesz też przekazać go samodzielnie:" : "Przekaż ten link osobie z adresem " + email + ":"),
+    typeof r.sent === "string" && el("p", { class: "error" }, "E-maila nie udało się wysłać: " + r.sent),
+    box, el("p", { class: "soft small" }, "Działa przez 7 dni i tylko raz. Kto go ma, może ustawić hasło tego konta."),
+    el("div", { class: "foot" }, closeButton(), action("Kopiuj", "", async () => {
+      box.focus();
+      box.select();
+      // Bez HTTPS przeglądarka nie udostępnia nowszego sposobu kopiowania.
+      if (navigator.clipboard) await navigator.clipboard.writeText(url); else document.execCommand("copy");
+      toast("Skopiowano link.");
+    })));
+}
+
+function userDialog(u, mine) {
+  const [mailRow, mail] = input("E-mail", { type: "email", required: true, value: u?.email });
+  const [nameRow, name] = input("Imię i nazwisko", { maxlength: 80, value: u?.name });
+  const [rankRow, rank] = select("Ranga", [["user", "Użytkownik"], ["admin", "Administrator"]], u?.admin ? "admin" : "user");
+  const [quotaRow, quota] = input("Miejsce w GB (puste: bez limitu)", { type: "number", min: 0, step: "any", value: u ? u.quota === null ? "" : u.quota / GB : 50 });
+  const adjust = () => { quotaRow.hidden = rank.value === "admin"; };
+  rank.addEventListener("change", adjust);
+  adjust();
+  const values = blocked => ({ id: u?.id, email: mail.value, name: name.value, admin: rank.value === "admin", quota: quota.value === "" ? null : Math.round(Number(quota.value) * GB), blocked });
+  const save = async v => { await api("admin/edit_user", null, v); dialog.close(); await render(); };
+  openDialog(u ? u.name : "Nowy użytkownik",
+    form(u ? "Zapisz" : "Utwórz konto", async () => {
+      if (u) return save(values(u.blocked));
+      const r = await api("admin/add_user", null, values(false));
+      await render();
+      showLink(mail.value, r);
+    }, mailRow, nameRow, !mine && rankRow, quotaRow, !u && el("p", { class: "soft small" }, "Hasło ustawi ta osoba sama, przez jednorazowy link.")),
+    el("div", { class: "foot" }, closeButton("Anuluj"),
+      u && action("Link do hasła", "quiet", async () => showLink(u.email, await api("admin/link", null, { id: u.id }))),
+      u && !mine && action(u.blocked ? "Odblokuj" : "Zablokuj", "quiet", () => save({ ...u, blocked: !u.blocked })),
+      u && !mine && action("Usuń…", "danger", () => openDialog("Usunąć konto " + u.email + "?",
+        el("p", {}, "Znikną wszystkie pliki tego konta na serwerze, razem z koszem i wersjami (" + size(u.used) + "). Tego nie da się cofnąć. Pliki pobrane na jego urządzenia tam zostaną."),
+        el("p", { class: "soft" }, "Jeśli chcesz tylko odebrać dostęp, zablokuj konto."),
+        el("div", { class: "foot" }, closeButton("Anuluj"), action("Usuń konto i pliki", "danger", async () => {
+          await api("admin/delete_user", null, { id: u.id });
+          dialog.close();
+          toast("Usunięto konto " + u.email + ".");
+          await render();
+        })))),
+    ));
+}
+
+async function mailDialog() {
+  const m = await api("admin/mail");
+  const [hostRow, host] = input("Serwer poczty (SMTP)", { required: true, value: m?.host, placeholder: "smtp.example.com" });
+  const [secRow, sec] = select("Szyfrowanie", [["tls", "TLS (port 465)"], ["starttls", "STARTTLS (port 587)"], ["none", "brak – tylko we własnej sieci"]], m?.security || "tls");
+  const [portRow, port] = input("Port", { type: "number", min: 1, max: 65535, required: true, value: m?.port || 465 });
+  sec.addEventListener("change", () => { port.value = { tls: 465, starttls: 587, none: 25 }[sec.value]; });
+  const [userRow, user] = input("Login", { autocomplete: "off", value: m?.user });
+  const [passRow, pass] = input(m?.has_password ? "Hasło (puste: bez zmiany)" : "Hasło", { type: "password", autocomplete: "new-password" });
+  const [fromRow, from] = input("Nadawca", { required: true, value: m?.from, placeholder: "broccolino@example.com" });
+  const [addrRow, addr] = input("Adres panelu w linkach", { type: "url", required: true, value: m?.address || location.origin });
+  openDialog("Wysyłanie e-maili",
+    el("p", { class: "soft" }, "Potrzebne do samodzielnego odzyskiwania hasła i zaproszeń. Przed zapisaniem serwer wyśle próbną wiadomość na " + me.email + "."),
+    form("Wyślij próbę i zapisz", async () => {
+      await api("admin/mail", null, { host: host.value, port: Number(port.value), security: sec.value, user: user.value, password: pass.value, from: from.value, address: addr.value });
+      dialog.close();
+      toast("Poczta działa. Wiadomość próbna jest na " + me.email + ".");
+      await render();
+    }, hostRow, secRow, portRow, userRow, passRow, fromRow, addrRow),
+    el("div", { class: "foot" }, closeButton("Anuluj"), m && action("Wyłącz pocztę", "quiet", async () => {
+      await api("admin/mail", null, { off: true });
+      dialog.close();
+      await render();
+    })));
+}
+
+async function adminPage() {
+  if (!me.admin) return [empty("warn", "Ta strona jest tylko dla administratorów.")];
+  const [a, m] = await Promise.all([api("admin/users"), api("admin/mail")]);
+  const rank = u => u.owner ? "właściciel serwera" : u.admin ? "administrator" : "użytkownik";
+  return [
+    el("div", { class: "bar" }, el("h1", {}, "Użytkownicy"), action("Dodaj użytkownika", "", () => userDialog())),
+    el("ul", { class: "card rows" }, a.users.map(u => el("li", { class: u.blocked && "soft" },
+      el("span", { class: "name" },
+        el("button", { class: "link", type: "button", disabled: u.owner && u.id !== a.me, onclick: () => userDialog(u, u.id === a.me) }, u.name),
+        el("span", { class: "sub soft small" }, u.email + " · " + rank(u)
+          + (u.blocked ? " · zablokowane" : u.active ? u.seen ? " · aktywność: " + ago(u.seen) : "" : " · czeka na ustawienie hasła"))),
+      el("span", { class: "quota soft small num" }, size(u.used) + (u.admin || u.quota === null ? "" : " / " + size(u.quota)),
+        !u.admin && u.quota !== null && el("progress", { max: Math.max(u.quota, 1), value: u.used, class: u.used > u.quota * 0.9 && "full", "aria-label": "Zajęte miejsce" })),
+      (!u.owner || u.id === a.me) && action("Zmień", "quiet", () => userDialog(u, u.id === a.me)),
+    ))),
+    el("p", { class: "soft small end" }, "Dane wszystkich kont na dysku serwera: " + size(a.disk) + ", razem z koszami i poprzednimi wersjami. Administrator nie widzi cudzych plików."),
+    el("section", {}, el("h2", {}, "Poczta"), el("div", { class: "bar" },
+      el("p", {}, m ? "Serwer wysyła e-maile przez " + m.host + "." : "Wyłączona. Bez niej użytkownik, który zapomni hasła, musi poprosić Cię o link."),
+      action(m ? "Zmień" : "Skonfiguruj", "quiet", mailDialog))),
+  ];
+}
+
 // ---- nawigacja ----
 
 let turn = 0;
@@ -392,7 +583,14 @@ async function render() {
   const path = rest.map(decodeURIComponent).join("/");
   let view;
   try {
-    view = await page(tab || "pliki", path);
+    const special = { konto: accountPage, admin: adminPage }[tab];
+    if (special) {
+      plant(await api("overview"));
+      view = await special();
+      document.title = (tab === "admin" ? "Administracja" : "Konto") + " – Broccolino";
+    } else {
+      view = await page(tab || "pliki", path);
+    }
   } catch (e) {
     if (e.code === 401) return;
     view = [empty("bad", el("p", {}, e.message), action("Spróbuj ponownie", "", render))];
@@ -405,12 +603,16 @@ async function render() {
 }
 
 async function start() {
+  const code = location.hash.match(/^#\/haslo\/([0-9a-f]+)$/);
+  if (code) return codeGate(code[1]);
   let st;
   try { st = await api("state"); } catch { return signIn(); }
-  if (!st.login) return signIn();
+  if (!st.user) return signIn();
+  me = st.user;
   $("top").hidden = $("side").hidden = false;
+  $("admin").hidden = !me.admin;
   $("top").querySelector(".brand").title = "Wersja " + st.version;
   await render();
 }
-window.addEventListener("hashchange", () => { dialog.close(); drawer(false); render(); window.scrollTo(0, 0); });
+window.addEventListener("hashchange", () => { dialog.close(); drawer(false); if (location.hash.startsWith("#/haslo/") || !me) return start(); render(); window.scrollTo(0, 0); });
 start();

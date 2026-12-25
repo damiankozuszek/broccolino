@@ -16,7 +16,7 @@ fn main() {
 #[cfg(windows)]
 mod tray {
     use broccolino::client::autostart::{folders, save, stop, wide, window, WINDOW};
-    use broccolino::client::{is_virtual, leave_virtual, setup, Client};
+    use broccolino::client::{is_virtual, keeps_all, leave_virtual, set_keep_all, setup, Client};
     use broccolino::proto::META_DIR;
     use std::io::Write;
     use std::mem::{size_of, zeroed};
@@ -41,6 +41,7 @@ mod tray {
     const FOLDER: usize = 100;
     const LOG: usize = 10_000;
     const LEAVE: usize = 20_000;
+    const KEEP: usize = 30_000;
 
     #[derive(Clone, PartialEq)]
     enum State {
@@ -52,6 +53,14 @@ mod tray {
     struct Folder {
         root: PathBuf,
         state: Mutex<State>,
+        /// Ile plików pobiera się w tle, żeby zostać na dysku.
+        filling: Mutex<Box<dyn Fn() -> usize + Send + Sync>>,
+    }
+
+    impl Folder {
+        fn left(&self) -> usize {
+            (self.filling.lock().unwrap())()
+        }
     }
 
     static FOLDERS: Mutex<Vec<&'static Folder>> = Mutex::new(Vec::new());
@@ -64,7 +73,7 @@ mod tray {
     }
 
     fn add_folder(root: PathBuf) {
-        let f: &'static Folder = Box::leak(Box::new(Folder { root, state: Mutex::new(State::Starting) }));
+        let f: &'static Folder = Box::leak(Box::new(Folder { root, state: Mutex::new(State::Starting), filling: Mutex::new(Box::new(|| 0)) }));
         FOLDERS.lock().unwrap().push(f);
         std::thread::spawn(|| f.run());
     }
@@ -152,7 +161,9 @@ mod tray {
             loop {
                 let mut before: Vec<String> = Vec::new();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Client::open(&self.root)?.watch(|r, pending| {
+                    let mut c = Client::open(&self.root)?;
+                    *self.filling.lock().unwrap() = c.filling_counter();
+                    c.watch(|r, pending| {
                         match r {
                             Ok(s) => {
                                 if let Some(t) = s.summary() {
@@ -166,7 +177,10 @@ mod tray {
                                     pending.iter().for_each(|p| log(&self.root, &format!("oczekuje: {p}")));
                                     before = pending.iter().map(|p| p.to_string()).collect();
                                 }
-                                self.set(State::Fine(pending.len()));
+                                self.set(match s.over_quota {
+                                    0 => State::Fine(pending.len()),
+                                    n => State::Trouble(format!("na koncie brakuje miejsca; niewysłanych plików: {n}")),
+                                });
                             }
                             Err(e) => self.set(State::Trouble(format!("{e:#}"))),
                         }
@@ -185,6 +199,7 @@ mod tray {
         fn label(&self) -> String {
             let s = match &*self.state.lock().unwrap() {
                 State::Starting => "sprawdzanie zmian…".into(),
+                State::Fine(_) if self.left() > 0 => format!("do pobrania: {}", self.left()),
                 State::Fine(0) => "aktualne".into(),
                 State::Fine(n) => format!("oczekujących plików: {n}"),
                 State::Trouble(e) => e.chars().take(90).collect(),
@@ -282,7 +297,8 @@ mod tray {
             (Some([255, 179, 0]), "Broccolino: sprawdzanie zmian…".into())
         } else {
             let n: usize = states.iter().map(|s| if let State::Fine(n) = s { *n } else { 0 }).sum();
-            (None, if n > 0 { format!("Broccolino: oczekujących plików: {n}") } else { "Broccolino: wszystko aktualne".into() })
+            let left: usize = all().iter().map(|f| f.left()).sum();
+            (None, if left > 0 { format!("Broccolino: do pobrania plików: {left}") } else if n > 0 { format!("Broccolino: oczekujących plików: {n}") } else { "Broccolino: wszystko aktualne".into() })
         };
         let mut d: NOTIFYICONDATAW = zeroed();
         d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -313,7 +329,14 @@ mod tray {
         for (i, f) in all().iter().enumerate() {
             add(LOG + i, &format!("Dziennik: {}", f.root.display()));
         }
-        for (i, f) in all().iter().enumerate().filter(|f| is_virtual(&f.1.root)) {
+        let list = all();
+        let drives = || list.iter().enumerate().filter(|f| is_virtual(&f.1.root));
+        for (i, f) in drives() {
+            let one = if list.len() > 1 { format!(": {}", f.root.display()) } else { String::new() };
+            add(KEEP + i, &format!("Trzymaj wszystko na tym komputerze{one}"));
+            CheckMenuItem(m, (KEEP + i) as u32, if keeps_all(&f.root) { MF_CHECKED } else { MF_UNCHECKED });
+        }
+        for (i, f) in drives() {
             add(LEAVE + i, &format!("Odłącz: {}…", f.root.display()));
         }
         AppendMenuW(m, MF_SEPARATOR, 0, null());
@@ -331,6 +354,14 @@ mod tray {
             }
             ADD => {
                 connect_window();
+                return;
+            }
+            KEEP.. => {
+                if let Some(f) = list.get(id - KEEP) {
+                    if let Err(e) = set_keep_all(&f.root, !keeps_all(&f.root)) {
+                        message(&format!("Nie udało się zmienić ustawienia: {e:#}"), MB_ICONWARNING);
+                    }
+                }
                 return;
             }
             LEAVE.. => {
@@ -352,6 +383,13 @@ mod tray {
         match msg {
             ON_ICON if [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(lp as u32)) => menu(w),
             REFRESH => update(w, NIM_MODIFY),
+            WM_TIMER => {
+                static SHOWN: AtomicU32 = AtomicU32::new(0);
+                let left = all().iter().map(|f| f.left()).sum::<usize>() as u32;
+                if SHOWN.swap(left, Relaxed) != left {
+                    update(w, NIM_MODIFY);
+                }
+            }
             ADDED => {
                 NOTES.lock().unwrap().push("Połączono. Pliki z serwera pojawiają się w Eksploratorze.".into());
                 update(w, NIM_MODIFY)
@@ -413,6 +451,7 @@ mod tray {
             let first = list.is_empty();
             list.into_iter().for_each(add_folder);
             update(w, NIM_ADD);
+            SetTimer(w, 1, 2000, None);
             if first {
                 connect_window();
             }

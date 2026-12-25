@@ -15,6 +15,7 @@ pub mod setup;
 mod transfer;
 mod watch;
 
+pub use crate::net::AccessKey;
 use crate::proto::*;
 use crate::state::{Entry, State};
 use crate::util;
@@ -24,6 +25,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use cloud::Cloud;
+pub use transfer::{forget, login};
 use transfer::{Net, Page};
 
 /// Systemy, na których `Plik` i `plik` to ten sam plik.
@@ -36,7 +38,7 @@ pub struct Config {
     /// przed wersją 0.3 mają tu nazwę biblioteki, bez ukośnika.
     pub remote: String,
     pub device: String,
-    pub key: [u8; 32],
+    pub key: AccessKey,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
@@ -46,6 +48,8 @@ pub struct Stats {
     pub deleted_local: usize,
     pub deleted_remote: usize,
     pub conflicts: usize,
+    /// Pliki, na które na koncie nie ma już miejsca.
+    pub over_quota: usize,
     /// Bajty treści faktycznie przesłane (po deduplikacji, przed kompresją).
     pub bytes_up: u64,
     pub bytes_down: u64,
@@ -56,7 +60,7 @@ pub struct Stats {
 impl Stats {
     /// Opis dla użytkownika; `None`, gdy nic się nie zmieniło.
     pub fn summary(&self) -> Option<String> {
-        if *self == Stats::default() {
+        if (Stats { over_quota: 0, ..*self }) == Stats::default() {
             return None;
         }
         let mb = |b: u64| b as f64 / 1e6;
@@ -76,6 +80,8 @@ pub struct Client {
     dirty: BTreeSet<String>,
     /// Pliki, które właśnie się zmieniają albo są zablokowane; wracamy do nich później.
     retry: BTreeSet<String>,
+    /// Pliki, na które na serwerze brakuje miejsca; sprawdzamy je rzadziej.
+    over: BTreeSet<String>,
     stats: Stats,
     /// Zmiany wypchnięte przez serwer: rewizja, od której się zaczynają, i treść.
     pushed: Option<(u64, Page)>,
@@ -120,7 +126,7 @@ pub fn init(root: &Path, cfg: &Config) -> Result<()> {
     st.set("server", cfg.server.as_bytes())?;
     st.set("library", cfg.remote.as_bytes())?;
     st.set("device", cfg.device.as_bytes())?;
-    st.set("key", &cfg.key)
+    st.set("key", &cfg.key.to_bytes())
 }
 
 /// Jak `init`, ale pliki z serwera pojawią się bez treści, pobieranej dopiero przy otwarciu.
@@ -138,6 +144,24 @@ pub fn init_virtual(root: &Path, cfg: &Config, explorer: bool) -> Result<()> {
         let _ = std::fs::remove_dir_all(root.join(META_DIR)); // inaczej druga próba uznałaby folder za połączony
     }
     r
+}
+
+const KEEP_ALL: &str = "keep-all";
+
+/// Czy dysk wirtualny ma trzymać na tym komputerze wszystko, także to, co dopiero się pojawi?
+pub fn keeps_all(root: &Path) -> bool {
+    root.join(META_DIR).join(KEEP_ALL).exists()
+}
+
+/// Zmienia to ustawienie. Trwająca synchronizacja zauważy je sama. Wyłączenie niczego nie usuwa z dysku.
+pub fn set_keep_all(root: &Path, on: bool) -> Result<()> {
+    let p = root.join(META_DIR).join(KEEP_ALL);
+    if on {
+        std::fs::write(p, b"")?;
+    } else if p.exists() {
+        std::fs::remove_file(p)?;
+    }
+    Ok(())
 }
 
 pub fn is_virtual(root: &Path) -> bool {
@@ -168,6 +192,7 @@ pub fn leave_virtual(root: &Path) -> Result<()> {
             Ok(())
         })
     }
+    let cfg = c.cfg.clone();
     if c.st.get(LEAVING)?.is_none() {
         for (p, e) in &c.st.map {
             let at = c.abs(p);
@@ -182,7 +207,9 @@ pub fn leave_virtual(root: &Path) -> Result<()> {
     walk(&root, &|p| Ok(std::fs::remove_file(p)?))?;
     drop(c);
     cloud::unregister(&root)?;
-    Ok(std::fs::remove_dir_all(root.join(META_DIR))?)
+    std::fs::remove_dir_all(root.join(META_DIR))?;
+    forget(&cfg);
+    Ok(())
 }
 
 /// Czy odłączanie tego folderu zostało przerwane w połowie.
@@ -202,7 +229,7 @@ fn load_config(root: &Path) -> Result<Config> {
         server: text("server")?,
         remote: text("library")?,
         device: text("device")?,
-        key: get("key")?.try_into().ok().context("uszkodzony klucz")?,
+        key: AccessKey::from_bytes(&get("key")?).context("uszkodzony klucz")?,
     })
 }
 
@@ -228,7 +255,7 @@ impl Client {
         std::fs::create_dir_all(root.join(META_DIR).join("tmp"))?;
         let net = Net::new(cfg.clone());
         let cloud = st.get("virtual")?.map(|_| Cloud::connect(&root, cfg.clone())).transpose()?;
-        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), reread: false, cloud, _lock: lock })
+        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), over: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), reread: false, cloud, _lock: lock })
     }
 
     /// Pełna synchronizacja w obie strony.
@@ -238,7 +265,7 @@ impl Client {
 
     /// Ścieżki, których nie udało się teraz zsynchronizować.
     pub fn pending(&self) -> Vec<&str> {
-        let s: BTreeSet<&str> = self.retry.iter().chain(self.st.deferred.keys()).map(String::as_str).collect();
+        let s: BTreeSet<&str> = self.retry.iter().chain(&self.over).chain(self.st.deferred.keys()).map(String::as_str).collect();
         s.into_iter().collect()
     }
 
@@ -252,6 +279,12 @@ impl Client {
         if let Err(e) = self.check_server(pull) {
             self.net.reset();
             return Err(e);
+        }
+        if let Some(c) = &self.cloud {
+            c.keep_all(keeps_all(&self.root));
+        }
+        if matches!(scope, Scope::Full) {
+            self.over.clear();
         }
         for _ in 0..10 {
             if pull {
@@ -267,6 +300,7 @@ impl Client {
             self.fulfil(wishes);
             if !conflict {
                 self.reread = false;
+                self.stats.over_quota = self.over.len();
                 if self.st.deferred.is_empty() {
                     self.clear_tmp();
                 }
@@ -317,6 +351,11 @@ impl Client {
     /// Ile plików dysku wirtualnego jeszcze się pobiera na stałe.
     pub fn filling(&self) -> usize {
         self.cloud.as_ref().map_or(0, |c| c.filling())
+    }
+
+    /// Jak `filling`, ale do użycia z innego wątku w trakcie `watch`.
+    pub fn filling_counter(&self) -> Box<dyn Fn() -> usize + Send + Sync> {
+        self.cloud.as_ref().map_or_else(|| Box::new(|| 0usize) as Box<dyn Fn() -> usize + Send + Sync>, |c| c.counter())
     }
 
     /// Mówi systemowi, że te pliki są zgodne z serwerem. Niepowodzenie jest niegroźne: plik

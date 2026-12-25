@@ -15,5 +15,5 @@ docker compose up -d --force-recreate --wait --wait-timeout 60
 docker compose exec -T broccolino mkdir /tmp/b
 folder b && sync b
 docker compose exec -T broccolino grep -qx treść /tmp/b/plik
-docker compose exec -T broccolino bash -c 'exec 3<>/dev/tcp/127.0.0.1/7421; printf "GET /api/state HTTP/1.0\r\n\r\n" >&3; grep -q "\"configured\":false" <&3'
+docker compose exec -T broccolino bash -c 'exec 3<>/dev/tcp/127.0.0.1/7421; printf "GET /api/state HTTP/1.0\r\n\r\n" >&3; grep -q "\"setup\":true" <&3'
 echo "Obraz działa: $(docker compose exec -T broccolino broc-server --version)"

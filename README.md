@@ -31,8 +31,8 @@ docker compose up -d
 docker compose exec broccolino cat /data/key.txt
 ```
 
-Ostatnie polecenie pokazuje klucz dostępu. Zapisz go na swoim urządzeniu w pliku, np. `key.txt`, i zrób jego kopię
-w bezpiecznym miejscu. Kto ma klucz, ma dostęp do wszystkich plików.
+Ostatnie polecenie pokazuje klucz serwera. Podaj go w panelu `http://ADRES_SERWERA:7421`, zakładając pierwsze konto
+administratora. Zrób jego kopię w bezpiecznym miejscu: pozwala odzyskać to konto i daje dostęp do jego plików.
 
 - **Aktualizacja:** `docker compose pull && docker compose up -d`
 - **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.3.0`, i ponownie `docker compose up -d`.
@@ -42,14 +42,31 @@ w bezpiecznym miejscu. Kto ma klucz, ma dostęp do wszystkich plików.
 
 ### Panel WWW
 
-Panel działa pod adresem `http://ADRES_SERWERA:7421`. Przy pierwszym wejściu ustawia się hasło, potwierdzając je kluczem
-dostępu. Panel pokazuje drzewo folderów, pliki, ostatnie zmiany i połączone urządzenia. Pozwala pobierać pliki, przywracać
+Panel działa pod adresem `http://ADRES_SERWERA:7421`. Loguje się do niego e-mailem i hasłem. Panel pokazuje drzewo folderów, pliki, ostatnie zmiany i połączone urządzenia. Pozwala pobierać pliki, przywracać
 wersje, zarządzać koszem i usuwać foldery (trafiają do kosza). Nie służy do wysyłania plików. Motyw jasny albo ciemny wybiera się w prawym górnym rogu.
 
 - Port 7421 nie szyfruje ruchu, więc hasło jest widoczne w sieci. Nie wystawiaj go do internetu. Do dostępu spoza domu użyj
   VPN albo proxy z HTTPS, które przekazuje nagłówek `X-Forwarded-Proto`.
-- Zapomniane hasło ustawia się ponownie przyciskiem „Nie pamiętam hasła” i kluczem dostępu.
 - Po restarcie serwera trzeba zalogować się ponownie. Panel wyłącza usunięcie portu 7421 z `ports`.
+
+### Konta
+
+Każde konto ma własne pliki, historię i kosz. Nikt, także administrator, nie widzi w panelu cudzych plików.
+
+- **Zakładanie:** administrator dodaje konto w „Administracja”. Hasło ustawia właściciel konta przez jednorazowy link, który
+  działa 7 dni. Link przychodzi e-mailem, jeśli serwer umie je wysyłać, a administrator i tak może go skopiować.
+- **Miejsce:** limit obejmuje obecne pliki i kosz, bez poprzednich wersji. Gdy się skończy, nowe pliki czekają na komputerze,
+  a reszta zmian synchronizuje się dalej. Administratorów limit nie dotyczy.
+- **Ranga:** administrator może nadać i odebrać uprawnienia administratora. Konta założonego jako pierwsze (właściciela
+  serwera) nikt inny nie może zmienić ani usunąć.
+- **Blokada i usunięcie:** blokada od razu odcina panel i urządzenia, a pliki zostają na serwerze. Usunięcie kasuje je na stałe.
+- **Zapomniane hasło:** „Nie pamiętam hasła” wysyła link działający godzinę. Wymaga to skonfigurowania poczty (SMTP)
+  w „Administracja”. Bez poczty link daje administrator, a właściciel serwera używa klucza z `key.txt`.
+- **Urządzenia:** komputer po zalogowaniu dostaje własny klucz, a hasła nie zapamiętuje. Pojedyncze urządzenie odłącza się
+  w panelu na stronie „Konto”. Zmiana hasła nie rozłącza urządzeń.
+- Po 10 nieudanych próbach logowanie na dany adres jest wstrzymane na kwadrans.
+
+Jeszcze nie ma: udostępniania folderów między kontami.
 
 ### Kolejność aktualizacji
 
@@ -57,6 +74,10 @@ Najpierw serwer, potem urządzenia. Nowszy serwer obsługuje klientów od wersji
 dostaje czytelny komunikat. Przed zmianą układu bazy serwer zapisuje jej kopię `meta.db.ukladN`. Starsza wersja programu
 nie uruchomi się na nowszej bazie, więc po takiej aktualizacji nie wystarczy wrócić do poprzedniego obrazu. Przywrócenie
 kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczność.
+
+**Z wersji 0.3 na 0.4:** po aktualizacji serwera otwórz panel i załóż konto administratora, podając dotychczasowe hasło panelu
+albo klucz. Wszystkie obecne pliki należą do tego konta. Połączone urządzenia działają dalej bez zmian, także ze starszym
+programem. Program 0.4 nie połączy się ze starszym serwerem.
 
 **Z wersji 0.2 na 0.3:** biblioteki stają się folderami głównymi jednego drzewa, razem z historią i koszem. Połączone
 urządzenia działają dalej bez zmian, także ze starszym programem. Nazwy bibliotek różniące się tylko wielkością liter dostają
@@ -68,14 +89,17 @@ Pobierz `Broccolino-…-instalator.exe` z [wydań](https://github.com/damiankozu
 uprawnień administratora; potrzebny jest Windows 10 1809 lub nowszy. Program nie ma podpisu cyfrowego, więc Windows może ostrzec
 przed nieznanym wydawcą („Więcej informacji” → „Uruchom mimo to”).
 
-W oknie połączenia podaj adres serwera i klucz dostępu. W Eksploratorze pojawi się Broccolino ze wszystkimi plikami z serwera:
+W oknie połączenia podaj adres serwera, e-mail i hasło. W Eksploratorze pojawi się Broccolino ze wszystkimi plikami z serwera:
 
 - **Chmurka:** plik jest tylko na serwerze i nie zajmuje miejsca. Pobiera się przy otwarciu, więc wymaga wtedy połączenia.
 - **Ptaszek:** plik jest też na dysku i otwiera się bez sieci. Zmiany wysyłają się same.
 - **„Zawsze zachowuj na tym urządzeniu”** w menu pliku lub folderu pobiera go na stałe, razem z tym, co dojdzie do folderu później.
 - **„Zwolnij miejsce”** usuwa treść z dysku, a plik zostaje na serwerze.
 
-Kliknięcie ikony przy zegarze pokazuje stan, dzienniki i odłączanie. Odłączenie i odinstalowanie zostawiają pliki pobrane na
+**„Trzymaj wszystko na tym komputerze”** (w oknie połączenia i w menu ikony przy zegarze) pobiera wszystko, także to, co pojawi
+się później. „Zwolnij miejsce” działa wtedy jako wyjątek. Wyłączenie opcji niczego nie usuwa z dysku.
+
+Kliknięcie ikony przy zegarze pokazuje stan, liczbę plików do pobrania, dzienniki i odłączanie. Odłączenie i odinstalowanie zostawiają pliki pobrane na
 dysk i nie zmieniają niczego na serwerze. Aktualizacja to uruchomienie nowszego instalatora.
 
 Usunięcie pliku z chmurką usuwa go także z serwera (trafia tam do kosza), tak samo jak każdego innego.
@@ -86,15 +110,18 @@ Program `broc` dla Windows i Linuksa jest w [wydaniach](https://github.com/damia
 wszystkie pliki na dysku; dysk wirtualny w Windows włącza opcja `--virtual` przy `broc init`.
 
 ```powershell
-broc init C:\Pliki --server 192.168.1.10:7420 --key-file key.txt
+broc init C:\Pliki --server 192.168.1.10:7420 --email ja@example.com
 broc watch C:\Pliki
 ```
 
 Na serwerze jest jedno drzewo folderów. `broc init` łączy folder z całym drzewem albo, z opcją `--path`, tylko z jego częścią:
 
 ```powershell
-broc init C:\Faktury --server 192.168.1.10:7420 --path Dom/Faktury --key-file key.txt
+broc init C:\Faktury --server 192.168.1.10:7420 --path Dom/Faktury --email ja@example.com
 ```
+
+- Program zapyta o hasło. W skryptach zastępuje to `--password-file`, a `--key-file key.txt` łączy kluczem serwera
+  z plikami jego właściciela.
 
 - Brakujący folder na serwerze powstaje przy `init`. Jeden komputer może mieć kilka takich folderów.
 - Gdy ktoś usunie, przeniesie albo przemianuje na serwerze folder podany w `--path`, urządzenie zgłasza błąd i zostawia swoje
@@ -161,7 +188,7 @@ Po skoku zegara o ponad tydzień jedno czyszczenie historii jest pomijane.
 | Wysyłanie | plik czytany raz; hashe i transfer idą jednocześnie przez kolejkę 32 MB | sieć nie czeka na policzenie całego pliku |
 | Przenosiny | rozpoznawane po identyfikatorze pliku, rozmiarze i czasie | folder 50 GB zmienia nazwę bez czytania treści |
 | Odbiór | nowe i przeniesione foldery wstawiane jedną operacją | przenoszenie plików pojedynczo było najwolniejszym etapem |
-| Szyfrowanie | Noise `NNpsk0`, klucz 256 bitów; AES-GCM, a bez sprzętowego AES ChaCha20 | poufność i uwierzytelnienie bez certyfikatów |
+| Szyfrowanie | Noise `NNpsk0`, osobny klucz 256 bitów dla urządzenia; AES-GCM, a bez sprzętowego AES ChaCha20 | poufność i uwierzytelnienie bez certyfikatów |
 | Kompresja | zstd, tylko gdy próbka bloku się kompresuje | zdjęcia i wideo nie tracą czasu |
 | Dane na serwerze | paczki do 1 GB, tylko dopisywanie | brak milionów małych plików i osobnych fsync |
 | Metadane | SQLite, jedno drzewo, każda zmiana dostaje kolejny numer rewizji | klient pyta „co nowego od N?" |
@@ -188,11 +215,11 @@ Zmiana samego czasu modyfikacji nie jest przesyłana.
 ## Czego brakuje
 
 - **Sprawdzanie spójności** danych serwera i ich kopia zapasowa.
-- Konta i osobne uprawnienia, szyfrowanie na dysku serwera, dysk wirtualny, aplikacje mobilne, wysyłanie plików przez panel.
+- Udostępnianie folderów między kontami, szyfrowanie na dysku serwera, aplikacje mobilne, wysyłanie plików przez panel.
 
 ## Kod
 
-`chunk` bloki · `store` paczki · `meta` rewizje i reguły konfliktów · `net` szyfrowanie i ramki · `server` · `server/web` panel · `face` brokuł i kolory terminala ·
+`chunk` bloki · `store` paczki · `meta` rewizje i reguły konfliktów · `net` szyfrowanie i ramki · `accounts` konta i poczta · `server` · `server/web` panel · `face` brokuł i kolory terminala ·
 `client/scan` wykrywanie zmian · `client/push` · `client/pull` · `client/transfer` równoległość · `client/watch` ·
 `bin/tray` ikona w Windows
 

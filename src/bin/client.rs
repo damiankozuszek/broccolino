@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use broccolino::client::{init, init_virtual, remote::Remote, Client, Config, Stats};
+use broccolino::client::{forget, init, init_virtual, login, remote::Remote, Client, Config, Stats};
 use broccolino::face::{fail, line, say, warn, Mood};
 use broccolino::proto::Version;
 use std::collections::BTreeMap;
@@ -35,9 +35,15 @@ enum Cmd {
         /// Folder na serwerze, np. Dom/Zdjęcia (powstanie, jeśli go nie ma); bez tego całe drzewo
         #[arg(long, default_value = "/", hide_default_value = true, alias = "library")]
         path: String,
-        /// Plik z kluczem skopiowany z serwera (key.txt)
-        #[arg(long)]
-        key_file: PathBuf,
+        /// Adres e-mail konta; o hasło program zapyta
+        #[arg(long, required_unless_present = "key_file")]
+        email: Option<String>,
+        /// Plik z hasłem zamiast pytania, do skryptów
+        #[arg(long, requires = "email")]
+        password_file: Option<PathBuf>,
+        /// Plik z kluczem serwera (key.txt) zamiast konta: pliki właściciela serwera
+        #[arg(long, conflicts_with = "email")]
+        key_file: Option<PathBuf>,
         /// Nazwa tego urządzenia, widoczna w plikach konfliktów
         #[arg(long)]
         device: Option<String>,
@@ -110,6 +116,9 @@ fn show(s: &Stats, pending: &[&str]) {
     if let Some(t) = s.summary() {
         line(&t);
     }
+    if s.over_quota > 0 && !pending.is_empty() {
+        line(&format!("Na koncie brakuje miejsca; nie wysłano plików: {}. Opróżnij kosz albo poproś administratora o więcej.", s.over_quota));
+    }
     for p in pending {
         line(&format!("  oczekuje: {p}"));
     }
@@ -124,20 +133,35 @@ fn main() {
 
 fn run() -> Result<()> {
     match Args::parse().cmd {
-        Cmd::Init { folder, server, path, key_file, device, on_demand } => {
-            let key = std::fs::read_to_string(&key_file).with_context(|| format!("nie można odczytać {}", key_file.display()))?;
+        Cmd::Init { folder, server, path, email, password_file, key_file, device, on_demand } => {
+            let read = |p: &PathBuf| std::fs::read_to_string(p).with_context(|| format!("nie można odczytać {}", p.display()));
             let device = device
                 .or_else(|| std::env::var("COMPUTERNAME").ok())
                 .or_else(|| std::env::var("HOSTNAME").ok())
                 .unwrap_or_else(|| "urządzenie".into());
             let device = device.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
-            let cfg = Config { server, remote: path, device, key: broccolino::util::parse_key(&key)? };
-            if on_demand {
+            let device: String = device;
+            let key = match (&key_file, &email) {
+                (Some(f), _) => broccolino::util::parse_key(&read(f)?)?.into(),
+                (None, email) => {
+                    let password = match &password_file {
+                        Some(f) => read(f)?.trim_end_matches(['\r', '\n']).to_string(),
+                        None => rpassword::prompt_password("Hasło: ")?,
+                    };
+                    login(&server, email.as_deref().unwrap_or_default(), &password, &device)?
+                }
+            };
+            let cfg = Config { server, remote: path, device, key };
+            let r = if on_demand {
                 std::fs::create_dir_all(&folder)?;
-                init_virtual(&folder, &cfg, true)?;
+                init_virtual(&folder, &cfg, true)
             } else {
-                init(&folder, &cfg)?;
+                init(&folder, &cfg)
+            };
+            if r.is_err() {
+                forget(&cfg);
             }
+            r?;
             say(Mood::Happy, "Połączono. Teraz: broc sync lub broc watch");
         }
         Cmd::Sync { folder } => {

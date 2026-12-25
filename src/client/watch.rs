@@ -17,6 +17,8 @@ const QUIET: Duration = Duration::from_millis(100);
 const MAX_WAIT: Duration = Duration::from_secs(1);
 /// Zdarzenia systemu plików bywają gubione, więc co jakiś czas sprawdzamy wszystko.
 const FULL_SCAN: Duration = Duration::from_secs(600);
+/// Co ile sprawdzamy, czy na koncie zwolniło się miejsce.
+const OVER_QUOTA: Duration = Duration::from_secs(30);
 
 /// Osobne połączenie, którym serwer natychmiast zgłasza nowe rewizje.
 fn listen(cfg: Config, tx: Sender<Event>) {
@@ -71,6 +73,10 @@ impl Client {
             for p in e.paths {
                 let Ok(rel) = p.strip_prefix(&root) else { continue };
                 let parts: Option<Vec<&str>> = rel.iter().map(|c| c.to_str()).collect();
+                // Ktoś zmienił ustawienie w menu przy zegarze.
+                if parts.as_deref().is_some_and(|v| v == [META_DIR, KEEP_ALL]) {
+                    let _ = ltx.send(Event::Rescan);
+                }
                 let Some(parts) = parts.filter(|v| !v.is_empty() && !v[0].eq_ignore_ascii_case(META_DIR)) else { continue };
                 // Zmiana wewnątrz katalogu zgłasza też sam katalog; to nic nie wnosi.
                 if content && p.is_dir() {
@@ -84,8 +90,13 @@ impl Client {
         std::thread::spawn(move || listen(cfg, tx));
 
         let (mut full, mut pull, mut paths) = (true, true, BTreeSet::new());
-        let (mut last_full, mut backoff) = (Instant::now(), Duration::from_secs(1));
+        let (mut last_full, mut last_over, mut backoff) = (Instant::now(), Instant::now(), Duration::from_secs(1));
         loop {
+            // Przed odbiorem, nie po ciszy: sygnały podtrzymania z serwera przychodzą częściej.
+            if !self.over.is_empty() && last_over.elapsed() >= OVER_QUOTA {
+                paths.append(&mut self.over);
+                last_over = Instant::now();
+            }
             if full || pull || !paths.is_empty() {
                 let scope = if full { Scope::Full } else { Scope::Paths(paths.clone()) };
                 let r = self.cycle(pull, scope);
@@ -112,6 +123,7 @@ impl Client {
                 (_, false) => Duration::from_secs(10),
                 _ => FULL_SCAN.saturating_sub(last_full.elapsed()).min(Duration::from_secs(35)),
             };
+            let wait = if self.over.is_empty() { wait } else { wait.min(OVER_QUOTA.saturating_sub(last_over.elapsed())) };
             let mut first = match rx.recv_timeout(wait) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout) => {

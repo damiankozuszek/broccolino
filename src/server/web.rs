@@ -1,31 +1,24 @@
-//! Panel WWW: drzewo folderów, pobieranie plików, wersje i kosz. Osobny port, własne hasło.
+//! Panel WWW: pliki, wersje i kosz zalogowanego użytkownika, jego konto oraz administracja. Osobny port.
 use super::*;
-use crate::meta::Total;
-use ring::pbkdf2;
+use crate::accounts::{self, Mail, User};
 use serde_json::{json, Value};
 use std::io::Read;
-use std::num::NonZeroU32;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tiny_http::{Header, Method, Request, Response};
 
 const COOKIE: &str = "broccolino";
 const SESSION: Duration = Duration::from_secs(30 * 86400);
-const MIN_PASSWORD: usize = 10;
-/// Celowo wolne sprawdzanie hasła: zgadywanie ma się nie opłacać.
-const ITERATIONS: u32 = if cfg!(debug_assertions) { 1000 } else { 600_000 };
+/// Jak długo działa link do ustawienia hasła: zamówiony samodzielnie i od administratora.
+const RESET_SECS: i64 = 3600;
+const INVITE_SECS: i64 = 7 * 86400;
 const MAX_REQUESTS: usize = 64;
 
 pub struct Panel {
     sh: Arc<Shared>,
-    /// Skrót hasła; samo hasło nigdzie nie jest zapisywane.
-    file: PathBuf,
-    /// Skróty wydanych ciasteczek i czas ostatniego użycia.
-    sessions: Mutex<HashMap<blake3::Hash, Instant>>,
-    /// Jedna próba logowania naraz.
-    login: Mutex<()>,
-    /// Podsumowanie folderów głównych i rewizja, dla której je policzono.
-    totals: Mutex<Option<(u64, Vec<Total>)>>,
+    /// Skróty wydanych ciasteczek, konto i czas ostatniego użycia.
+    sessions: Mutex<HashMap<blake3::Hash, (i64, Instant)>>,
+    /// Kiedy ostatnio wysłano link na dany adres.
+    mailed: Mutex<HashMap<String, Instant>>,
     busy: AtomicUsize,
 }
 
@@ -106,15 +99,8 @@ impl Read for Blocks {
 }
 
 impl Panel {
-    pub fn new(sh: Arc<Shared>, data: &Path) -> Panel {
-        Panel {
-            sh,
-            file: data.join("panel.json"),
-            sessions: Mutex::default(),
-            login: Mutex::new(()),
-            totals: Mutex::default(),
-            busy: AtomicUsize::new(0),
-        }
+    pub fn new(sh: Arc<Shared>) -> Panel {
+        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0) }
     }
 
     pub fn run(self: Arc<Self>, http: tiny_http::Server) {
@@ -188,16 +174,22 @@ impl Panel {
         Some(blake3::hash(c.as_bytes()))
     }
 
-    fn logged_in(&self, rq: &Request) -> bool {
-        let Some(t) = Self::token(rq) else { return false };
-        let mut s = self.sessions.lock().unwrap();
-        match s.get_mut(&t) {
-            Some(used) if used.elapsed() < SESSION => {
+    /// Zalogowany użytkownik. Konto czytamy z bazy za każdym razem, więc zablokowanie albo
+    /// odebranie uprawnień działa od razu.
+    fn user(&self, rq: &Request) -> Result<Option<User>> {
+        let Some(t) = Self::token(rq) else { return Ok(None) };
+        let id = match self.sessions.lock().unwrap().get_mut(&t) {
+            Some((id, used)) if used.elapsed() < SESSION => {
                 *used = Instant::now();
-                true
+                *id
             }
-            _ => false,
-        }
+            _ => return Ok(None),
+        };
+        Ok(self.sh.accounts.get(id)?.filter(|u| !u.blocked))
+    }
+
+    fn space(&self, u: &User) -> Result<Arc<Space>> {
+        self.sh.space(&u.space)
     }
 
     fn cookie(rq: &Request, value: &str, age: u64) -> Header {
@@ -205,33 +197,108 @@ impl Panel {
         header("Set-Cookie", &format!("{COOKIE}={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"))
     }
 
-    fn open_session(&self, rq: &Request, extra: &mut Vec<Header>) {
+    fn open_session(&self, rq: &Request, user: i64, extra: &mut Vec<Header>) {
         let t = util::to_hex(&util::random::<32>());
         let mut s = self.sessions.lock().unwrap();
-        s.retain(|_, used| used.elapsed() < SESSION);
-        s.insert(blake3::hash(t.as_bytes()), Instant::now());
+        s.retain(|_, v| v.1.elapsed() < SESSION);
+        s.insert(blake3::hash(t.as_bytes()), (user, Instant::now()));
         extra.push(Self::cookie(rq, &t, SESSION.as_secs()));
     }
 
-    fn set_password(&self, password: &str) -> Result<()> {
-        let (salt, mut hash) = (util::random::<16>(), [0; 32]);
-        pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, NonZeroU32::new(ITERATIONS).unwrap(), &salt, password.as_bytes(), &mut hash);
-        let text = json!({ "iterations": ITERATIONS, "salt": util::to_hex(&salt), "hash": util::to_hex(&hash) }).to_string();
-        let tmp = self.file.with_extension("tmp");
-        let _ = std::fs::remove_file(&tmp);
-        util::write_private(&tmp, text.as_bytes())?;
-        Ok(std::fs::rename(tmp, &self.file)?)
+    /// Nowe hasło unieważnia wszystkie dotychczasowe logowania do panelu.
+    fn set_password(&self, user: i64, password: &str) -> Result<()> {
+        self.sh.accounts.set_password(user, password)?;
+        self.sessions.lock().unwrap().retain(|_, v| v.0 != user);
+        Ok(())
     }
 
-    fn password_ok(&self, password: &str) -> Result<bool> {
-        let v: Value = serde_json::from_slice(&std::fs::read(&self.file)?)?;
+    /// Klucz serwera albo hasło panelu sprzed wprowadzenia kont.
+    fn is_server_owner(&self, secret: &str) -> Result<bool> {
+        if util::parse_key(secret).is_ok_and(|k| blake3::hash(&k) == blake3::hash(&self.sh.key)) {
+            return Ok(true);
+        }
+        let old = self.sh.data.join("panel.json");
+        if !old.exists() || self.sh.accounts.owner()?.is_some() {
+            return Ok(false);
+        }
+        let v: Value = serde_json::from_slice(&std::fs::read(&old)?)?;
         let bytes = |k: &str| -> Option<Vec<u8>> {
             let s = v[k].as_str()?;
             (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect()
         };
-        let n = v["iterations"].as_u64().and_then(|n| NonZeroU32::new(n as u32));
-        let (Some(salt), Some(hash), Some(n)) = (bytes("salt"), bytes("hash"), n) else { bail!("uszkodzony plik panel.json") };
-        Ok(pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, n, &salt, password.as_bytes(), &hash).is_ok())
+        let hash: Option<[u8; 32]> = bytes("hash").and_then(|h| h.try_into().ok());
+        let (Some(salt), Some(hash), Some(n)) = (bytes("salt"), hash, v["iterations"].as_u64()) else { bail!("uszkodzony plik panel.json") };
+        Ok(blake3::Hash::from(accounts::stretch(secret, &salt, n as u32)) == blake3::Hash::from(hash))
+    }
+
+    /// Żądania, które nie wymagają zalogowania. `None`: to nie jest żadne z nich.
+    fn open_api(&self, rq: &Request, path: &str, body: &Value, extra: &mut Vec<Header>) -> std::result::Result<Option<Value>, Refuse> {
+        let text = |k: &str| body[k].as_str().unwrap_or("");
+        let acc = &self.sh.accounts;
+        let password = || accounts::password_rules(text("password")).map_err(|e| Refuse(400, e.to_string()));
+        let tried = |r: Result<Option<User>>, wrong: &str| match r {
+            Ok(Some(u)) => Ok(u),
+            Ok(None) => refuse(403, wrong),
+            Err(e) => refuse(429, &format!("{e:#}")),
+        };
+        match path {
+            // Pierwsze konto administratora, a potem odzyskanie go kluczem serwera.
+            "/api/setup" => {
+                password()?;
+                let owner = acc.owner()?;
+                let email = match &owner {
+                    Some(u) => u.email.clone(),
+                    None => accounts::email(text("email")).map_err(|e| Refuse(400, e.to_string()))?,
+                };
+                let u = tried(
+                    self.sh.tries.guard("klucz serwera", || {
+                        Ok(if !self.is_server_owner(text("key"))? {
+                            None
+                        } else if owner.is_some() {
+                            acc.owner()?
+                        } else {
+                            Some(acc.create(&email, text("name"), true, None, true)?)
+                        })
+                    }),
+                    "to nie jest klucz dostępu tego serwera",
+                )?;
+                self.set_password(u.id, text("password"))?;
+                let _ = std::fs::remove_file(self.sh.data.join("panel.json"));
+                self.open_session(rq, u.id, extra);
+            }
+            "/api/login" => {
+                let u = tried(self.sh.tries.guard(text("email"), || acc.check_password(text("email"), text("password"))), "nieprawidłowy e-mail lub hasło")?;
+                self.open_session(rq, u.id, extra);
+            }
+            "/api/forgot" => {
+                let Some(mail) = acc.mail()? else { return refuse(409, "serwer nie wysyła e-maili; poproś administratora o link do ustawienia hasła") };
+                // Odpowiedź jest zawsze taka sama i od razu: nie zdradza, czy konto istnieje.
+                if let Some(u) = acc.by_email(text("email"))?.filter(|u| !u.blocked) {
+                    let mut g = self.mailed.lock().unwrap();
+                    g.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+                    if g.insert(u.email.clone(), Instant::now()).is_none() {
+                        let link = mail.link(&acc.new_code(u.id, RESET_SECS)?);
+                        std::thread::spawn(move || {
+                            let text = format!("Cześć {},\n\nustaw nowe hasło do Broccolino, otwierając ten link:\n{link}\n\nDziała przez godzinę i tylko raz. Jeśli to nie Twoja prośba, zignoruj tę wiadomość; dotychczasowe hasło nadal działa.\n", u.name);
+                            if let Err(e) = mail.send(&u.email, "Nowe hasło do Broccolino", text) {
+                                eprintln!("nie udało się wysłać linku do ustawienia hasła: {e:#}");
+                            }
+                        });
+                    }
+                }
+            }
+            "/api/code" | "/api/use_code" => {
+                let Some(u) = acc.code_user(text("code"))? else { return refuse(410, "ten link już nie działa; poproś o nowy") };
+                if path == "/api/code" {
+                    return Ok(Some(json!({ "email": u.email, "name": u.name, "first": !u.has_password })));
+                }
+                password()?;
+                self.set_password(u.id, text("password"))?;
+                self.open_session(rq, u.id, extra);
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(json!({})))
     }
 
     fn api(&self, rq: &mut Request, path: &str, args: &HashMap<String, String>, extra: &mut Vec<Header>) -> Reply {
@@ -249,39 +316,29 @@ impl Panel {
         }
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let text = |k: &str| body[k].as_str().unwrap_or("");
-        let configured = self.file.exists();
-        match (post, path) {
-            (false, "/api/state") => return Ok(json!({ "configured": configured, "login": self.logged_in(rq), "version": crate::VERSION })),
-            (true, "/api/setup" | "/api/login") => {
-                // Zajęte logowanie odrzucamy, zamiast ustawiać próby w kolejce.
-                let Ok(_one) = self.login.try_lock() else { return refuse(429, "trwa inna próba logowania; spróbuj za chwilę") };
-                let ok = if path == "/api/setup" {
-                    if text("password").chars().count() < MIN_PASSWORD {
-                        return refuse(400, "hasło musi mieć co najmniej 10 znaków");
-                    }
-                    util::parse_key(text("key")).is_ok_and(|k| blake3::hash(&k) == blake3::hash(&self.sh.key))
-                } else {
-                    configured && self.password_ok(text("password"))?
-                };
-                if !ok {
-                    std::thread::sleep(Duration::from_secs(1));
-                    eprintln!("panel: nieudana próba logowania");
-                    return refuse(403, if path == "/api/setup" { "to nie jest klucz dostępu tego serwera" } else { "nieprawidłowe hasło" });
-                }
-                if path == "/api/setup" {
-                    self.set_password(text("password"))?;
-                    self.sessions.lock().unwrap().clear();
-                }
-                self.open_session(rq, extra);
-                return Ok(json!({}));
-            }
-            _ => {}
+        let user = self.user(rq)?;
+        if path == "/api/state" && !post {
+            let me = user.as_ref().map(|u| json!({ "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner() }));
+            return Ok(json!({
+                "setup": self.sh.accounts.owner()?.is_none(),
+                "old_password": self.sh.data.join("panel.json").exists(),
+                "mail": self.sh.accounts.mail()?.is_some(),
+                "user": me,
+                "version": crate::VERSION,
+            }));
         }
-        if !self.logged_in(rq) {
-            return refuse(401, "zaloguj się");
+        if post {
+            if let Some(v) = self.open_api(rq, path, &body, extra)? {
+                return Ok(v);
+            }
+        }
+        let Some(user) = user else { return refuse(401, "zaloguj się") };
+        if let Some(p) = path.strip_prefix("/api/admin/") {
+            return if user.admin { self.admin(&user, post, p, &body) } else { refuse(403, "to może zrobić tylko administrator") };
         }
         let at = args.get("path").map_or(text("path"), String::as_str);
-        let meta = &self.sh.meta;
+        let space = self.space(&user)?;
+        let meta = &space.meta;
         match (post, path) {
             (true, "/api/logout") => {
                 if let Some(t) = Self::token(rq) {
@@ -290,7 +347,34 @@ impl Panel {
                 extra.push(Self::cookie(rq, "", 0));
                 Ok(json!({}))
             }
-            (false, "/api/overview") => self.overview(),
+            (false, "/api/overview") => self.overview(&user, &space),
+            (false, "/api/me") => {
+                let active: HashSet<[u8; 16]> = self.sh.online.lock().unwrap().values().filter_map(|o| o.device).collect();
+                let devices: Vec<Value> = self.sh.accounts.devices(user.id)?.iter().map(|d| {
+                    json!({ "id": util::to_hex(&d.id), "name": d.name, "created": d.created, "seen": d.seen, "online": active.contains(&d.id) })
+                }).collect();
+                Ok(json!({ "used": meta.used()?, "limit": user.limit(), "devices": devices }))
+            }
+            (true, "/api/password") => {
+                if let Err(e) = accounts::password_rules(text("password")) {
+                    return refuse(400, &e.to_string());
+                }
+                match self.sh.tries.guard(&user.email, || self.sh.accounts.check_password(&user.email, text("old"))) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return refuse(403, "obecne hasło jest inne"),
+                    Err(e) => return refuse(429, &format!("{e:#}")),
+                }
+                self.set_password(user.id, text("password"))?;
+                self.open_session(rq, user.id, extra);
+                Ok(json!({}))
+            }
+            (true, "/api/remove_device") => {
+                let list = self.sh.accounts.devices(user.id)?;
+                let Some(d) = list.iter().find(|d| util::to_hex(&d.id) == text("id")) else { return refuse(404, "tego urządzenia już nie ma") };
+                self.sh.accounts.remove_device(user.id, &d.id)?;
+                self.sh.hang_up(|o| o.device == Some(d.id));
+                Ok(json!({}))
+            }
             (false, "/api/list") => {
                 let Some(items) = meta.list(at)? else { return refuse(404, "nie ma takiego folderu") };
                 Ok(items.iter().map(|(n, c)| json!({ "name": n, "dir": c.kind == Kind::Dir, "size": c.size, "time": c.mtime / 1_000_000_000 })).collect())
@@ -302,7 +386,7 @@ impl Panel {
                 if !valid_path(at) {
                     return refuse(400, "wskaż plik lub folder do przywrócenia");
                 }
-                match self.sh.restore("Panel WWW", at, body["rev"].as_u64()) {
+                match self.sh.restore(&space, "Panel WWW", at, body["rev"].as_u64()) {
                     Ok(n) => Ok(json!({ "count": n })),
                     Err(e) => refuse(409, &format!("{e:#}")),
                 }
@@ -317,7 +401,7 @@ impl Panel {
                     return refuse(400, "wskaż plik lub folder do usunięcia");
                 }
                 let ops = meta.delete_ops(at)?;
-                match self.sh.commit(&Mount::default(), "Panel WWW", &ops)? {
+                match self.sh.commit(&space, &Mount::default(), "Panel WWW", &ops, None)? {
                     Resp::Committed { results, .. } if !results.contains(&OpResult::Conflict) => Ok(json!({})),
                     _ => refuse(409, "coś się tu właśnie zmieniło; sprawdź zawartość i spróbuj ponownie"),
                 }
@@ -326,19 +410,114 @@ impl Panel {
         }
     }
 
-    fn overview(&self) -> Reply {
-        let online: Vec<(String, String)> = self.sh.online.lock().unwrap().values().cloned().collect();
+    /// Zarządzanie kontami i pocztą. Cudzych plików administrator tu nie zobaczy.
+    fn admin(&self, me: &User, post: bool, path: &str, body: &Value) -> Reply {
+        let text = |k: &str| body[k].as_str().unwrap_or("");
+        let acc = &self.sh.accounts;
+        // Konto z żądania; właściciela serwera może zmieniać tylko on sam.
+        let target = || -> std::result::Result<User, Refuse> {
+            let Some(u) = acc.get(body["id"].as_i64().unwrap_or(0))? else { return refuse(404, "nie ma takiego konta") };
+            if u.owner() && me.id != u.id { refuse(403, "konto właściciela serwera może zmienić tylko on sam") } else { Ok(u) }
+        };
+        let quota = || body["quota"].as_u64().filter(|q| *q <= i64::MAX as u64);
+        let bad = |e: anyhow::Error| Refuse(400, format!("{e:#}"));
+        // Link do ustawienia hasła. Wysyłamy go, jeśli serwer umie, a administrator i tak może go skopiować.
+        let invite = |u: &User| -> Reply {
+            let code = acc.new_code(u.id, INVITE_SECS)?;
+            let sent = match acc.mail()? {
+                None => Value::Null,
+                Some(m) => {
+                    let what = format!("Cześć {},\n\n{} zaprasza Cię do Broccolino. Ustaw hasło, otwierając ten link:\n{}\n\nDziała przez 7 dni i tylko raz. Loguj się adresem {}.\n", u.name, me.name, m.link(&code), u.email);
+                    match m.send(&u.email, "Twoje konto w Broccolino", what) {
+                        Ok(()) => json!(true),
+                        Err(e) => json!(format!("{e:#}")),
+                    }
+                }
+            };
+            Ok(json!({ "code": code, "sent": sent }))
+        };
+        match (post, path) {
+            (false, "users") => {
+                let users = acc.list()?.iter().map(|u| {
+                    let used = self.sh.space(&u.space)?.meta.used()?;
+                    let seen = acc.devices(u.id)?.iter().map(|d| d.seen).max();
+                    Ok(json!({ "id": u.id, "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner(), "quota": u.quota, "blocked": u.blocked,
+                        "used": used, "created": u.created, "active": u.has_password, "seen": seen }))
+                }).collect::<Result<Vec<Value>>>()?;
+                Ok(json!({ "users": users, "me": me.id, "disk": self.sh.store.disk_bytes() }))
+            }
+            (true, "add_user") => {
+                let u = acc.create(text("email"), text("name"), body["admin"] == true, quota(), false).map_err(bad)?;
+                invite(&u)
+            }
+            (true, "link") => invite(&target()?),
+            (true, "edit_user") => {
+                let old = target()?;
+                let u = User { email: text("email").into(), name: text("name").into(), admin: body["admin"] == true, quota: quota(), blocked: body["blocked"] == true, ..old.clone() };
+                if (old.owner() || old.id == me.id) && (!u.admin || u.blocked) {
+                    return refuse(400, "nie możesz odebrać uprawnień ani zablokować własnego konta");
+                }
+                acc.update(&u).map_err(bad)?;
+                if u.blocked {
+                    self.sh.hang_up(|o| o.space == u.space);
+                }
+                Ok(json!({}))
+            }
+            (true, "delete_user") => {
+                let u = target()?;
+                if u.id == me.id {
+                    return refuse(400, "nie możesz usunąć własnego konta");
+                }
+                self.sh.delete_user(&u)?;
+                Ok(json!({}))
+            }
+            (false, "mail") => Ok(match acc.mail()? {
+                // Hasło poczty nie wraca do przeglądarki.
+                Some(m) => json!({ "host": m.host, "port": m.port, "security": m.security, "user": m.user, "from": m.from, "address": m.address, "has_password": !m.password.is_empty() }),
+                None => Value::Null,
+            }),
+            (true, "mail") => {
+                if body["off"] == true {
+                    acc.set_mail(None)?;
+                    return Ok(json!({}));
+                }
+                let mut m: Mail = Mail {
+                    host: text("host").trim().into(),
+                    port: body["port"].as_u64().and_then(|p| p.try_into().ok()).unwrap_or(0),
+                    security: text("security").into(),
+                    user: text("user").trim().into(),
+                    password: text("password").into(),
+                    from: text("from").trim().into(),
+                    address: text("address").trim().into(),
+                };
+                if let Some(old) = acc.mail()?.filter(|o| m.password.is_empty() && o.host == m.host && o.user == m.user) {
+                    m.password = old.password;
+                }
+                m.check().map_err(bad)?;
+                // Zapisujemy dopiero ustawienia, które naprawdę działają.
+                if let Err(e) = m.send(&me.email, "Broccolino: poczta działa", "To wiadomość próbna. Serwer Broccolino może już wysyłać linki do ustawiania haseł.\n".into()) {
+                    return refuse(400, &format!("nie udało się wysłać wiadomości próbnej: {e:#}"));
+                }
+                acc.set_mail(Some(&m))?;
+                Ok(json!({ "to": me.email }))
+            }
+            _ => refuse(404, "nie ma takiego adresu"),
+        }
+    }
+
+    fn overview(&self, user: &User, space: &Space) -> Reply {
+        let online: Vec<(String, String)> = self.sh.online.lock().unwrap().values().filter(|o| o.space == user.space).map(|o| (o.path.clone(), o.name.clone())).collect();
         let names = |hit: &dyn Fn(&str) -> bool| {
             let mut v: Vec<&str> = online.iter().filter(|o| hit(&o.0)).map(|o| o.1.as_str()).collect();
             v.sort();
             v.dedup();
             v
         };
-        let rev = self.sh.meta.last("")?;
+        let rev = space.meta.last("")?;
         // Pod blokadą: dwie karty naraz nie liczą tego samego.
-        let mut known = self.totals.lock().unwrap();
+        let mut known = space.totals.lock().unwrap();
         if known.as_ref().is_none_or(|k| k.0 != rev) {
-            *known = Some((rev, self.sh.meta.totals()?));
+            *known = Some((rev, space.meta.totals()?));
         }
         let folders: Vec<Value> = known.as_ref().unwrap().1.iter().map(|t| {
             let last = t.last.as_ref().map(|(time, device)| json!({ "time": time, "device": device }));
@@ -348,18 +527,17 @@ impl Panel {
         Ok(json!({
             "folders": folders,
             "devices": names(&|_| true),
-            "disk": self.sh.store.disk_bytes(),
+            "used": space.meta.used()?,
+            "limit": user.limit(),
             "keep": { "deleted": self.sh.keep.deleted.as_secs(), "versions": self.sh.keep.versions.as_secs() },
         }))
     }
 
     fn download(&self, rq: &Request, args: &HashMap<String, String>) -> std::result::Result<(String, u64, Blocks), Refuse> {
-        if !self.logged_in(rq) {
-            return refuse(401, "zaloguj się");
-        }
+        let Some(user) = self.user(rq)? else { return refuse(401, "zaloguj się") };
         let path = args.get("path").map_or("", String::as_str);
         let rev = args.get("rev").map(|r| r.parse()).transpose()?;
-        let ct = self.sh.meta.content(path, rev)?.filter(|c| c.kind == Kind::File);
+        let ct = self.space(&user)?.meta.content(path, rev)?.filter(|c| c.kind == Kind::File);
         let Some(ct) = ct else { return refuse(404, "nie ma takiego pliku") };
         // Czyszczenie nie zabierze bloków w trakcie pobierania.
         self.sh.store.touch(ct.chunks.iter().map(|c| &c.hash));

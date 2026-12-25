@@ -58,7 +58,7 @@ impl Client {
         }
         let mut frontier = vec![(String::new(), matches!(scope, Scope::Full))];
         while !frontier.is_empty() {
-            let this = (&self.st, &self.root);
+            let this = (&self.st, &self.root, self.cloud.is_some() && keeps_all(&self.root));
             let parts: Vec<Scan> = frontier.par_iter().map(|(d, all)| list(this, d, *all, scope)).collect();
             frontier.clear();
             for p in parts {
@@ -75,7 +75,7 @@ impl Client {
     }
 }
 
-fn list((st, root): (&State, &PathBuf), dir: &str, all: bool, scope: &Scope) -> Scan {
+fn list((st, root, keep): (&State, &PathBuf, bool), dir: &str, all: bool, scope: &Scope) -> Scan {
     let mut out = Scan::default();
     let mut abs = root.clone();
     if !dir.is_empty() {
@@ -121,7 +121,7 @@ fn list((st, root): (&State, &PathBuf), dir: &str, all: bool, scope: &Scope) -> 
                 out.changed.push(Found { path, kind: Kind::Dir, size: 0, mtime: 0 });
             }
         } else if m.is_file() && is_clean(known, &m, || ids(&e, &m)) {
-            out.wishes.extend(cloud::wish(&m).map(|w| (path, w)));
+            out.wishes.extend(cloud::wish(&m, keep).map(|w| (path, w)));
         } else if m.is_file() {
             out.changed.push(Found { path, kind: Kind::File, size: m.len(), mtime: util::mtime_ns(&m) });
         }

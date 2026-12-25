@@ -23,9 +23,11 @@ const LEAF: u32 = rgb(95, 203, 112);
 const STEM: u32 = rgb(197, 232, 165);
 const RED: u32 = rgb(255, 123, 107);
 const SERVER: i32 = 10;
-const KEY: i32 = 11;
+const EMAIL: i32 = 11;
 const DEVICE: i32 = 12;
 const FOLDER: i32 = 13;
+const PASSWORD: i32 = 14;
+const KEEP: i32 = 15;
 const BROWSE: i32 = 20;
 const CONNECT: i32 = IDOK;
 const STATUS: i32 = 21;
@@ -56,21 +58,23 @@ fn server_address(s: &str) -> String {
     if s.contains(':') { s.into() } else { format!("{s}:7420") }
 }
 
-/// Dwa najczęstsze błędy prościej; reszta bez zmian.
+/// Najczęstszy błąd prościej; reszta bez zmian.
 fn explain(e: &str) -> String {
-    if e.contains("zły klucz") {
-        "Serwer odrzucił połączenie. Najczęściej oznacza to zły klucz dostępu.".into()
-    } else if e.contains("brak połączenia") {
+    if e.contains("brak połączenia") {
         "Nie można połączyć się z serwerem. Sprawdź adres i czy serwer działa.".into()
     } else {
         e.into()
     }
 }
 
-unsafe fn text(w: HWND, id: i32) -> String {
+unsafe fn raw_text(w: HWND, id: i32) -> String {
     let mut b = [0u16; 2048];
     let n = GetDlgItemTextW(w, id, b.as_mut_ptr(), b.len() as i32);
-    String::from_utf16_lossy(&b[..n as usize]).trim().to_string()
+    String::from_utf16_lossy(&b[..n as usize])
+}
+
+unsafe fn text(w: HWND, id: i32) -> String {
+    raw_text(w, id).trim().to_string()
 }
 
 unsafe fn status(w: HWND, s: &str, failed: bool) {
@@ -123,7 +127,7 @@ pub fn dialog_message(m: &MSG) -> bool {
 unsafe fn build(w: HWND) {
     let dpi = GetDpiForWindow(w).max(96) as i32;
     let px = |v: i32| v * dpi / 96;
-    let mut r = RECT { left: 0, top: 0, right: px(500), bottom: px(478) };
+    let mut r = RECT { left: 0, top: 0, right: px(500), bottom: px(568) };
     AdjustWindowRect(&mut r, WS_CAPTION | WS_SYSMENU, 0);
     let (width, height) = (r.right - r.left, r.bottom - r.top);
     let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - width) / 2, (GetSystemMetrics(SM_CYSCREEN) - height) / 2);
@@ -145,7 +149,8 @@ unsafe fn build(w: HWND) {
     let mut y = 152;
     for (id, label, value, extra) in [
         (SERVER, "Adres serwera, np. 192.168.0.100", String::new(), 0),
-        (KEY, "Klucz dostępu", String::new(), ES_PASSWORD as u32),
+        (EMAIL, "E-mail", String::new(), 0),
+        (PASSWORD, "Hasło", String::new(), ES_PASSWORD as u32),
         (DEVICE, "Nazwa tego komputera", device, 0),
         (FOLDER, "Folder na tym komputerze", home.display().to_string(), 0),
     ] {
@@ -156,9 +161,11 @@ unsafe fn build(w: HWND) {
         y += 56;
     }
     let button = WS_TABSTOP | BS_OWNERDRAW as u32;
-    add("BUTTON", "Wybierz…", button, BROWSE, 372, 340, 104, 26);
-    add("STATIC", "", 0, STATUS, 24, 380, 452, 44);
-    add("BUTTON", "Połącz", button, CONNECT, 356, 430, 120, 32);
+    add("BUTTON", "Wybierz…", button, BROWSE, 372, 396, 104, 26);
+    let keep = add("BUTTON", " Trzymaj wszystko na tym komputerze", WS_TABSTOP | BS_AUTOCHECKBOX as u32, KEEP, 24, 438, 452, 24);
+    SetWindowTheme(keep, wide("").as_ptr(), wide("").as_ptr()); // z motywem systemu napis byłby czarny
+    add("STATIC", "", 0, STATUS, 24, 470, 452, 44);
+    add("BUTTON", "Połącz", button, CONNECT, 356, 520, 120, 32);
 }
 
 unsafe fn browse(w: HWND) {
@@ -179,14 +186,11 @@ unsafe fn browse(w: HWND) {
 }
 
 unsafe fn connect(w: HWND) {
-    let (server, key, device) = (text(w, SERVER), text(w, KEY), device_name(&text(w, DEVICE)));
-    let folder = PathBuf::from(text(w, FOLDER));
-    if server.is_empty() || key.is_empty() || device.is_empty() || !folder.is_absolute() {
+    let (server, email, password, device) = (text(w, SERVER), text(w, EMAIL), raw_text(w, PASSWORD), device_name(&text(w, DEVICE)));
+    let (folder, keep) = (PathBuf::from(text(w, FOLDER)), IsDlgButtonChecked(w, KEEP) != 0);
+    if [&server, &email, &password, &device].iter().any(|t| t.is_empty()) || !folder.is_absolute() {
         return status(w, "Uzupełnij wszystkie pola; folder musi mieć pełną ścieżkę.", true);
     }
-    let Ok(key) = util::parse_key(&key) else {
-        return status(w, "To nie jest klucz dostępu: powinien mieć 64 znaki (cyfry i litery a–f).", true);
-    };
     if std::fs::read_dir(&folder).is_ok_and(|mut d| d.next().is_some()) {
         let q = wide("Ten folder nie jest pusty. Wszystko, co w nim jest, zostanie wysłane na serwer i połączone z tamtejszymi plikami.\n\nPołączyć mimo to?");
         if MessageBoxW(w, q.as_ptr(), wide("Broccolino").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
@@ -195,9 +199,22 @@ unsafe fn connect(w: HWND) {
     }
     EnableWindow(GetDlgItem(w, CONNECT), 0);
     status(w, "Łączę z serwerem…", false);
-    let (cfg, to) = (Config { server: server_address(&server), remote: "/".into(), device, key }, w as isize);
+    let to = w as isize;
     std::thread::spawn(move || {
-        let r = std::fs::create_dir_all(&folder).map_err(Into::into).and_then(|_| init_virtual(&folder, &cfg, true));
+        let r = (|| {
+            std::fs::create_dir_all(&folder)?;
+            if state_path(&folder).exists() && !half_left(&folder) {
+                bail!("ten folder jest już połączony z serwerem");
+            }
+            let server = server_address(&server);
+            let key = login(&server, &email, &password, &device)?;
+            let cfg = Config { server, remote: "/".into(), device, key };
+            if let Err(e) = init_virtual(&folder, &cfg, true).and_then(|_| set_keep_all(&folder, keep)) {
+                forget(&cfg); // nieużywane urządzenie nie ma zostać na liście w panelu
+                return Err(e);
+            }
+            anyhow::Ok(())
+        })();
         let r = Box::new(r.map(|_| folder).map_err(|e| explain(&format!("{e:#}"))));
         PostMessageW(to as HWND, DONE, 0, Box::into_raw(r) as isize);
     });

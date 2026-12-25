@@ -9,6 +9,8 @@ use super::transfer::{Close, Queue};
 const BATCH_BYTES: u64 = 256 << 20;
 const BATCH_FILES: usize = 5000;
 const COMMIT_OPS: usize = 200_000;
+/// Przed wysłaniem tylu danych pytamy, czy się zmieszczą. O mniejszych rozstrzyga sam commit.
+const ASK_ROOM: u64 = 8 << 20;
 
 struct Local {
     f: Found,
@@ -66,6 +68,9 @@ impl Client {
 
     fn prepare(&mut self, batch: Vec<Found>, gone: &Gone, out: &mut Ready) -> Result<()> {
         // Katalogi i pliki przeniesione nie wymagają czytania treści.
+        batch.iter().for_each(|f| {
+            self.over.remove(&f.path);
+        });
         let (root, cloud) = (&self.root, self.cloud.as_ref());
         let quick: Vec<Result<Local, Found>> = batch.into_par_iter().map(|f| without_reading(root, gone, cloud, f)).collect();
         let (mut read, mut slow) = (Vec::new(), Vec::new());
@@ -76,6 +81,21 @@ impl Client {
             }
         }
         util::trace("wysyłanie: rozpoznanie przenosin");
+        if slow.iter().map(|f| f.size).sum::<u64>() > ASK_ROOM {
+            if let Resp::Room { used, limit: Some(limit) } = self.net.call(&[], &Req::Room)? {
+                let mut room = limit.saturating_sub(used + out.uploaded);
+                slow.retain(|f| {
+                    let more = f.size.saturating_sub(self.st.map.get(&f.path).map_or(0, |e| e.size));
+                    let fits = more <= room;
+                    if fits {
+                        room -= more;
+                    } else {
+                        self.over.insert(f.path.clone());
+                    }
+                    fits
+                });
+            }
+        }
         if !slow.is_empty() {
             let bytes: u64 = slow.iter().map(|f| f.size).sum();
             self.stats.bytes_read += bytes;
@@ -159,6 +179,9 @@ impl Client {
                         let l = locals.remove(&path).unwrap();
                         self.stats.uploaded_files += (l.f.kind == Kind::File) as usize;
                         up.entries.push((path, Some(Entry { kind: l.f.kind, size: l.f.size, mtime: l.f.mtime, rev, fid: l.fid, chunks: l.chunks })));
+                    }
+                    OpResult::Full => {
+                        self.over.insert(path);
                     }
                     // Czekamy na odblokowanie pliku; ponawianie od razu nic nie da.
                     OpResult::Conflict if self.st.deferred.contains_key(&path) => {

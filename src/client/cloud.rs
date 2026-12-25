@@ -10,7 +10,7 @@ use std::mem::{offset_of, size_of, zeroed};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::*};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::Foundation::*;
@@ -53,9 +53,9 @@ fn pin(m: &Metadata) -> Option<bool> {
     }
 }
 
-/// Czy trzeba pobrać (`true`) albo zwolnić (`false`) treść pliku?
-pub fn wish(m: &Metadata) -> Option<bool> {
-    pin(m).filter(|&want| m.len() > 0 && want == is_online_only(m))
+/// Czy trzeba pobrać (`true`) albo zwolnić (`false`) treść pliku? `keep`: domyślnie trzymamy wszystko.
+pub fn wish(m: &Metadata, keep: bool) -> Option<bool> {
+    pin(m).or(keep.then_some(true)).filter(|&want| m.len() > 0 && want == is_online_only(m))
 }
 
 /// Opis treści zapisany w samym pliku. Lista bloków dużego pliku się tam nie mieści, więc
@@ -97,6 +97,8 @@ fn info(f: &File) -> Option<Info> {
 }
 
 struct Inner {
+    /// Trzymaj na dysku wszystko, czego użytkownik wyraźnie nie zwolnił.
+    keep: AtomicBool,
     cfg: Config,
     db: Mutex<rusqlite::Connection>,
     nets: Mutex<Vec<Net>>,
@@ -260,7 +262,7 @@ impl Inner {
             let mut g = self.fill.lock().unwrap();
             g.active.remove(&p);
             // Plik mógł w międzyczasie zniknąć albo stracić przypięcie; wtedy nie ma czego powtarzać.
-            if r.is_err() && std::fs::symlink_metadata(&p).is_ok_and(|m| wish(&m) == Some(true)) {
+            if r.is_err() && std::fs::symlink_metadata(&p).is_ok_and(|m| wish(&m, self.keep.load(Relaxed)) == Some(true)) {
                 g.failed.push(p);
             }
             self.changed.notify_all();
@@ -407,6 +409,7 @@ impl Cloud {
             nets: Mutex::default(),
             cancelled: Mutex::default(),
             fill: Mutex::default(),
+            keep: AtomicBool::new(false),
             changed: Condvar::new(),
         });
         let table = [
@@ -441,9 +444,14 @@ impl Cloud {
         if let Some(p) = old.as_ref().and_then(pin) {
             return (p, Some(p));
         }
-        let above = path.rmatch_indices('/').find_map(|(i, _)| at(&path[..i]).as_ref().and_then(pin));
+        let folder = path.rmatch_indices('/').find_map(|(i, _)| at(&path[..i]).as_ref().and_then(pin));
+        let above = folder.or_else(|| lstat(&self.root).ok().flatten().as_ref().and_then(pin));
+        let keep = self.inner.keep.load(Relaxed);
         match above {
             Some(true) => (true, Some(true)),
+            // Bez tego oznaczenia skanowanie uznałoby, że plik trzeba pobrać jak całą resztę.
+            Some(false) if keep => (false, Some(false)),
+            None if keep => (true, None),
             _ => (old.is_some_and(|m| m.len() > 0 && !is_online_only(&m)), None),
         }
     }
@@ -527,6 +535,9 @@ impl Cloud {
             CfCloseHandle(h);
             r?;
         }
+        if self.inner.keep.load(Relaxed) {
+            return Ok(()); // oznaczenie zostaje: to wyjątek od trzymania wszystkiego
+        }
         // Życzenie spełnione. Inaczej plik otwarty później znikałby z dysku zaraz po pobraniu.
         self.set_pin(p, None)
     }
@@ -542,6 +553,19 @@ impl Cloud {
     /// Pliki, których nie udało się pobrać; oddaje je i zapomina.
     pub fn take_failed(&self) -> Vec<PathBuf> {
         std::mem::take(&mut self.inner.fill.lock().unwrap().failed)
+    }
+
+    /// Czy domyślnie trzymać na dysku wszystko?
+    pub fn keep_all(&self, on: bool) {
+        self.inner.keep.store(on, Relaxed);
+    }
+
+    pub fn counter(&self) -> Box<dyn Fn() -> usize + Send + Sync> {
+        let i = Arc::downgrade(&self.inner);
+        Box::new(move || i.upgrade().map_or(0, |i| {
+            let f = i.fill.lock().unwrap();
+            f.queue.len() + f.active.len()
+        }))
     }
 
     /// Ile plików czeka na pobranie albo właśnie się pobiera.

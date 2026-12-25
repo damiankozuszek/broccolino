@@ -1,7 +1,8 @@
 mod web;
 
-use crate::meta::{Meta, Mount};
-use crate::net::{Conn, Frame};
+use crate::accounts::{Accounts, User};
+use crate::meta::{Meta, Mount, Total};
+use crate::net::{Accepted, Conn, Frame};
 use crate::proto::*;
 use crate::store::{Store, PACK_SIZE};
 use crate::{chunk, util};
@@ -17,7 +18,11 @@ use std::time::{Duration, Instant};
 
 struct Shared {
     key: [u8; 32],
-    meta: Meta,
+    accounts: Accounts,
+    /// Otwarte dane kont, według `User::space`.
+    spaces: Mutex<HashMap<String, Arc<Space>>>,
+    data: PathBuf,
+    tries: Tries,
     store: Store,
     /// Budzi połączenia czekające na zmiany.
     news: Mutex<()>,
@@ -25,9 +30,90 @@ struct Shared {
     keep: Keep,
     started: Instant,
     clean: Sender<()>,
-    /// Otwarte połączenia: folder na serwerze i nazwa urządzenia.
-    online: Mutex<HashMap<u64, (String, String)>>,
+    online: Mutex<HashMap<u64, Online>>,
     _lock: File,
+}
+
+/// Dane jednego konta: własne drzewo plików, historia i kosz.
+struct Space {
+    meta: Meta,
+    /// Bloki, które to konto zna: z jego plików albo przez nie wysłane. O innych serwer milczy,
+    /// więc nie da się sprawdzić, czy ktoś inny ma dany plik, ani dostać jego treści.
+    known: Mutex<Option<HashSet<Hash>>>,
+    /// Podsumowanie folderów głównych i rewizja, dla której je policzono.
+    totals: Mutex<Option<(u64, Vec<Total>)>>,
+}
+
+impl Space {
+    fn with_known<T>(&self, f: impl FnOnce(&mut HashSet<Hash>) -> T) -> Result<T> {
+        let mut g = self.known.lock().unwrap();
+        if g.is_none() {
+            *g = Some(self.meta.live_blocks()?);
+        }
+        Ok(f(g.as_mut().unwrap()))
+    }
+}
+
+/// Otwarte połączenie urządzenia.
+struct Online {
+    space: String,
+    /// Folder na serwerze, z którym jest połączone.
+    path: String,
+    name: String,
+    device: Option<[u8; 16]>,
+    socket: TcpStream,
+}
+
+/// Hamuje zgadywanie haseł: po 10 nieudanych próbach dla adresu e-mail trzeba odczekać.
+#[derive(Default)]
+struct Tries {
+    failed: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Ile skrótów liczy się właśnie teraz; każdy to ułamek sekundy pracy procesora.
+    busy: AtomicU64,
+}
+
+const TRIES: u32 = 10;
+const TRIES_TIME: Duration = Duration::from_secs(15 * 60);
+
+impl Tries {
+    /// Wykonuje sprawdzenie hasła. `None` w wyniku to nieudana próba.
+    fn guard<T>(&self, email: &str, f: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
+        let email = email.trim().to_lowercase();
+        {
+            let mut g = self.failed.lock().unwrap();
+            g.retain(|_, v| v.1.elapsed() < TRIES_TIME);
+            if g.get(&email).is_some_and(|v| v.0 >= TRIES) || g.len() > 10_000 {
+                bail!("za dużo nieudanych prób; odczekaj kwadrans");
+            }
+        }
+        if self.busy.fetch_add(1, Relaxed) >= 8 {
+            self.busy.fetch_sub(1, Relaxed);
+            bail!("trwa zbyt wiele logowań naraz; spróbuj za chwilę");
+        }
+        let r = f();
+        self.busy.fetch_sub(1, Relaxed);
+        match &r {
+            Ok(Some(_)) => {
+                self.failed.lock().unwrap().remove(&email);
+            }
+            Ok(None) => {
+                let mut g = self.failed.lock().unwrap();
+                let v = g.entry(email).or_insert((0, Instant::now()));
+                *v = (v.0 + 1, Instant::now());
+                drop(g);
+                eprintln!("nieudana próba logowania");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(_) => {}
+        }
+        r
+    }
+}
+
+/// Kto łączy się z serwerem.
+struct Who {
+    user: Option<User>,
+    device: Option<[u8; 16]>,
 }
 
 /// Jak długo serwer przechowuje dane, których nie ma już w bieżących plikach.
@@ -51,6 +137,8 @@ impl Default for Keep {
 }
 
 struct Session {
+    space: Arc<Space>,
+    who: Who,
     /// Klient podaje ścieżki i rewizje względem tego folderu.
     at: Mount,
     device: String,
@@ -61,7 +149,6 @@ pub struct Server {
     listener: TcpListener,
     sh: Arc<Shared>,
     clean: Receiver<()>,
-    data: PathBuf,
 }
 
 /// Wczytuje klucz dostępu, a przy pierwszym uruchomieniu go tworzy.
@@ -80,7 +167,10 @@ impl Server {
         lock.try_lock().ok().context("katalog danych jest używany przez inny proces serwera")?;
         let sh = Shared {
             key: load_key(&data.join("key.txt"))?,
-            meta: Meta::open(&data.join("meta.db"))?,
+            accounts: Accounts::open(&data.join("accounts.db"))?,
+            spaces: Mutex::default(),
+            data: data.into(),
+            tries: Tries::default(),
             store: Store::open_sized(&data.join("packs"), keep.pack_size)?,
             news: Mutex::default(),
             changed: Condvar::new(),
@@ -90,8 +180,9 @@ impl Server {
             online: Mutex::default(),
             _lock: lock,
         };
+        sh.space("")?; // zmiana układu bazy i ewentualne błędy mają wyjść od razu przy starcie
         let listener = TcpListener::bind(addr).with_context(|| format!("nie można nasłuchiwać na {addr}"))?;
-        Ok(Server { listener, sh: Arc::new(sh), clean, data: data.into() })
+        Ok(Server { listener, sh: Arc::new(sh), clean })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -111,7 +202,7 @@ impl Server {
     pub fn web(&self, addr: &str) -> Result<SocketAddr> {
         let http = tiny_http::Server::http(addr).map_err(|e| anyhow!("panel nie może nasłuchiwać na {addr}: {e}"))?;
         let at = http.server_addr().to_ip().context("nieobsługiwany adres")?;
-        let panel = Arc::new(web::Panel::new(self.sh.clone(), &self.data));
+        let panel = Arc::new(web::Panel::new(self.sh.clone()));
         std::thread::spawn(move || panel.run(http));
         Ok(at)
     }
@@ -161,14 +252,30 @@ impl Shared {
     fn clean(&self) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let mut pruned = 0;
-        if self.meta.clock_is_sane(now)? {
-            pruned = self.meta.prune(now, self.keep.deleted.as_secs(), self.keep.versions.as_secs())?;
-        } else {
+        // Chwila przed odczytem baz: późniejsze commity chroni `touch`.
+        let cutoff = Instant::now().checked_sub(self.keep.uploads).unwrap_or(self.started);
+        // Konta bierzemy z katalogów, nie z listy kont: gdyby ta zaginęła, dane mają przetrwać.
+        // Błąd przy którymkolwiek przerywa całość, bo jego bloki wyglądałyby na niepotrzebne.
+        let mut names = vec![String::new()];
+        let dir = self.data.join("spaces");
+        if dir.exists() {
+            for e in std::fs::read_dir(dir)? {
+                names.push(e?.file_name().into_string().ok().context("obcy plik w katalogu spaces")?);
+            }
+        }
+        let (mut live, mut sane) = (HashSet::new(), true);
+        for n in &names {
+            let s = self.space(n)?;
+            if s.meta.clock_is_sane(now)? {
+                pruned += s.meta.prune(now, self.keep.deleted.as_secs(), self.keep.versions.as_secs())?;
+            } else {
+                sane = false;
+            }
+            live.extend(s.meta.live_blocks()?);
+        }
+        if !sane {
             println!("zegar przeskoczył o ponad tydzień; stare wersje zostają do następnego czyszczenia");
         }
-        // Chwila przed odczytem bazy: późniejsze commity chroni `touch`.
-        let cutoff = Instant::now().checked_sub(self.keep.uploads).unwrap_or(self.started);
-        let live = self.meta.live_blocks()?;
         let freed = self.store.sweep(&live, cutoff)?;
         if pruned > 0 || freed > 0 {
             println!("czyszczenie: usunięto {pruned} wersji, zwolniono {:.1} MB, dane zajmują {:.1} MB", freed as f64 / 1e6, self.store.disk_bytes() as f64 / 1e6);
@@ -176,12 +283,112 @@ impl Shared {
         Ok(())
     }
 
+    /// Otwiera dane konta, a przy pierwszym użyciu je zakłada.
+    fn space(&self, name: &str) -> Result<Arc<Space>> {
+        let mut g = self.spaces.lock().unwrap();
+        if let Some(s) = g.get(name) {
+            return Ok(s.clone());
+        }
+        let dir = match name {
+            "" => self.data.clone(),
+            n if n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()) => self.data.join("spaces").join(n),
+            n => bail!("nieprawidłowy katalog konta: {n}"),
+        };
+        std::fs::create_dir_all(&dir)?;
+        let s = Arc::new(Space { meta: Meta::open(&dir.join("meta.db"))?, known: Mutex::default(), totals: Mutex::default() });
+        g.insert(name.into(), s.clone());
+        Ok(s)
+    }
+
+    /// Zrywa połączenia urządzeń pasujących do warunku.
+    fn hang_up(&self, hit: impl Fn(&Online) -> bool) {
+        for o in self.online.lock().unwrap().values().filter(|o| hit(o)) {
+            let _ = o.socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Usuwa konto razem z jego plikami. Miejsce po blokach zwolni najbliższe czyszczenie.
+    fn delete_user(&self, u: &User) -> Result<()> {
+        if u.owner() {
+            bail!("konta właściciela serwera nie można usunąć");
+        }
+        self.accounts.delete(u.id)?;
+        self.hang_up(|o| o.space == u.space);
+        let dir = self.data.join("spaces").join(&u.space);
+        // Kończące się właśnie połączenia mogą jeszcze przez chwilę trzymać bazę.
+        for _ in 0..50 {
+            let mut g = self.spaces.lock().unwrap();
+            g.remove(&u.space);
+            if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                let _ = self.clean.send(());
+                return Ok(());
+            }
+            drop(g);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        bail!("konto usunięte, ale jego danych nie udało się skasować; pozostały w {}", dir.display())
+    }
+
+    fn find_key(&self, id: Option<[u8; 16]>) -> Result<Option<([u8; 32], Who)>> {
+        let Some(id) = id else {
+            return Ok(Some((self.key, Who { user: self.accounts.owner()?, device: None })));
+        };
+        Ok(self.accounts.device(&id)?.map(|(key, u)| (key, Who { user: Some(u), device: Some(id) })))
+    }
+
+    /// Nowe urządzenie: sprawdza hasło i wydaje klucz.
+    fn login(&self, mut c: Conn, channel: Vec<u8>) -> Result<()> {
+        let r = (|| {
+            let (proto, email, device) = c.login_start()?;
+            if proto > PROTO {
+                bail!("ten klient jest nowszy niż serwer; zaktualizuj najpierw serwer");
+            }
+            let (mut other, mut sent) = (None, false);
+            let ok = self.tries.guard(&email, || {
+                let (salt, iterations, hash, user) = self.accounts.secrets(&email)?;
+                c.msg(&LoginReply::Salt { salt, iterations })?;
+                c.flush()?;
+                let good = c.check_login(&channel, &hash, || {
+                    sent = true;
+                    self.accounts.add_device(user.context("nieznane konto")?.id, &device)
+                });
+                match good {
+                    Ok(()) => Ok(Some(())),
+                    Err(e) if sent || e.downcast_ref::<std::io::Error>().is_some() => {
+                        other = Some(e);
+                        Ok(Some(()))
+                    }
+                    Err(_) => Ok(None),
+                }
+            })?;
+            match (ok, other) {
+                (_, Some(e)) => Err(e),
+                (None, _) => bail!("nieprawidłowy e-mail lub hasło"),
+                _ => Ok(()),
+            }
+        })();
+        if let Err(e) = &r {
+            let _ = c.finish(&LoginReply::Refused(format!("{e:#}")));
+        }
+        r
+    }
+
     fn serve(&self, s: TcpStream) -> Result<()> {
-        let (mut c, hello) = Conn::server(s, &self.key, |r| self.greet(r))?;
+        let (mut c, hello) = match Conn::server(s, |id| self.find_key(id), |w, r| self.greet(w, r))? {
+            Accepted::Session(c, hello) => (c, hello),
+            Accepted::Login(c, channel) => return self.login(c, channel),
+        };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Relaxed);
-        self.online.lock().unwrap().insert(id, (hello.at.path.clone(), hello.device.clone()));
-        let r = self.session(&mut c, hello);
+        let space = hello.who.user.as_ref().map_or(String::new(), |u| u.space.clone());
+        let o = Online { space, path: hello.at.path.clone(), name: hello.device.clone(), device: hello.who.device, socket: c.socket()? };
+        self.online.lock().unwrap().insert(id, o);
+        let r = match hello.who.device {
+            // Odłączone w chwili, gdy się łączyło: nie zdążyło trafić na listę do zerwania.
+            Some(d) if self.accounts.device(&d)?.is_none() => Err(anyhow!("to urządzenie zostało odłączone")),
+            Some(d) => self.accounts.seen(&d).and_then(|_| self.session(&mut c, hello)),
+            None => self.session(&mut c, hello),
+        };
         self.online.lock().unwrap().remove(&id);
         if let Err(e) = &r {
             if e.downcast_ref::<std::io::Error>().is_none() {
@@ -191,7 +398,7 @@ impl Shared {
         r
     }
 
-    fn greet(&self, r: Req) -> Result<(Resp, Session)> {
+    fn greet(&self, who: Who, r: Req) -> Result<(Resp, Session)> {
         let Req::Hello { proto, folder, device, since } = r else { bail!("oczekiwano Hello") };
         if proto < MIN_PROTO {
             bail!("ten klient jest za stary dla serwera; zaktualizuj Broccolino na tym urządzeniu");
@@ -202,53 +409,67 @@ impl Shared {
         if folder.is_empty() || folder.len() > 5000 {
             bail!("nieprawidłowy folder na serwerze");
         }
-        let (at, rev) = self.meta.mount(&folder)?;
-        Ok((Resp::Hello { folder_id: at.id, rev: rev.saturating_sub(at.offset) }, Session { at, device, since }))
+        let space = self.space(who.user.as_ref().map_or("", |u| &u.space))?;
+        let (at, rev) = space.meta.mount(&folder)?;
+        Ok((Resp::Hello { folder_id: at.id, rev: rev.saturating_sub(at.offset) }, Session { space, who, at, device, since }))
     }
 
     fn session(&self, c: &mut Conn, s: Session) -> Result<()> {
         if let Some(since) = s.since {
-            self.send_changes(c, self.changes(&s.at, since)?)?;
+            self.send_changes(c, self.changes(&s, since)?)?;
             c.flush()?;
         }
         c.set_read_timeout(Duration::from_secs(600))?;
         loop {
             let m = match c.frame()? {
                 Frame::Chunk(p) => {
+                    let h = p.hash;
                     self.receive(p)?;
+                    s.space.with_known(|k| k.insert(h))?;
                     continue;
                 }
                 Frame::Msg(b) => postcard::from_bytes::<Req>(&b)?,
             };
             match m {
                 Req::Have(h) => {
-                    self.store.touch(&h);
-                    c.msg(&Resp::Have(h.iter().map(|h| self.store.has(h)).collect()))?
+                    let mine: Vec<bool> = s.space.with_known(|k| h.iter().map(|h| k.contains(h)).collect())?;
+                    self.store.touch(h.iter().zip(&mine).filter(|x| *x.1).map(|x| x.0));
+                    c.msg(&Resp::Have(h.iter().zip(mine).map(|(h, m)| m && self.store.has(h)).collect()))?
                 }
                 Req::Barrier => c.msg(&Resp::Done)?,
                 Req::Get(h) => {
+                    if !s.space.with_known(|k| h.iter().all(|h| k.contains(h)))? {
+                        bail!("tych danych nie ma na tym koncie");
+                    }
                     for h in &h {
                         c.chunk(&disk(self.store.get(h))?)?;
                     }
                 }
-                Req::Changes { since } => self.send_changes(c, self.changes(&s.at, since)?)?,
+                Req::Changes { since } => self.send_changes(c, self.changes(&s, since)?)?,
                 Req::Commit(ops) => {
                     c.msg(&self.client_commit(&s, ops)?)?;
                 }
                 Req::Watch { since } => return self.watch(c, &s, since),
                 Req::Versions(p) => {
-                    let items = self.seen_from(&s.at, self.meta.versions(&self.meta.resolve(&s.at.full(&p))?)?);
+                    let items = self.seen_from(&s.at, s.space.meta.versions(&s.space.meta.resolve(&s.at.full(&p))?)?);
                     c.msg(&Resp::Versions { items, keep_secs: self.keep.versions.as_secs() })?;
                 }
-                Req::Trash => c.msg(&Resp::Versions { items: self.seen_from(&s.at, self.meta.trash(&s.at.path)?), keep_secs: self.keep.deleted.as_secs() })?,
+                Req::Trash => c.msg(&Resp::Versions { items: self.seen_from(&s.at, s.space.meta.trash(&s.at.path)?), keep_secs: self.keep.deleted.as_secs() })?,
                 Req::Restore { path, rev } => {
-                    let n = self.restore(&s.device, &self.meta.resolve(&s.at.full(&path))?, rev)?;
+                    let n = self.restore(&s.space, &s.device, &s.space.meta.resolve(&s.at.full(&path))?, rev)?;
                     c.msg(&Resp::Count(n))?;
                 }
                 Req::EmptyTrash => {
-                    let n = self.meta.empty_trash(&s.at.path)?;
+                    let n = s.space.meta.empty_trash(&s.at.path)?;
                     let _ = self.clean.send(());
                     c.msg(&Resp::Count(n))?;
+                }
+                Req::Room => c.msg(&Resp::Room { used: s.space.meta.used()?, limit: self.limit(&s)? })?,
+                Req::Forget => {
+                    if let (Some(u), Some(d)) = (&s.who.user, &s.who.device) {
+                        self.accounts.remove_device(u.id, d)?;
+                    }
+                    c.msg(&Resp::Done)?
                 }
                 Req::Hello { .. } => bail!("powtórzone Hello"),
             }
@@ -257,13 +478,21 @@ impl Shared {
     }
 
     /// Zmiany w folderze klienta, ze ścieżkami i rewizjami po jego stronie.
-    fn changes(&self, m: &Mount, since: u64) -> Result<(Vec<Change>, bool)> {
-        let (mut items, more) = self.meta.changes(m, since.saturating_add(m.offset))?;
+    fn changes(&self, s: &Session, since: u64) -> Result<(Vec<Change>, bool)> {
+        let m = &s.at;
+        let (mut items, more) = s.space.meta.changes(m, since.saturating_add(m.offset))?;
         for i in &mut items {
             i.path = m.relative(&i.path);
             i.rev -= m.offset;
         }
         Ok((items, more))
+    }
+
+    /// Aktualny limit miejsca; administrator mógł go zmienić w trakcie połączenia. Klucz serwera
+    /// znają też starsze klienty, które nie rozumieją odmowy, ale to konto właściciela, bez limitu.
+    fn limit(&self, s: &Session) -> Result<Option<u64>> {
+        let Some(u) = s.who.user.as_ref().filter(|_| s.who.device.is_some()) else { return Ok(None) };
+        Ok(self.accounts.get(u.id)?.context("to konto już nie istnieje")?.limit())
     }
 
     fn client_commit(&self, s: &Session, mut ops: Vec<Op>) -> Result<Resp> {
@@ -275,7 +504,7 @@ impl Shared {
             op.path = m.full(&op.path);
             op.base = if op.base == 0 { 0 } else { op.base.saturating_add(m.offset) };
         }
-        let mut r = self.commit(m, &s.device, &ops)?;
+        let mut r = self.commit(&s.space, m, &s.device, &ops, self.limit(s)?)?;
         if let Resp::Committed { before, after, results } = &mut r {
             *before = before.saturating_sub(m.offset);
             *after = after.saturating_sub(m.offset);
@@ -318,12 +547,12 @@ impl Shared {
     }
 
     /// Przywrócenie to zwykła zmiana: trafia do historii i na wszystkie urządzenia.
-    fn restore(&self, device: &str, path: &str, rev: Option<u64>) -> Result<u64> {
-        let ops = self.meta.restore_ops(path, rev)?;
+    fn restore(&self, space: &Space, device: &str, path: &str, rev: Option<u64>) -> Result<u64> {
+        let ops = space.meta.restore_ops(path, rev)?;
         if ops.is_empty() {
             return Ok(0);
         }
-        match self.commit(&Mount::default(), device, &ops)? {
+        match self.commit(space, &Mount::default(), device, &ops, None)? {
             Resp::Committed { results, .. } => {
                 let done = |(o, r): &(&Op, &OpResult)| matches!(r, OpResult::Accepted(_)) && o.content.as_ref().unwrap().kind == Kind::File;
                 if results.iter().all(|r| *r == OpResult::Conflict) {
@@ -335,10 +564,13 @@ impl Shared {
         }
     }
 
-    fn commit(&self, m: &Mount, device: &str, ops: &[Op]) -> Result<Resp> {
+    fn commit(&self, space: &Space, m: &Mount, device: &str, ops: &[Op], limit: Option<u64>) -> Result<Resp> {
         // Od tej chwili czyszczenie nie ruszy bloków, na które wskażą nowe metadane.
         let contents = || ops.iter().filter_map(|o| o.content.as_ref());
         self.store.touch(contents().flat_map(|c| &c.chunks).map(|c| &c.hash));
+        if !space.with_known(|k| contents().flat_map(|c| &c.chunks).all(|c| k.contains(&c.hash)))? {
+            return Ok(Resp::Missing);
+        }
         for op in ops {
             let Some(ct) = &op.content else { continue };
             let mut size = 0;
@@ -356,7 +588,7 @@ impl Shared {
         }
         // Najpierw dane na dysk, dopiero potem metadane, które na nie wskazują.
         disk(self.store.sync())?;
-        let r = self.meta.commit(m, device, ops)?;
+        let r = space.meta.commit_within(m, device, ops, limit)?;
         if r.after > r.before {
             let _g = self.news.lock().unwrap();
             self.changed.notify_all();
@@ -369,14 +601,14 @@ impl Shared {
     fn watch(&self, c: &mut Conn, s: &Session, since: u64) -> Result<()> {
         let m = &s.at;
         let seen = |rev: u64| Resp::Rev(rev.saturating_sub(m.offset));
-        let mut last = self.meta.last(&m.path)?.max(since.saturating_add(m.offset));
+        let mut last = s.space.meta.last(&m.path)?.max(since.saturating_add(m.offset));
         c.msg(&seen(last))?;
         c.flush()?;
         loop {
             let (start, wait) = (Instant::now(), Duration::from_secs(30));
             let mut g = self.news.lock().unwrap();
             let rev = loop {
-                let rev = self.meta.last(&m.path)?.max(last);
+                let rev = s.space.meta.last(&m.path)?.max(last);
                 let left = wait.saturating_sub(start.elapsed());
                 if rev > last || left.is_zero() {
                     break rev;
@@ -384,8 +616,8 @@ impl Shared {
                 g = self.changed.wait_timeout(g, left).unwrap().0;
             };
             drop(g);
-            let page = if rev > last && self.meta.foreign(&m.path, last, &s.device)? {
-                Some(self.changes(m, last - m.offset)?).filter(|p| !p.1)
+            let page = if rev > last && s.space.meta.foreign(&m.path, last, &s.device)? {
+                Some(self.changes(s, last - m.offset)?).filter(|p| !p.1)
             } else {
                 None
             };

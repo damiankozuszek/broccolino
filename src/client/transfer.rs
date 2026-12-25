@@ -1,5 +1,5 @@
 //! Pula połączeń oraz równoległe wysyłanie i pobieranie bloków.
-use super::Config;
+use super::{AccessKey, Config};
 use crate::chunk::{self, Piece};
 use crate::net::{Conn, Frame};
 use crate::proto::*;
@@ -32,8 +32,8 @@ pub fn read_page(c: &mut Conn, r: Resp) -> Result<Page> {
     Ok(Page { items, more, inline })
 }
 
-fn open(cfg: &Config) -> Result<TcpStream> {
-    let addrs = cfg.server.to_socket_addrs().with_context(|| format!("nieznany adres {}", cfg.server))?;
+fn open(server: &str) -> Result<TcpStream> {
+    let addrs = server.to_socket_addrs().with_context(|| format!("nieznany adres {server}"))?;
     let mut err = None;
     for a in addrs {
         match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
@@ -41,13 +41,25 @@ fn open(cfg: &Config) -> Result<TcpStream> {
             Err(e) => err = Some(e),
         }
     }
-    Err(err.context("adres nie wskazuje żadnego hosta")?).with_context(|| format!("brak połączenia z {}", cfg.server))
+    Err(err.context("adres nie wskazuje żadnego hosta")?).with_context(|| format!("brak połączenia z {server}"))
+}
+
+/// Loguje to urządzenie do konta i zwraca jego własny klucz. Hasło nie jest nigdzie zapisywane.
+pub fn login(server: &str, email: &str, password: &str, device: &str) -> Result<AccessKey> {
+    Conn::login(open(server)?, email, password, device)
+}
+
+/// Mówi serwerowi, że to urządzenie odłącza się na stałe. Bez połączenia zostanie na liście w panelu.
+pub fn forget(cfg: &Config) {
+    if cfg.key.id.is_some() {
+        let _ = connect(cfg, None).and_then(|(mut c, _, _)| c.call(&Req::Forget));
+    }
 }
 
 /// Z `since` prosi od razu o zmiany; odpowiedź trzeba potem odczytać jako pierwszą.
 pub fn connect(cfg: &Config, since: Option<u64>) -> Result<(Conn, [u8; 16], u64)> {
     let hello = Req::Hello { proto: PROTO, folder: cfg.remote.clone(), device: cfg.device.clone(), since };
-    let (c, Resp::Hello { folder_id, rev }) = Conn::client(|| open(cfg), &cfg.key, &hello)? else {
+    let (c, Resp::Hello { folder_id, rev }) = Conn::client(|| open(&cfg.server), &cfg.key, &hello)? else {
         bail!("nieoczekiwana odpowiedź")
     };
     c.set_read_timeout(TIMEOUT)?;

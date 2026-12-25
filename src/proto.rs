@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// obsługuje klientów od `MIN_PROTO`, więc nowe warianty `Req` i `Resp` dopisuj wyłącznie
 /// na końcu, a istniejących nie zmieniaj. Klient nie może dostać wariantu, którego nie zna.
 /// Gdy zgodności nie da się zachować, podnieś też `MIN_PROTO`.
-pub const PROTO: u32 = 4;
+pub const PROTO: u32 = 5;
 pub const MIN_PROTO: u32 = 3;
 
 /// Pliki do tego rozmiaru podróżują razem z listą zmian lub commitem, bez osobnej rundy.
@@ -60,6 +60,8 @@ pub struct Op {
 pub enum OpResult {
     Accepted(u64),
     Conflict,
+    /// Na koncie nie ma już miejsca. Dostają to tylko urządzenia połączone przez logowanie.
+    Full,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -83,6 +85,10 @@ pub enum Req {
     /// Przywraca wskazaną wersję albo, bez `rev`, wszystko z kosza pod tą ścieżką.
     Restore { path: String, rev: Option<u64> },
     EmptyTrash,
+    /// Ile miejsca zajmuje to konto i ile mu przydzielono?
+    Room,
+    /// To urządzenie odłącza się od konta na stałe.
+    Forget,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,6 +105,23 @@ pub enum Resp {
     Versions { items: Vec<Version>, keep_secs: u64 },
     Count(u64),
     Err(String),
+    Room { used: u64, limit: Option<u64> },
+}
+
+/// Logowanie nowego urządzenia hasłem. Samo hasło nie opuszcza urządzenia: obie strony
+/// dowodzą tylko, że znają jego skrót, a dowód jest ważny w tym jednym połączeniu.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Login {
+    Start { proto: u32, email: String, device: String },
+    Proof([u8; 32]),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum LoginReply {
+    Salt { salt: [u8; 16], iterations: u32 },
+    /// Klucz urządzenia. `proof` potwierdza, że to prawdziwy serwer, a nie ktoś po drodze.
+    Welcome { id: [u8; 16], key: [u8; 32], proof: [u8; 32] },
+    Refused(String),
 }
 
 /// Zapisana wersja pliku.

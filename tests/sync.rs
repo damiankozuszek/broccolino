@@ -39,7 +39,7 @@ impl Env {
     fn client_at(&self, n: &str, remote: &str) -> (Client, PathBuf) {
         let root = self.root(n);
         fs::create_dir_all(&root).unwrap();
-        let cfg = Config { server: self.addr.clone(), remote: remote.into(), device: n.into(), key: self.key };
+        let cfg = Config { server: self.addr.clone(), remote: remote.into(), device: n.into(), key: self.key.into() };
         init(&root, &cfg).unwrap();
         (Client::open(&root).unwrap(), root)
     }
@@ -254,7 +254,7 @@ fn rejects_wrong_key_and_replaced_server() {
     fs::write(ra.join("ważne"), "dane").unwrap();
     a.sync().unwrap();
     drop(a);
-    let bad = Config { server: e.addr.clone(), remote: "test".into(), device: "z".into(), key: [7; 32] };
+    let bad = Config { server: e.addr.clone(), remote: "test".into(), device: "z".into(), key: [7; 32].into() };
     assert!(format!("{:#}", init(&e.root("z"), &bad).unwrap_err()).contains("klucz"));
     // Milczący serwer to nie zły klucz.
     let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -658,7 +658,7 @@ fn folders_of_one_tree() {
     assert_eq!(fs::read(rw.join("duży")).unwrap(), big);
 
     // Połączenie z folderem o innej wielkości liter albo z plikiem jest odrzucane od razu.
-    let cfg = |p: &str| Config { server: e.addr.clone(), remote: p.into(), device: "z".into(), key: e.key };
+    let cfg = |p: &str| Config { server: e.addr.clone(), remote: p.into(), device: "z".into(), key: e.key.into() };
     for p in ["dom", "Biuro/duży", "../x", "a//b"] {
         assert!(init(&e.root("z"), &cfg(p)).is_err(), "{p}");
     }

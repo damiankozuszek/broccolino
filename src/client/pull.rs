@@ -480,6 +480,9 @@ impl Client {
             }
             let items: Vec<(String, &Content)> = v.iter().map(|(n, c)| (n.clone(), c.content.as_ref().unwrap())).collect();
             cl.create(&d, &items)?;
+            for (n, _) in v.iter().filter(|x| pins.get(&x.1.path) == Some(&false)) {
+                cl.set_pin(&d.join(n), Some(false))?;
+            }
             #[cfg(windows)]
             {
                 let ids = util::dir_ids(&d);

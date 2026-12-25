@@ -7,7 +7,7 @@ pub fn is_online_only(_: &Metadata) -> bool {
     false
 }
 
-pub fn wish(_: &Metadata) -> Option<bool> {
+pub fn wish(_: &Metadata, _: bool) -> Option<bool> {
     None
 }
 
@@ -56,6 +56,12 @@ impl Cloud {
         match *self {}
     }
     pub fn filling(&self) -> usize {
+        match *self {}
+    }
+    pub fn counter(&self) -> Box<dyn Fn() -> usize + Send + Sync> {
+        match *self {}
+    }
+    pub fn keep_all(&self, _: bool) {
         match *self {}
     }
 }

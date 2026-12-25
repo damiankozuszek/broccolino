@@ -1,5 +1,6 @@
 //! Szyfrowany kanał TCP (Noise z kluczem współdzielonym) i ramkowanie.
-use crate::proto::{Packed, Req, Resp};
+use crate::accounts;
+use crate::proto::{Login, LoginReply, Packed, Req, Resp, PROTO};
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{BufReader, Read, Write};
@@ -13,6 +14,16 @@ const PATTERNS: [&str; 2] = ["Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s", "Noise_NNp
 const CHACHA: u8 = 0;
 const AES: u8 = 1;
 const REFUSED: u8 = 255;
+/// Serwer nie zna klucza tego urządzenia.
+const UNKNOWN: u8 = 254;
+/// Dodane do pierwszego bajtu: dalej idzie 16-bajtowy identyfikator klucza urządzenia.
+const WITH_ID: u8 = 16;
+/// Pierwszy bajt logowania hasłem: kanał szyfrowany, ale jeszcze bez uwierzytelnienia.
+const LOGIN: u8 = 32;
+const LOGIN_PATTERN: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
+const LOGIN_FRAME: usize = 4096;
+const TO_SERVER: &str = "broccolino klient";
+const TO_CLIENT: &str = "broccolino serwer";
 /// Serwer odmówił AES, więc kolejne połączenia od razu używają ChaCha20.
 static NO_AES: AtomicBool = AtomicBool::new(false);
 
@@ -23,6 +34,33 @@ fn fast_aes() -> bool {
     return std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull");
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     return false;
+}
+
+/// Klucz, którym łączy się urządzenie: własny (z identyfikatorem) albo klucz serwera z key.txt.
+#[derive(Clone, Copy)]
+pub struct AccessKey {
+    pub id: Option<[u8; 16]>,
+    pub secret: [u8; 32],
+}
+
+impl From<[u8; 32]> for AccessKey {
+    fn from(secret: [u8; 32]) -> AccessKey {
+        AccessKey { id: None, secret }
+    }
+}
+
+impl AccessKey {
+    pub fn to_bytes(self) -> Vec<u8> {
+        [self.id.as_ref().map_or(&[][..], |i| i), &self.secret].concat()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<AccessKey> {
+        match b.len() {
+            32 => Some(<[u8; 32]>::try_from(b).unwrap().into()),
+            48 => Some(AccessKey { id: b[..16].try_into().ok(), secret: b[16..].try_into().ok()? }),
+            _ => None,
+        }
+    }
 }
 
 fn noise(cipher: u8, key: &[u8; 32], initiator: bool) -> Result<snow::HandshakeState> {
@@ -61,6 +99,7 @@ pub struct Conn {
     enc: Vec<u8>,
     inb: Vec<u8>,
     pos: usize,
+    max_frame: usize,
     pub sent: u64,
     pub received: u64,
 }
@@ -70,20 +109,25 @@ pub enum Frame {
     Chunk(Packed),
 }
 
-fn hs_write(s: &mut TcpStream, first: u8, hs: &mut snow::HandshakeState, payload: &[u8]) -> Result<()> {
+fn hs_write(s: &mut TcpStream, first: &[u8], hs: &mut snow::HandshakeState, payload: &[u8]) -> Result<()> {
     let mut b = vec![0; payload.len() + 256];
     let n = hs.write_message(payload, &mut b)?;
-    let mut m = vec![first];
+    let mut m = first.to_vec();
     m.extend((n as u16).to_le_bytes());
     m.extend(&b[..n]);
     Ok(s.write_all(&m)?)
 }
 
-fn hs_read(s: &mut impl Read, hs: &mut snow::HandshakeState) -> Result<Vec<u8>> {
+fn hs_raw(s: &mut impl Read) -> Result<Vec<u8>> {
     let mut l = [0; 2];
     s.read_exact(&mut l)?;
     let mut m = vec![0; u16::from_le_bytes(l) as usize];
     s.read_exact(&mut m)?;
+    Ok(m)
+}
+
+fn hs_read(s: &mut impl Read, hs: &mut snow::HandshakeState) -> Result<Vec<u8>> {
+    let m = hs_raw(s)?;
     let mut out = vec![0; m.len()];
     let n = hs.read_message(&m, &mut out).context("odrzucone uwierzytelnienie (zły klucz?)")?;
     out.truncate(n);
@@ -108,18 +152,31 @@ fn explain(e: anyhow::Error) -> anyhow::Error {
     e.context(what)
 }
 
+/// Kto się połączył z serwerem.
+pub enum Accepted<T> {
+    Session(Conn, T),
+    /// Nowe urządzenie, które dopiero poda e-mail i hasło; z odciskiem kanału.
+    Login(Conn, Vec<u8>),
+}
+
 impl Conn {
     /// Łączy się i w tej samej rundzie przekazuje `hello`; zwraca odpowiedź serwera.
-    pub fn client(connect: impl Fn() -> Result<TcpStream>, key: &[u8; 32], hello: &Req) -> Result<(Conn, Resp)> {
+    pub fn client(connect: impl Fn() -> Result<TcpStream>, key: &AccessKey, hello: &Req) -> Result<(Conn, Resp)> {
         let hello = postcard::to_stdvec(hello)?;
         loop {
             let cipher = if fast_aes() && !NO_AES.load(Relaxed) { AES } else { CHACHA };
             let mut s = connect()?;
             prepare(&s)?;
-            let mut hs = noise(cipher, key, true)?;
-            hs_write(&mut s, cipher, &mut hs, &hello).map_err(explain)?;
+            let mut hs = noise(cipher, &key.secret, true)?;
+            let mut first = vec![cipher | if key.id.is_some() { WITH_ID } else { 0 }];
+            first.extend(key.id.iter().flatten());
+            hs_write(&mut s, &first, &mut hs, &hello).map_err(explain)?;
             let mut rd = BufReader::with_capacity(FLUSH, s.try_clone()?);
-            if read_u8(&mut rd).map_err(explain)? == REFUSED {
+            let first = read_u8(&mut rd).map_err(explain)?;
+            if first == UNKNOWN {
+                bail!("serwer nie zna już tego urządzenia (odłączone w panelu albo konto zablokowane); pliki na nim zostają. Aby połączyć je ponownie, zaloguj się od nowa");
+            }
+            if first == REFUSED {
                 if cipher == CHACHA {
                     bail!("serwer odrzucił połączenie");
                 }
@@ -131,16 +188,86 @@ impl Conn {
         }
     }
 
-    /// `greet` dostaje powitanie uwierzytelnionego klienta i układa odpowiedź.
-    pub fn server<T>(s: TcpStream, key: &[u8; 32], greet: impl FnOnce(Req) -> Result<(Resp, T)>) -> Result<(Conn, T)> {
-        Self::accept(s, key, fast_aes(), greet)
+    /// Loguje nowe urządzenie i zwraca jego klucz.
+    pub fn login(mut s: TcpStream, email: &str, password: &str, device: &str) -> Result<AccessKey> {
+        prepare(&s)?;
+        let mut hs = snow::Builder::new(LOGIN_PATTERN.parse()?).build_initiator()?;
+        hs_write(&mut s, &[LOGIN], &mut hs, &[])?;
+        let mut rd = BufReader::new(s.try_clone()?);
+        let old = "serwer nie obsługuje logowania; zaktualizuj najpierw serwer";
+        if read_u8(&mut rd).context(old)? != LOGIN {
+            bail!(old);
+        }
+        hs_read(&mut rd, &mut hs)?;
+        let channel = hs.get_handshake_hash().to_vec();
+        let mut c = Conn::new(s, rd, hs)?;
+        c.max_frame = LOGIN_FRAME;
+        let mut ask = |m: Login| -> Result<LoginReply> {
+            c.msg(&m)?;
+            c.flush()?;
+            match c.recv()? {
+                LoginReply::Refused(e) => bail!("{e}"),
+                r => Ok(r),
+            }
+        };
+        let start = Login::Start { proto: PROTO, email: email.trim().into(), device: device.into() };
+        let LoginReply::Salt { salt, iterations } = ask(start)? else { bail!("nieoczekiwana odpowiedź") };
+        // Podstawiony serwer mógłby poprosić o skrót, który łatwo złamać.
+        if !(accounts::ITERATIONS..=20_000_000).contains(&iterations) {
+            bail!("serwer używa niebezpiecznych ustawień hasła");
+        }
+        let hash = accounts::stretch(password, &salt, iterations);
+        let LoginReply::Welcome { id, key, proof } = ask(Login::Proof(accounts::proof(&hash, TO_SERVER, &channel)))? else {
+            bail!("nieoczekiwana odpowiedź")
+        };
+        if blake3::Hash::from(proof) != blake3::Hash::from(accounts::proof(&hash, TO_CLIENT, &channel)) {
+            bail!("to nie jest prawdziwy serwer: nie zna Twojego hasła");
+        }
+        Ok(AccessKey { id: Some(id), secret: key })
     }
 
-    fn accept<T>(mut s: TcpStream, key: &[u8; 32], aes: bool, greet: impl FnOnce(Req) -> Result<(Resp, T)>) -> Result<(Conn, T)> {
+    /// Druga strona `login`. `hash` to skrót hasła, a `welcome` zakłada urządzenie.
+    pub fn check_login(&mut self, channel: &[u8], hash: &[u8; 32], welcome: impl FnOnce() -> Result<([u8; 16], [u8; 32])>) -> Result<()> {
+        let Login::Proof(p) = self.recv()? else { bail!("oczekiwano dowodu") };
+        if blake3::Hash::from(p) != blake3::Hash::from(accounts::proof(hash, TO_SERVER, channel)) {
+            bail!("nieprawidłowy e-mail lub hasło");
+        }
+        let (id, key) = welcome()?;
+        self.msg(&LoginReply::Welcome { id, key, proof: accounts::proof(hash, TO_CLIENT, channel) })?;
+        self.flush()
+    }
+
+    /// `key` znajduje klucz urządzenia o podanym identyfikatorze (bez niego: klucz serwera),
+    /// a `greet` dostaje powitanie uwierzytelnionego klienta i układa odpowiedź.
+    pub fn server<A, T>(s: TcpStream, key: impl FnOnce(Option<[u8; 16]>) -> Result<Option<([u8; 32], A)>>, greet: impl FnOnce(A, Req) -> Result<(Resp, T)>) -> Result<Accepted<T>> {
+        Self::accept(s, fast_aes(), key, greet)
+    }
+
+    fn accept<A, T>(mut s: TcpStream, aes: bool, key: impl FnOnce(Option<[u8; 16]>) -> Result<Option<([u8; 32], A)>>, greet: impl FnOnce(A, Req) -> Result<(Resp, T)>) -> Result<Accepted<T>> {
         prepare(&s)?;
         let mut rd = BufReader::with_capacity(FLUSH, s.try_clone()?);
-        let cipher = read_u8(&mut rd)?;
-        let mut hs = noise(cipher, key, false)?;
+        let first = read_u8(&mut rd)?;
+        if first == LOGIN {
+            let mut hs = snow::Builder::new(LOGIN_PATTERN.parse()?).build_responder()?;
+            hs_read(&mut rd, &mut hs)?;
+            hs_write(&mut s, &[LOGIN], &mut hs, &[])?;
+            let channel = hs.get_handshake_hash().to_vec();
+            let mut c = Conn::new(s, rd, hs)?;
+            c.max_frame = LOGIN_FRAME;
+            return Ok(Accepted::Login(c, channel));
+        }
+        let (cipher, mut id) = (first & !WITH_ID, None);
+        if first & WITH_ID != 0 {
+            let mut b = [0; 16];
+            rd.read_exact(&mut b)?;
+            id = Some(b);
+        }
+        let Some((key, who)) = key(id)? else {
+            hs_raw(&mut rd)?;
+            s.write_all(&[UNKNOWN])?;
+            bail!("nieznane albo odłączone urządzenie");
+        };
+        let mut hs = noise(cipher, &key, false)?;
         if cipher == AES && !aes {
             // Doczytaj komunikat: zamknięcie gniazda z danymi w buforze skasowałoby odpowiedź.
             hs_read(&mut rd, &mut hs)?;
@@ -148,13 +275,13 @@ impl Conn {
             bail!("ten serwer nie ma sprzętowego AES, klient połączy się ponownie z ChaCha20");
         }
         let hello = hs_read(&mut rd, &mut hs)?;
-        let r = postcard::from_bytes(&hello).map_err(Into::into).and_then(greet);
+        let r = postcard::from_bytes(&hello).map_err(Into::into).and_then(|r| greet(who, r));
         let reply = match &r {
             Ok((resp, _)) => postcard::to_stdvec(resp)?,
             Err(e) => postcard::to_stdvec(&Resp::Err(format!("{e:#}")))?,
         };
-        hs_write(&mut s, cipher, &mut hs, &reply)?;
-        Ok((Conn::new(s, rd, hs)?, r?.1))
+        hs_write(&mut s, &[cipher], &mut hs, &reply)?;
+        Ok(Accepted::Session(Conn::new(s, rd, hs)?, r?.1))
     }
 
     fn new(s: TcpStream, rd: BufReader<TcpStream>, hs: snow::HandshakeState) -> Result<Conn> {
@@ -167,6 +294,7 @@ impl Conn {
             enc: vec![0; 65535],
             inb: Vec::with_capacity(65535),
             pos: 0,
+            max_frame: MAX_FRAME,
             sent: 0,
             received: 0,
         })
@@ -174,7 +302,7 @@ impl Conn {
 
     /// Wysyła ostatni komunikat i kończy połączenie. Zamknięcie gniazda z nieodczytanymi
     /// danymi skasowałoby komunikat w drodze, więc najpierw przez chwilę je odbieramy.
-    pub fn finish(mut self, m: &Resp) -> Result<()> {
+    pub fn finish(mut self, m: &impl Serialize) -> Result<()> {
         self.msg(m)?;
         self.flush()?;
         self.wr.shutdown(std::net::Shutdown::Write)?;
@@ -186,7 +314,8 @@ impl Conn {
     }
 
     pub fn set_read_timeout(&self, d: Duration) -> Result<()> {
-        Ok(self.wr.set_read_timeout(Some(d))?)
+        // Na gnieździe, z którego czytamy: w Windows kopia gniazda ma własny limit czasu.
+        Ok(self.rd.get_ref().set_read_timeout(Some(d))?)
     }
 
     fn seal(&mut self) -> Result<()> {
@@ -274,7 +403,7 @@ impl Conn {
         let mut h = [0; 5];
         self.take(&mut h)?;
         let n = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
-        if n > MAX_FRAME {
+        if n > self.max_frame {
             bail!("zbyt duża ramka");
         }
         if h[4] == 0 {
@@ -295,6 +424,19 @@ impl Conn {
             raw_len: u32::from_le_bytes(c[33..].try_into().unwrap()),
             data,
         }))
+    }
+
+    /// Pierwszy komunikat logowania.
+    pub fn login_start(&mut self) -> Result<(u32, String, String)> {
+        match self.recv()? {
+            Login::Start { proto, email, device } => Ok((proto, email, device)),
+            _ => bail!("oczekiwano adresu e-mail"),
+        }
+    }
+
+    /// Kopia gniazda, którą można z innego wątku zerwać to połączenie.
+    pub fn socket(&self) -> Result<TcpStream> {
+        Ok(self.wr.try_clone()?)
     }
 
     fn recv<T: DeserializeOwned>(&mut self) -> Result<T> {
@@ -326,8 +468,8 @@ mod tests {
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
             for s in l.incoming() {
-                let greet = |r| Ok((Resp::Rev(matches!(r, Req::Barrier) as u64), ()));
-                if let Ok((mut c, _)) = Conn::accept(s.unwrap(), &[1; 32], false, greet) {
+                let greet = |_: (), r| Ok((Resp::Rev(matches!(r, Req::Barrier) as u64), ()));
+                if let Ok(Accepted::Session(mut c, _)) = Conn::accept(s.unwrap(), false, |_| Ok(Some(([1; 32], ()))), greet) {
                     let Ok(Frame::Chunk(p)) = c.frame() else { panic!() };
                     c.chunk(&p).unwrap();
                     c.flush().unwrap();
@@ -335,12 +477,29 @@ mod tests {
             }
         });
         let connect = || Ok(TcpStream::connect(addr)?);
-        let (mut c, r) = Conn::client(connect, &[1; 32], &Req::Barrier).unwrap();
+        let (mut c, r) = Conn::client(connect, &[1; 32].into(), &Req::Barrier).unwrap();
         assert!(matches!(r, Resp::Rev(1)));
         let p = Packed { hash: [3; 32], zstd: false, raw_len: 200_000, data: vec![5; 200_000] };
         c.chunk(&p).unwrap();
         c.flush().unwrap();
         assert!(matches!(c.frame().unwrap(), Frame::Chunk(q) if q.data == p.data));
-        assert!(Conn::client(connect, &[2; 32], &Req::Barrier).is_err(), "zły klucz");
+        assert!(Conn::client(connect, &[2; 32].into(), &Req::Barrier).is_err(), "zły klucz");
+    }
+
+    /// Limit czasu musi działać na gnieździe, z którego czytamy, a nie na jego kopii.
+    #[test]
+    fn read_timeout_applies() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let hello = Req::Hello { proto: PROTO, folder: String::new(), device: String::new(), since: None };
+        let server = std::thread::spawn(move || {
+            let s = l.accept().unwrap().0;
+            Conn::server(s, |_| Ok(Some(([1; 32], ()))), |_, _| Ok((Resp::Done, ()))).unwrap()
+        });
+        let (mut c, _) = Conn::client(|| Ok(TcpStream::connect(addr)?), &[1; 32].into(), &hello).unwrap();
+        let _server = server.join().unwrap();
+        c.set_read_timeout(Duration::from_millis(200)).unwrap();
+        let t = std::time::Instant::now();
+        assert!(c.frame().is_err() && t.elapsed() < Duration::from_secs(5));
     }
 }

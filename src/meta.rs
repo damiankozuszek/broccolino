@@ -16,6 +16,9 @@ struct Inner {
     /// Ostatnia rewizja wewnątrz folderów, z którymi łączyły się urządzenia. Zmienia się razem
     /// z bazą, pod tą samą blokadą, więc klient nigdy nie przeoczy cudzej zmiany.
     last: HashMap<String, u64>,
+    /// Rozmiar bieżących plików i rozmiar kosza, jeśli są już policzone.
+    live: Option<u64>,
+    trash: Option<u64>,
 }
 
 /// Folder na serwerze, z którym łączy się urządzenie; pusta ścieżka to całe drzewo.
@@ -193,6 +196,25 @@ impl Inner {
         self.last.insert(dir.into(), r);
         Ok(r)
     }
+
+    /// Zajęte miejsce: bieżące pliki i kosz, bez poprzednich wersji.
+    fn used(&mut self) -> Result<u64> {
+        fn sum(c: &Connection, q: &str) -> Result<u64> {
+            let (mut q, mut n) = (c.prepare_cached(q)?, 0);
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                n += postcard::from_bytes::<Content>(r.get_ref(0)?.as_blob()?)?.size;
+            }
+            Ok(n)
+        }
+        if self.live.is_none() {
+            self.live = Some(sum(&self.c, "SELECT content FROM entries WHERE content IS NOT NULL")?);
+        }
+        if self.trash.is_none() {
+            self.trash = Some(sum(&self.c, &format!("SELECT content FROM history h INDEXED BY history_trash WHERE {IN_TRASH}"))?);
+        }
+        Ok(self.live.unwrap() + self.trash.unwrap())
+    }
 }
 
 /// Usunięcie folderu, z którym łączy się urządzenie, nie może skasować na nim plików.
@@ -242,7 +264,7 @@ impl Meta {
                 c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             }
         }
-        Ok(Meta { db: Mutex::new(Inner { c, last: HashMap::new() }), file: p.into() })
+        Ok(Meta { db: Mutex::new(Inner { c, last: HashMap::new(), live: None, trash: None }), file: p.into() })
     }
 
     /// Folder, z którym chce się połączyć urządzenie, i jego ostatnia rewizja. `/` to całe
@@ -314,6 +336,11 @@ impl Meta {
     ///
     /// Ścieżki są pełne, a `before` i `after` to ostatnie rewizje wewnątrz `m`.
     pub fn commit(&self, m: &Mount, device: &str, ops: &[Op]) -> Result<Committed> {
+        self.commit_within(m, device, ops, None)
+    }
+
+    /// Jak `commit`, ale plik, na który zabrakłoby miejsca, dostaje `Full`.
+    pub fn commit_within(&self, m: &Mount, device: &str, ops: &[Op], limit: Option<u64>) -> Result<Committed> {
         for op in ops {
             if !valid_path(&op.path) {
                 bail!("niedozwolona ścieżka: {:?}", op.path);
@@ -321,7 +348,9 @@ impl Meta {
         }
         let mut g = self.db.lock().unwrap();
         let before = g.last(&m.path, m.born)?;
-        let Inner { c, last } = &mut *g;
+        let mut room = limit.map(|l| anyhow::Ok(l.saturating_sub(g.used()?))).transpose()?;
+        let Inner { c, last, live, trash } = &mut *g;
+        let (mut added, mut taken, mut trash_changed) = (0, 0, false);
         let tx = c.transaction()?;
         check_mount(&tx, m)?;
         let now = chrono::Utc::now().timestamp();
@@ -382,6 +411,20 @@ impl Meta {
                     results.push(OpResult::Conflict);
                     continue;
                 }
+                let new = op.content.as_ref().map_or(0, |c| c.size);
+                let old = cur.as_ref().map_or(0, |c| c.size);
+                // Przeniesienie nie zajmuje miejsca, a usunięty plik nadal je zajmuje w koszu.
+                let moving = cur.is_none() && op.content.as_ref().is_some_and(|c| removed.get(&c.chunks).is_some_and(|v| !v.is_empty()));
+                if let Some(room) = room.as_mut().filter(|_| op.content.is_some() && !is_dir && !moving) {
+                    if new > *room + old {
+                        results.push(OpResult::Full);
+                        continue;
+                    }
+                    *room = *room + old - new;
+                }
+                added += new;
+                taken += old;
+                trash_changed |= cur_rev > 0 && (cur.is_none() || op.content.is_none() || is_dir);
                 if !is_dir {
                     dirs.remove(op.path.as_str());
                 }
@@ -407,6 +450,10 @@ impl Meta {
             tx.execute("UPDATE kv SET v=? WHERE k='rev'", [rev])?;
         }
         tx.commit()?;
+        *live = live.map(|n| n + added - taken);
+        if trash_changed {
+            *trash = None;
+        }
         for (dir, r) in last.iter_mut() {
             let (a, b) = inside(dir);
             let hit = |(o, x): (&Op, &OpResult)| match x {
@@ -448,10 +495,7 @@ impl Meta {
     pub fn trash(&self, dir: &str) -> Result<Vec<Version>> {
         let c = &self.db.lock().unwrap().c;
         let mut q = c.prepare_cached(&format!(
-            "{VERSION} h INDEXED BY history_trash WHERE how=2 AND path>=?1 AND path<?2 AND {IS_FILE} AND NOT EXISTS(
-                SELECT 1 FROM entries WHERE path=h.path AND {IS_FILE})
-             AND rev=(SELECT MAX(rev) FROM history INDEXED BY history_trash WHERE path=h.path AND how=2 AND {IS_FILE})
-             ORDER BY path"
+            "{VERSION} h INDEXED BY history_trash WHERE {IN_TRASH} AND path>=?1 AND path<?2 ORDER BY path"
         ))?;
         let rows: Vec<(Version, u64)> = collect(q.query(<[String; 2]>::from(inside(dir)))?)?;
         Ok(rows.into_iter().map(|r| r.0).collect())
@@ -548,6 +592,7 @@ impl Meta {
             }
         }
         tx.commit()?;
+        g.trash = None;
         Ok(paths.len() as u64)
     }
 
@@ -669,10 +714,17 @@ impl Meta {
         Ok(out)
     }
 
+    /// Zajęte miejsce: bieżące pliki i kosz, bez poprzednich wersji.
+    pub fn used(&self) -> Result<u64> {
+        self.db.lock().unwrap().used()
+    }
+
     /// Zapomina wersje, których czas przechowywania minął. Zwraca ich liczbę.
     pub fn prune(&self, now: i64, keep_deleted: u64, keep_versions: u64) -> Result<usize> {
         let (d, v) = (now - keep_deleted as i64, now - keep_versions as i64);
-        let c = &self.db.lock().unwrap().c;
+        let mut g = self.db.lock().unwrap();
+        g.trash = None;
+        let c = &g.c;
         let n = c.execute(
             "DELETE FROM history WHERE (how=2 AND until<=?1) OR (how IN (1,3) AND until<=?2)",
             params![d, v],
@@ -748,6 +800,10 @@ fn old_library(g: &mut Inner, name: &str) -> Result<Mount> {
 
 /// Zapisany wpis jest plikiem: `Content` zaczyna się od `kind`. NULL (usunięcie) też nie spełnia warunku.
 const IS_FILE: &str = "substr(content, 1, 1)=x'00'";
+/// Ostatnia wersja usuniętego pliku (`h` to wiersz historii), którego nikt nie utworzył od nowa.
+const IN_TRASH: &str = "how=2 AND substr(content, 1, 1)=x'00' AND NOT EXISTS(
+        SELECT 1 FROM entries WHERE path=h.path AND substr(content, 1, 1)=x'00')
+    AND rev=(SELECT MAX(rev) FROM history INDEXED BY history_trash WHERE path=h.path AND how=2 AND substr(content, 1, 1)=x'00')";
 const VERSION: &str = "SELECT path, rev, content, time, device, until, src FROM history";
 
 fn collect(mut rows: rusqlite::Rows) -> Result<Vec<(Version, u64)>> {
@@ -805,6 +861,31 @@ mod tests {
         for bad in ["../x", "a\\b", "/x", "", "a//b", ".broccolino/x", ".Broccolino"] {
             assert!(m.commit(&all, "t", &[Op { path: bad.into(), base: 0, content: dir() }]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn quota_counts_files_and_trash() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Meta::open(&d.path().join("m.db")).unwrap();
+        let all = Mount::default();
+        let big = |n: u8, size| Some(Content { kind: Kind::File, size, mtime: 0, chunks: vec![ChunkRef { hash: [n; 32], len: size as u32 }] });
+        let c = |ops: &[(&str, u64, Option<Content>)]| {
+            let ops: Vec<Op> = ops.iter().map(|o| Op { path: o.0.into(), base: o.1, content: o.2.clone() }).collect();
+            m.commit_within(&all, "t", &ops, Some(100)).unwrap().results
+        };
+        assert_eq!(c(&[("a", 0, big(1, 60)), ("b", 0, big(2, 50)), ("c", 0, big(3, 40))]), [Accepted(1), Full, Accepted(2)]);
+        assert_eq!((m.used().unwrap(), c(&[("d", 0, big(4, 1))])[0], c(&[("d", 0, big(4, 0))])[0]), (100, Full, Accepted(3)));
+        assert_eq!(c(&[("a", 1, None), ("x", 0, big(1, 60))]), [Accepted(4), Accepted(5)], "przeniesienie mieści się zawsze");
+        assert_eq!(m.used().unwrap(), 100);
+        assert_eq!(c(&[("x", 5, big(5, 61))])[0], Full);
+        assert_eq!(c(&[("x", 5, big(5, 20))])[0], Accepted(6), "mniejsza wersja");
+        assert_eq!(c(&[("c", 2, None)])[0], Accepted(7));
+        assert_eq!((m.used().unwrap(), c(&[("e", 0, big(6, 41))])[0]), (60, Full), "kosz też zajmuje miejsce");
+        m.empty_trash("").unwrap();
+        assert_eq!((c(&[("e", 0, big(6, 80))])[0], m.used().unwrap()), (Accepted(8), 100));
+        // Licznik prowadzony na bieżąco zgadza się z policzonym od nowa.
+        drop(m);
+        assert_eq!(Meta::open(&d.path().join("m.db")).unwrap().used().unwrap(), 100);
     }
 
     #[test]

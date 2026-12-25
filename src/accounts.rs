@@ -1,0 +1,388 @@
+//! Konta użytkowników, ich urządzenia i ustawienia poczty. Osobna baza: pliki każdego konta
+//! leżą w jego własnej, więc pomyłka w zapytaniu nie pokaże ich nikomu innemu.
+use crate::util;
+use anyhow::{bail, Context, Result};
+use ring::pbkdf2;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
+use std::path::Path;
+use std::sync::Mutex;
+
+/// Celowo wolne liczenie skrótu: zgadywanie haseł ma się nie opłacać.
+pub const ITERATIONS: u32 = if cfg!(debug_assertions) { 1000 } else { 600_000 };
+pub const MIN_PASSWORD: usize = 10;
+
+const TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, admin INTEGER NOT NULL,
+        quota INTEGER, blocked INTEGER NOT NULL DEFAULT 0, space TEXT UNIQUE NOT NULL, created INTEGER NOT NULL,
+        salt BLOB, iterations INTEGER, hash BLOB);
+    CREATE TABLE IF NOT EXISTS devices(
+        id BLOB PRIMARY KEY, user INTEGER NOT NULL, name TEXT NOT NULL, key BLOB NOT NULL,
+        created INTEGER NOT NULL, seen INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS codes(hash BLOB PRIMARY KEY, user INTEGER NOT NULL, until INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
+    PRAGMA user_version=1;";
+// users.space: katalog z danymi konta; pusty oznacza właściciela serwera i dane sprzed wprowadzenia kont.
+// codes: jednorazowe linki do ustawienia hasła; zapisany jest tylko ich skrót.
+
+#[derive(Clone, Debug)]
+pub struct User {
+    pub id: i64,
+    pub email: String,
+    pub name: String,
+    pub admin: bool,
+    /// Przydzielone miejsce w bajtach; `None` to brak limitu.
+    pub quota: Option<u64>,
+    pub blocked: bool,
+    pub space: String,
+    pub created: i64,
+    pub has_password: bool,
+}
+
+impl User {
+    /// Pierwszy administrator. Nikt inny nie może go usunąć ani odebrać mu uprawnień.
+    pub fn owner(&self) -> bool {
+        self.space.is_empty()
+    }
+
+    /// Limit obowiązuje zwykłych użytkowników.
+    pub fn limit(&self) -> Option<u64> {
+        self.quota.filter(|_| !self.admin)
+    }
+}
+
+pub struct Device {
+    pub id: [u8; 16],
+    pub name: String,
+    pub created: i64,
+    pub seen: i64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Mail {
+    pub host: String,
+    pub port: u16,
+    /// `tls`, `starttls` albo `none`
+    pub security: String,
+    pub user: String,
+    pub password: String,
+    pub from: String,
+    /// Adres panelu wpisywany do linków. Nigdy z nagłówka żądania: podrobiony zaprowadziłby na obcą stronę.
+    pub address: String,
+}
+
+pub struct Accounts {
+    db: Mutex<Connection>,
+}
+
+const USER: &str = "SELECT id, email, name, admin, quota, blocked, space, created, hash IS NOT NULL FROM users";
+
+fn user(r: &Row) -> rusqlite::Result<User> {
+    Ok(User {
+        id: r.get(0)?,
+        email: r.get(1)?,
+        name: r.get(2)?,
+        admin: r.get(3)?,
+        quota: r.get(4)?,
+        blocked: r.get(5)?,
+        space: r.get(6)?,
+        created: r.get(7)?,
+        has_password: r.get(8)?,
+    })
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Adres e-mail w jednej postaci; wielkość liter nie ma znaczenia.
+pub fn email(s: &str) -> Result<String> {
+    let s = s.trim().to_lowercase();
+    match s.parse::<lettre::Address>() {
+        Ok(_) if s.len() <= 200 => Ok(s),
+        _ => bail!("to nie wygląda na adres e-mail"),
+    }
+}
+
+pub fn password_rules(p: &str) -> Result<()> {
+    match p.chars().count() {
+        0..MIN_PASSWORD => bail!("hasło musi mieć co najmniej {MIN_PASSWORD} znaków"),
+        201.. => bail!("hasło może mieć najwyżej 200 znaków"),
+        _ => Ok(()),
+    }
+}
+
+pub fn stretch(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut h = [0; 32];
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, NonZeroU32::new(iterations.max(1)).unwrap(), salt, password.as_bytes(), &mut h);
+    h
+}
+
+/// Dowód znajomości hasła ważny tylko w tym jednym połączeniu (`channel` to jego odcisk).
+/// Pośrednik, który je przechwyci, nie wykorzysta go wobec prawdziwego serwera.
+pub fn proof(hash: &[u8; 32], who: &str, channel: &[u8]) -> [u8; 32] {
+    *blake3::keyed_hash(hash, &[who.as_bytes(), &[0], channel].concat()).as_bytes()
+}
+
+impl Accounts {
+    pub fn open(p: &Path) -> Result<Accounts> {
+        if !p.exists() {
+            util::write_private(p, b"")?;
+        }
+        let db = Connection::open(p)?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > 1 {
+            bail!("konta pochodzą z nowszej wersji serwera");
+        }
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch(TABLES)?;
+        db.execute("INSERT OR IGNORE INTO settings VALUES('secret', ?)", [util::random::<32>()])?;
+        Ok(Accounts { db: Mutex::new(db) })
+    }
+
+    fn one(&self, filter: &str, p: impl rusqlite::Params) -> Result<Option<User>> {
+        let c = self.db.lock().unwrap();
+        let r = c.prepare_cached(&format!("{USER} WHERE {filter}"))?.query_row(p, user).optional()?;
+        Ok(r)
+    }
+
+    pub fn get(&self, id: i64) -> Result<Option<User>> {
+        self.one("id=?", [id])
+    }
+
+    pub fn by_email(&self, email: &str) -> Result<Option<User>> {
+        self.one("email=?", [email.trim().to_lowercase()])
+    }
+
+    pub fn owner(&self) -> Result<Option<User>> {
+        self.one("space=''", [])
+    }
+
+    pub fn list(&self) -> Result<Vec<User>> {
+        let c = self.db.lock().unwrap();
+        let v = c.prepare(&format!("{USER} ORDER BY name, email"))?.query_map([], user)?.collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
+    /// Zakłada konto bez hasła; ustawia je właściciel adresu przez jednorazowy link.
+    pub fn create(&self, mail: &str, name: &str, admin: bool, quota: Option<u64>, owner: bool) -> Result<User> {
+        let mail = email(mail)?;
+        if self.by_email(&mail)?.is_some() {
+            bail!("konto z tym adresem już istnieje");
+        }
+        let space = if owner { String::new() } else { util::to_hex(&util::random::<16>()) };
+        let id = {
+            let c = self.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO users(email, name, admin, quota, space, created) VALUES(?, ?, ?, ?, ?, ?)",
+                params![mail, tidy_name(name, &mail), admin, quota, space, now()],
+            )?;
+            c.last_insert_rowid()
+        };
+        self.get(id)?.context("konto nie powstało")
+    }
+
+    pub fn update(&self, u: &User) -> Result<()> {
+        let mail = email(&u.email)?;
+        if self.by_email(&mail)?.is_some_and(|x| x.id != u.id) {
+            bail!("konto z tym adresem już istnieje");
+        }
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "UPDATE users SET email=?, name=?, admin=?, quota=?, blocked=? WHERE id=?",
+            params![mail, tidy_name(&u.name, &mail), u.admin, u.quota, u.blocked, u.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: i64) -> Result<()> {
+        let mut c = self.db.lock().unwrap();
+        let tx = c.transaction()?;
+        for t in ["DELETE FROM codes WHERE user=?", "DELETE FROM devices WHERE user=?", "DELETE FROM users WHERE id=?"] {
+            tx.execute(t, [id])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn set_password(&self, id: i64, password: &str) -> Result<()> {
+        password_rules(password)?;
+        let salt = util::random::<16>();
+        let hash = stretch(password, &salt, ITERATIONS);
+        let mut c = self.db.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("UPDATE users SET salt=?, iterations=?, hash=? WHERE id=?", params![salt, ITERATIONS, hash, id])?;
+        tx.execute("DELETE FROM codes WHERE user=?", [id])?;
+        Ok(tx.commit()?)
+    }
+
+    /// Sól, liczba powtórzeń i skrót hasła. Dla nieznanego adresu zmyślone, ale zawsze te same,
+    /// więc z odpowiedzi nie wynika, czy konto istnieje.
+    pub fn secrets(&self, email: &str) -> Result<([u8; 16], u32, [u8; 32], Option<User>)> {
+        let u = self.by_email(email)?.filter(|u| u.has_password && !u.blocked);
+        let c = self.db.lock().unwrap();
+        if let Some(u) = u {
+            let (s, n, h) = c.query_row("SELECT salt, iterations, hash FROM users WHERE id=?", [u.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            return Ok((s, n, h, Some(u)));
+        }
+        let secret: [u8; 32] = c.query_row("SELECT v FROM settings WHERE k='secret'", [], |r| r.get(0))?;
+        let salt = blake3::keyed_hash(&secret, email.trim().to_lowercase().as_bytes()).as_bytes()[..16].try_into()?;
+        Ok((salt, ITERATIONS, util::random(), None))
+    }
+
+    pub fn check_password(&self, email: &str, password: &str) -> Result<Option<User>> {
+        let (salt, n, hash, u) = self.secrets(email)?;
+        // Liczymy także dla nieznanego adresu, żeby odpowiedź trwała tyle samo.
+        let good = blake3::Hash::from(stretch(password, &salt, n)) == blake3::Hash::from(hash);
+        Ok(u.filter(|_| good))
+    }
+
+    /// Jednorazowy kod do ustawienia hasła.
+    pub fn new_code(&self, id: i64, secs: i64) -> Result<String> {
+        let code = util::to_hex(&util::random::<24>());
+        let c = self.db.lock().unwrap();
+        c.execute("DELETE FROM codes WHERE until<?", [now()])?;
+        c.execute("INSERT INTO codes VALUES(?, ?, ?)", params![blake3::hash(code.as_bytes()).as_bytes(), id, now() + secs])?;
+        Ok(code)
+    }
+
+    /// Czyj jest ten kod? Zużywa go dopiero ustawienie hasła.
+    pub fn code_user(&self, code: &str) -> Result<Option<User>> {
+        self.one("blocked=0 AND id=(SELECT user FROM codes WHERE hash=? AND until>=?)", params![blake3::hash(code.as_bytes()).as_bytes(), now()])
+    }
+
+    pub fn add_device(&self, user: i64, name: &str) -> Result<([u8; 16], [u8; 32])> {
+        let (id, key) = (util::random(), util::random());
+        let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+        self.db.lock().unwrap().execute("INSERT INTO devices VALUES(?, ?, ?, ?, ?, ?)", params![id, user, name, key, now(), now()])?;
+        Ok((id, key))
+    }
+
+    /// Klucz urządzenia i jego konto; `None`, gdy odłączono je albo zablokowano konto.
+    pub fn device(&self, id: &[u8; 16]) -> Result<Option<([u8; 32], User)>> {
+        let Some(u) = self.one("blocked=0 AND id=(SELECT user FROM devices WHERE id=?)", [id])? else { return Ok(None) };
+        let c = self.db.lock().unwrap();
+        let key = c.prepare_cached("SELECT key FROM devices WHERE id=?")?.query_row([id], |r| r.get(0)).optional()?;
+        Ok(key.map(|k| (k, u)))
+    }
+
+    /// Odnotowuje połączenie, najwyżej raz na minutę.
+    pub fn seen(&self, id: &[u8; 16]) -> Result<()> {
+        self.db.lock().unwrap().prepare_cached("UPDATE devices SET seen=?1 WHERE id=?2 AND seen<?1-60")?.execute(params![now(), id])?;
+        Ok(())
+    }
+
+    pub fn devices(&self, user: i64) -> Result<Vec<Device>> {
+        let c = self.db.lock().unwrap();
+        let get = |r: &Row| Ok(Device { id: r.get(0)?, name: r.get(1)?, created: r.get(2)?, seen: r.get(3)? });
+        let v = c.prepare("SELECT id, name, created, seen FROM devices WHERE user=? ORDER BY seen DESC")?.query_map([user], get)?.collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn remove_device(&self, user: i64, id: &[u8; 16]) -> Result<bool> {
+        Ok(self.db.lock().unwrap().execute("DELETE FROM devices WHERE id=? AND user=?", params![id, user])? > 0)
+    }
+
+    pub fn mail(&self) -> Result<Option<Mail>> {
+        let c = self.db.lock().unwrap();
+        let v: Option<Vec<u8>> = c.query_row("SELECT v FROM settings WHERE k='mail'", [], |r| r.get(0)).optional()?;
+        Ok(v.map(|v| serde_json::from_slice(&v)).transpose()?)
+    }
+
+    pub fn set_mail(&self, m: Option<&Mail>) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        match m {
+            Some(m) => c.execute("INSERT OR REPLACE INTO settings VALUES('mail', ?)", [serde_json::to_vec(m)?])?,
+            None => c.execute("DELETE FROM settings WHERE k='mail'", [])?,
+        };
+        Ok(())
+    }
+}
+
+fn tidy_name(name: &str, mail: &str) -> String {
+    let s: String = name.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+    if s.is_empty() { mail.split('@').next().unwrap().into() } else { s }
+}
+
+impl Mail {
+    pub fn check(&self) -> Result<()> {
+        if self.host.is_empty() || self.port == 0 || !["tls", "starttls", "none"].contains(&self.security.as_str()) {
+            bail!("podaj serwer poczty, port i rodzaj szyfrowania");
+        }
+        self.from.parse::<lettre::message::Mailbox>().ok().context("adres nadawcy jest nieprawidłowy")?;
+        if !(self.address.starts_with("http://") || self.address.starts_with("https://")) || self.address.contains(char::is_whitespace) {
+            bail!("adres panelu musi zaczynać się od http:// albo https://");
+        }
+        Ok(())
+    }
+
+    pub fn send(&self, to: &str, subject: &str, text: String) -> Result<()> {
+        use lettre::transport::smtp::{authentication::Credentials, client::{Tls, TlsParameters}};
+        use lettre::{message::header::ContentType, Message, SmtpTransport, Transport};
+        let m = Message::builder()
+            .from(self.from.parse()?)
+            .to(to.parse()?)
+            .subject(subject)
+            .header(ContentType::TEXT_PLAIN)
+            .body(text)?;
+        let tls = || TlsParameters::new(self.host.clone());
+        let mut b = SmtpTransport::builder_dangerous(&self.host)
+            .port(self.port)
+            .timeout(Some(std::time::Duration::from_secs(15)))
+            .tls(match self.security.as_str() {
+                "tls" => Tls::Wrapper(tls()?),
+                "starttls" => Tls::Required(tls()?),
+                _ => Tls::None,
+            });
+        if !self.user.is_empty() {
+            b = b.credentials(Credentials::new(self.user.clone(), self.password.clone()));
+        }
+        b.build().send(&m).context("serwer poczty odmówił")?;
+        Ok(())
+    }
+
+    /// Link otwierający w panelu ustawianie hasła.
+    pub fn link(&self, code: &str) -> String {
+        format!("{}/#/haslo/{code}", self.address.trim_end_matches('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords_codes_and_devices() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Accounts::open(&d.path().join("a.db")).unwrap();
+        let o = a.create("Ala@Dom.pl", "", true, None, true).unwrap();
+        assert!(o.owner() && o.email == "ala@dom.pl" && o.name == "ala");
+        assert!(a.create("ala@dom.pl", "x", false, None, false).is_err());
+        assert!(a.create("zły adres", "x", false, None, false).is_err());
+        let u = a.create("bob@dom.pl", "Bob", false, Some(5), false).unwrap();
+        assert!(a.check_password("bob@dom.pl", "").unwrap().is_none(), "konto bez hasła");
+
+        let code = a.new_code(u.id, 60).unwrap();
+        assert_eq!(a.code_user(&code).unwrap().unwrap().id, u.id);
+        assert!(a.set_password(u.id, "krótkie").is_err());
+        a.set_password(u.id, "długie hasło").unwrap();
+        assert!(a.code_user(&code).unwrap().is_none(), "kod jest jednorazowy");
+        assert!(a.code_user(&a.new_code(u.id, -5).unwrap()).unwrap().is_none(), "po terminie");
+        assert_eq!(a.check_password(" BOB@dom.pl", "długie hasło").unwrap().unwrap().id, u.id);
+        assert!(a.check_password("bob@dom.pl", "długie hasło!").unwrap().is_none());
+        // Nieznany adres wygląda jak znany: ta sama sól przy każdym pytaniu.
+        assert_eq!(a.secrets("nikt@dom.pl").unwrap().0, a.secrets("nikt@dom.pl").unwrap().0);
+
+        let (id, key) = a.add_device(u.id, "laptop").unwrap();
+        assert_eq!(a.device(&id).unwrap().unwrap().0, key);
+        a.update(&User { blocked: true, ..u.clone() }).unwrap();
+        assert!(a.device(&id).unwrap().is_none() && a.check_password("bob@dom.pl", "długie hasło").unwrap().is_none());
+        a.update(&u).unwrap();
+        assert!(!a.remove_device(o.id, &id).unwrap(), "cudze urządzenie");
+        assert!(a.remove_device(u.id, &id).unwrap() && a.device(&id).unwrap().is_none());
+        a.delete(u.id).unwrap();
+        assert!(a.create("bob@dom.pl", "", false, None, false).unwrap().id > u.id);
+    }
+}
