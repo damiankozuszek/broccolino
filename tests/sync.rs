@@ -315,9 +315,17 @@ fn watch_propagates_quickly() {
     wait("nowy plik");
     fs::write(rb.join("p/q/f"), "edycja z drugiej strony").unwrap();
     wait("edycja");
-    fs::rename(ra.join("p"), ra.join("r")).unwrap();
+    // Windows odmawia, dopóki klient ma otwarty plik z tego folderu, czyli przez ułamek sekundy po zapisie.
+    let retry = |act: &dyn Fn() -> std::io::Result<()>| {
+        let t = Instant::now();
+        while let Err(e) = act() {
+            assert!(e.kind() == std::io::ErrorKind::PermissionDenied && t.elapsed() < Duration::from_secs(5), "{e}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    retry(&|| fs::rename(ra.join("p"), ra.join("r")));
     wait("zmiana nazwy");
-    fs::remove_dir_all(rb.join("r")).unwrap();
+    retry(&|| fs::remove_dir_all(rb.join("r")));
     wait("usunięcie");
 }
 
