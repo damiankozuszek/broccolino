@@ -173,6 +173,27 @@ impl Accounts {
         self.one("email=?", [email.trim().to_lowercase()])
     }
 
+    /// Konta, których imię albo nazwisko pasuje do wpisanych znaków; te, które się od nich
+    /// zaczynają, na początku. Adres trzeba podać w całości.
+    pub fn find(&self, text: &str, me: i64) -> Result<Vec<User>> {
+        let q = plain(text);
+        if q.contains('@') {
+            return Ok(self.by_email(text)?.filter(|u| u.id != me && !u.blocked).into_iter().collect());
+        }
+        if q.chars().count() < 2 {
+            return Ok(vec![]);
+        }
+        let mut v: Vec<(bool, User)> = Vec::new();
+        for u in self.list()?.into_iter().filter(|u| u.id != me && !u.blocked) {
+            let name = plain(&u.name);
+            if name.contains(&q) {
+                v.push((!format!(" {name}").contains(&format!(" {q}")), u));
+            }
+        }
+        v.sort_by_key(|x| x.0); // stabilnie, więc dalej alfabetycznie
+        Ok(v.into_iter().take(8).map(|x| x.1).collect())
+    }
+
     pub fn owner(&self) -> Result<Option<User>> {
         self.one("space=''", [])
     }
@@ -340,6 +361,28 @@ impl Accounts {
     }
 }
 
+/// Małe litery bez polskich znaków i zbędnych odstępów: „Łukasz” znajdzie też „luk”.
+fn plain(s: &str) -> String {
+    let c = |c| match c {
+        'ą' => 'a',
+        'ć' => 'c',
+        'ę' => 'e',
+        'ł' => 'l',
+        'ń' => 'n',
+        'ó' => 'o',
+        'ś' => 's',
+        'ź' | 'ż' => 'z',
+        c => c,
+    };
+    s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ").chars().map(c).collect()
+}
+
+/// Adres, po którym odróżnisz dwie osoby o tym samym imieniu, ale go nie poznasz.
+pub fn masked(mail: &str) -> String {
+    let (name, host) = mail.split_once('@').unwrap_or((mail, ""));
+    format!("{}…@{host}", name.chars().next().unwrap_or(' '))
+}
+
 fn tidy_name(name: &str, mail: &str) -> String {
     let s: String = name.trim().chars().filter(|c| !c.is_control()).take(80).collect();
     if s.is_empty() { mail.split('@').next().unwrap().into() } else { s }
@@ -413,6 +456,15 @@ mod tests {
         assert!(a.check_password("bob@dom.pl", "długie hasło!").unwrap().is_none());
         // Nieznany adres wygląda jak znany: ta sama sól przy każdym pytaniu.
         assert_eq!(a.secrets("nikt@dom.pl").unwrap().0, a.secrets("nikt@dom.pl").unwrap().0);
+
+        a.create("l@dom.pl", "Łucja Żak", false, None, false).unwrap();
+        a.create("z@dom.pl", "Jan Lucjan", false, None, false).unwrap();
+        let find = |q: &str| a.find(q, o.id).unwrap().into_iter().map(|u| u.name).collect::<Vec<_>>();
+        assert_eq!(find(" luc"), ["Jan Lucjan", "Łucja Żak"]);
+        assert_eq!(find("ucja"), ["Jan Lucjan", "Łucja Żak"]);
+        assert_eq!((find("ŻA"), find("łucja  ż")), (vec!["Łucja Żak".into()], vec!["Łucja Żak".into()]));
+        assert_eq!((find("a").len(), find("ala").len(), find("bob@dom").len(), find("BOB@dom.pl")), (0, 0, 0, vec!["Bob".into()]));
+        assert_eq!(masked("bob@dom.pl"), "b…@dom.pl");
 
         let (id, key) = a.add_device(u.id, "laptop").unwrap();
         assert_eq!(a.device(&id).unwrap().unwrap().0, key);

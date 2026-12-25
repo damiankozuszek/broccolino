@@ -89,6 +89,10 @@ fn shared_folder_lives_in_both_trees() {
     b.sync().unwrap();
 
     assert_eq!(e.share(0, "Dom/Brak", 1, true).0, 409);
+    let found = e.users[0].get("/api/people?q=bo").1;
+    assert_eq!((&found[0]["name"], &found[0]["email"], found.as_array().unwrap().len()), (&json!("bob"), &json!("b…@d.pl"), 1));
+    assert_eq!(e.users[0].post("/api/share", json!({ "path": "Dom/Brak", "user": found[0]["id"] })).0, 409, "osoba z listy, zły folder");
+    assert_eq!(Http(e.web, String::new()).get("/api/people?q=bo").0, 401);
     assert_eq!(e.share(0, "Dom/Zdjęcia", 0, true).0, 409);
     assert_eq!(e.users[0].post("/api/share", json!({ "path": "Dom/Zdjęcia", "email": "nikt@d.pl" })).0, 404);
     assert_eq!(Http(e.web, String::new()).post("/api/share", json!({ "path": "Dom/Zdjęcia", "email": "bob@d.pl" })).0, 401);

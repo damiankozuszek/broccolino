@@ -320,23 +320,46 @@ function shareLine(path, shares) {
     : "Udostępnia: " + s.from.name + " · " + rights(s.write) + ". Nie zajmuje Twojego miejsca.");
 }
 
+/** Pole wyszukujące osobę po kilku literach imienia albo po całym adresie. */
+function personField() {
+  const [row, text] = input("Imię albo cały e-mail osoby", { type: "search", required: true, autocomplete: "off", spellcheck: "false" });
+  const list = el("div", { class: "found", role: "group", "aria-label": "Pasujące osoby", "aria-live": "polite" });
+  let chosen = null, found = [], timer, asked = 0;
+  const choose = p => { chosen = p; text.value = p.name; list.replaceChildren(el("p", { class: "soft small" }, "Wybrano: " + p.name + " · " + p.email)); };
+  const search = async () => {
+    const mine = ++asked, q = text.value.trim();
+    const r = q.length < 2 ? [] : await api("people", { q });
+    if (mine !== asked) return; // w tym czasie wpisano coś innego
+    found = r;
+    list.replaceChildren(...(r.length ? r.map(p => el("button", { type: "button", class: "quiet", onclick: () => choose(p) }, p.name, el("span", { class: "soft small" }, p.email)))
+      : q.length < 2 ? [] : [el("p", { class: "soft small" }, "Nikt nie pasuje.")]));
+  };
+  text.addEventListener("input", () => { chosen = null; found = []; asked++; clearTimeout(timer); timer = setTimeout(() => search().catch(failed), 200); });
+  const get = async () => {
+    if (!chosen) { clearTimeout(timer); await search(); if (found.length === 1) choose(found[0]); }
+    if (!chosen) throw new Error(found.length ? "Wybierz osobę z listy." : "Nie ma takiej osoby na tym serwerze.");
+    return chosen;
+  };
+  return [el("div", {}, row, list), get];
+}
+
 /** Komu udostępniony jest folder; pozwala dodawać osoby i zmieniać ich prawa. */
 async function shareDialog(path) {
   const s = (await api("shares")).find(s => s.mine && s.path === path);
-  const [mailRow, mail] = input("E-mail osoby z kontem na tym serwerze", { type: "email", required: true, autocomplete: "off" });
+  const [personRow, person] = personField();
   const [writeRow, write] = select("Co może robić", [["yes", "Oglądać i zmieniać"], ["no", "Tylko oglądać"]], "yes");
-  const give = (email, w) => api("share", null, { path, email, write: w });
+  const give = (user, w) => api("share", null, { path, user, write: w });
   const again = async () => { await render(); await shareDialog(path); };
   openDialog("Udostępnij „" + base(path) + "”",
     s && el("ul", { class: "rows" }, s.guests.map(g => el("li", {},
       el("span", { class: "name" }, g.name, el("span", { class: "sub soft small" }, g.email + " · " + rights(g.write))),
-      action(g.write ? "Tylko odczyt" : "Pozwól zmieniać", "quiet", async () => { await give(g.email, !g.write); await again(); }),
+      action(g.write ? "Tylko odczyt" : "Pozwól zmieniać", "quiet", async () => { await give(g.id, !g.write); await again(); }),
       action("Odbierz", "quiet", async () => { await api("unshare", null, { id: s.id, user: g.id }); toast(g.name + " nie ma już dostępu do tego folderu."); await again(); })))),
     form("Udostępnij", async () => {
-      const r = await give(mail.value, write.value === "yes");
+      const r = await give((await person()).id, write.value === "yes");
       toast("Folder pojawi się u: " + r.name + ".");
       await again();
-    }, mailRow, writeRow),
+    }, personRow, writeRow),
     el("p", { class: "soft small" }, "Folder pojawi się u tej osoby obok jej własnych, także na komputerze. Miejsce zajmuje tylko u Ciebie. Po odebraniu dostępu zniknie u niej."),
     el("div", { class: "foot" }, closeButton()));
 }

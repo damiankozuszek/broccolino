@@ -16,15 +16,7 @@ Silnik synchronizacji plików: serwer (`broc-server`) i klient (`broc`). Prioryt
 
 ## Instalacja serwera
 
-Potrzebny jest Docker z Compose. Repozytorium i obraz są prywatne, więc serwer musi się raz zalogować. Hasłem jest
-[token GitHuba](https://github.com/settings/tokens/new?scopes=read:packages&description=broccolino-serwer) (classic)
-z samym uprawnieniem `read:packages`:
-
-```bash
-docker login ghcr.io -u damiankozuszek
-```
-
-Potem skopiuj [`compose.yaml`](compose.yaml) do pustego katalogu na serwerze i w nim uruchom:
+Potrzebny jest Docker z Compose. Skopiuj [`compose.yaml`](compose.yaml) do pustego katalogu na serwerze i w nim uruchom:
 
 ```bash
 docker compose up -d
@@ -35,7 +27,7 @@ Ostatnie polecenie pokazuje klucz serwera. Podaj go w panelu `http://ADRES_SERWE
 administratora. Zrób jego kopię w bezpiecznym miejscu: pozwala odzyskać to konto i daje dostęp do jego plików.
 
 - **Aktualizacja:** `docker compose pull && docker compose up -d`
-- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.3.0`, i ponownie `docker compose up -d`.
+- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.4.0`, i ponownie `docker compose up -d`.
 - **Dane** leżą w `./data`. Inne miejsce ustawia się w `volumes`.
 - **Zapora:** porty otwarte przez Dockera omijają `ufw`. Żeby słuchać tylko w jednej sieci, wpisz w `ports`
   np. `"192.168.1.10:7420:7420"`.
@@ -68,7 +60,8 @@ Każde konto ma własne pliki, historię i kosz. Nikt, także administrator, nie
 
 ### Udostępnianie
 
-W panelu otwórz folder, wybierz „Udostępnij…” i podaj e-mail osoby, która ma konto na tym serwerze. Wybierasz, czy może
+W panelu otwórz folder, wybierz „Udostępnij…” i wpisz kilka liter imienia
+osoby, która ma konto na tym serwerze, albo cały jej e-mail. Wybierasz, czy może
 zmieniać pliki, czy tylko je oglądać.
 
 - Folder pojawia się od razu wśród plików tej osoby, w panelu i na jej komputerach. Może go u siebie przenieść albo zmienić
@@ -257,4 +250,4 @@ python tools/bench_wan.py target\release target\release\examples\netsim.exe 30 1
 Testy `chaos` losowo zmieniają pliki na trzech urządzeniach i sprawdzają, że drzewa się zeszły i żadna treść nie zginęła.
 Zmiana parametrów w `chunk.rs` psuje deduplikację z istniejącymi danymi.
 
-Panel zawiera czcionkę [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) na licencji OFL 1.1 (`src/server/panel/OFL.txt`).
+[MIT](LICENSE). Panel zawiera czcionkę [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) na licencji OFL 1.1 (`src/server/panel/OFL.txt`).

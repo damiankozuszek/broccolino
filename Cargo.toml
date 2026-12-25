@@ -2,6 +2,8 @@
 name = "broccolino"
 version = "0.4.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/damiankozuszek/broccolino"
 description = "Szybki silnik synchronizacji plików"
 
 [lib]

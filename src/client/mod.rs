@@ -181,7 +181,15 @@ const LEAVING: &str = "leaving";
 pub fn leave_virtual(root: &Path) -> Result<()> {
     use rayon::prelude::*;
     let root = std::path::absolute(root)?;
-    let c = Client::open_any(&root)?; // do końca nikt inny nie może używać tego folderu
+    if half_left(&root) && State::open(&state_path(&root))?.get(LEAVING)?.as_deref() == Some(b"2") {
+        return clear_meta(&root);
+    }
+    // Do końca nikt inny nie może używać tego folderu.
+    let c = match Client::open_any(&root) {
+        // Przerwane tuż po wyrejestrowaniu: Windows nie zna już tego folderu jako dysku.
+        Err(e) if half_left(&root) && e.chain().any(|x| x.downcast_ref::<std::io::Error>().is_some_and(|x| x.raw_os_error() == Some(390))) => return clear_meta(&root),
+        c => c?,
+    };
     fn walk(d: &Path, f: &(dyn Fn(&Path) -> Result<()> + Sync)) -> Result<()> {
         std::fs::read_dir(d)?.collect::<Vec<_>>().into_par_iter().try_for_each(|e| {
             let e = e?;
@@ -207,12 +215,39 @@ pub fn leave_virtual(root: &Path) -> Result<()> {
         // synchronizacja po przerwanym odłączaniu usunęłaby je z serwera.
         c.st.set(LEAVING, b"1")?;
     }
-    walk(&root, &|p| Ok(std::fs::remove_file(p)?))?;
+    walk(&root, &|p| Ok(patiently(|| std::fs::remove_file(p))?))?;
     drop(c);
     cloud::unregister(&root)?;
-    std::fs::remove_dir_all(root.join(META_DIR))?;
+    State::open(&state_path(&root))?.set(LEAVING, b"2")?;
     forget(&cfg);
-    Ok(())
+    clear_meta(&root)
+}
+
+/// Usuwa nasze dane z odłączonego już folderu. Baza idzie na końcu, bo to z niej ponowna
+/// próba wie, że zostało tylko sprzątanie.
+fn clear_meta(root: &Path) -> Result<()> {
+    let (dir, db) = (root.join(META_DIR), state_path(root));
+    let base = db.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    for e in std::fs::read_dir(&dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            patiently(|| std::fs::remove_dir_all(e.path()))?;
+        } else if !e.file_name().to_string_lossy().starts_with(&base) {
+            patiently(|| std::fs::remove_file(e.path()))?;
+        }
+    }
+    Ok(patiently(|| std::fs::remove_dir_all(&dir))?)
+}
+
+/// Antywirus albo indeksowanie potrafi przytrzymać plik na chwilę, więc próbujemy przez 5 s.
+fn patiently(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        match f() {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && start.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(50)),
+            r => return r,
+        }
+    }
 }
 
 /// Czy odłączanie tego folderu zostało przerwane w połowie.

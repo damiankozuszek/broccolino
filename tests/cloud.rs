@@ -412,6 +412,33 @@ fn interrupted_leaving_is_harmless() {
     assert_eq!(tree(&ra), seen(&rb));
 }
 
+/// Plik przytrzymany przez inny program opóźnia odłączenie albo je przerywa, ale nie na stałe.
+#[test]
+fn leaving_survives_a_busy_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut e = Env::new();
+    let ((mut a, ra), (mut b, rb)) = (e.client("a", false), e.client("b", true));
+    fs::write(ra.join("x"), "x").unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    drop(b);
+    fs::write(rb.join(".broccolino/zajety"), "").unwrap();
+    let hold = || fs::OpenOptions::new().read(true).share_mode(0).open(rb.join(".broccolino/zajety")).unwrap();
+    let h = hold();
+    assert!(leave_virtual(&rb).is_err());
+    assert!(Client::open(&rb).is_err());
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        drop(h);
+    });
+    leave_virtual(&rb).unwrap();
+    t.join().unwrap();
+    e.roots.clear();
+    assert!(!rb.join(".broccolino").exists());
+    a.sync().unwrap();
+    assert!(ra.join("x").exists());
+}
+
 /// Wpis po lewej stronie Eksploratora znika razem z odłączeniem dysku.
 #[test]
 fn explorer_entry_comes_and_goes() {

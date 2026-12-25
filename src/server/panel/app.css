@@ -53,6 +53,9 @@ label input, label select { margin-top: 4px; font-weight: 400; }
 .login { max-width: 420px; margin: 8vh auto 0; padding: 28px; }
 .login button { width: 100%; margin-bottom: 8px; }
 .login form { margin-bottom: 8px; }
+.found { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 14px; }
+.found p { margin: 0; }
+.found button { text-transform: none; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; text-align: left; }
 .narrow { max-width: 420px; padding: 20px; }
 .usage p { margin: 0 0 6px; }
 progress { display: block; width: 100%; max-width: 320px; height: 8px; border: 0; border-radius: 4px; background: var(--line); overflow: hidden; appearance: none; }

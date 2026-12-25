@@ -398,7 +398,7 @@ impl Panel {
             }
             (false, "/api/shares") => {
                 let g = self.sh.shares.read().unwrap().clone();
-                let person = |id: i64| anyhow::Ok(self.sh.accounts.get(id)?.map_or(json!({}), |u| json!({ "id": id, "name": u.name, "email": u.email })));
+                let person = |id: i64| anyhow::Ok(self.sh.accounts.get(id)?.map_or(json!({}), |u| json!({ "id": id, "name": u.name, "email": accounts::masked(&u.email) })));
                 let mut out = Vec::new();
                 for m in g.iter().filter(|m| m.user == user.id) {
                     let mut v = json!({ "id": m.share, "path": m.path, "mine": m.owner, "write": m.write });
@@ -416,12 +416,19 @@ impl Panel {
                 }
                 Ok(json!(out))
             }
+            (false, "/api/people") => {
+                let v = self.sh.accounts.find(args.get("q").map_or("", String::as_str), user.id)?;
+                Ok(v.iter().map(|u| json!({ "id": u.id, "name": u.name, "email": accounts::masked(&u.email) })).collect())
+            }
             (true, "/api/share") => {
                 if !valid_path(at) {
                     return refuse(400, "wskaż folder do udostępnienia");
                 }
-                let guest = self.sh.accounts.by_email(text("email"))?;
-                let Some(guest) = guest else { return refuse(404, "na tym serwerze nie ma konta z takim adresem") };
+                let guest = match body["user"].as_i64() {
+                    Some(id) => self.sh.accounts.get(id)?,
+                    None => self.sh.accounts.by_email(text("email"))?,
+                };
+                let Some(guest) = guest else { return refuse(404, "na tym serwerze nie ma takiej osoby") };
                 self.sh.share(&user, at, &guest, body["write"] == true).map_err(|e| Refuse(409, format!("{e:#}")))?;
                 Ok(json!({ "name": guest.name }))
             }
