@@ -1,5 +1,15 @@
 # Broccolino
 
+```
+   .oOOOo.
+ .oO0OOO0Oo.
+(O0OOO0OOO0O)
+ `~|     |~`
+  \| ^ ^ |/
+   |  u  |
+   '-----'
+```
+
 Silnik synchronizacji plików: serwer (`broc-server`) i klient (`broc`). Priorytety: nie zgubić danych, a potem szybkość.
 
 **Stan: wczesna wersja. Nie używaj jej jeszcze jako jedynej kopii ważnych plików.**
@@ -150,7 +160,7 @@ Zmiana samego czasu modyfikacji nie jest przesyłana.
 
 ## Kod
 
-`chunk` bloki · `store` paczki · `meta` rewizje i reguły konfliktów · `net` szyfrowanie i ramki · `server` · `server/web` panel ·
+`chunk` bloki · `store` paczki · `meta` rewizje i reguły konfliktów · `net` szyfrowanie i ramki · `server` · `server/web` panel · `face` brokuł i kolory terminala ·
 `client/scan` wykrywanie zmian · `client/push` · `client/pull` · `client/transfer` równoległość · `client/watch` ·
 `bin/tray` ikona w Windows
 
@@ -174,3 +184,5 @@ python tools/bench_wan.py target\release target\release\examples\netsim.exe 30 1
 
 Testy `chaos` losowo zmieniają pliki na trzech urządzeniach i sprawdzają, że drzewa się zeszły i żadna treść nie zginęła.
 Zmiana parametrów w `chunk.rs` psuje deduplikację z istniejącymi danymi.
+
+Panel zawiera czcionkę [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) na licencji OFL 1.1 (`src/server/panel/OFL.txt`).

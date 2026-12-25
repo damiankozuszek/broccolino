@@ -20,6 +20,7 @@ name = "broc-tray"
 path = "src/bin/tray.rs"
 
 [dependencies]
+anstream = "1"
 anyhow = "1"
 blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

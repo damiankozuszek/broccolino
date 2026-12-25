@@ -49,7 +49,7 @@ fn header(k: &str, v: &str) -> Header {
 /// Nagłówki każdej odpowiedzi: przeglądarka nie uruchomi niczego spoza panelu.
 fn common() -> Vec<Header> {
     vec![
-        header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
+        header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
         header("X-Content-Type-Options", "nosniff"),
         header("Referrer-Policy", "no-referrer"),
         header("Cache-Control", "no-store"),
@@ -134,17 +134,25 @@ impl Panel {
     fn handle(&self, mut rq: Request) -> std::io::Result<()> {
         let url = rq.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let asset = match path {
-            "/" => Some(("text/html; charset=utf-8", include_str!("panel/index.html"))),
-            "/app.js" => Some(("text/javascript; charset=utf-8", include_str!("panel/app.js"))),
-            "/app.css" => Some(("text/css; charset=utf-8", include_str!("panel/app.css"))),
-            "/icon.svg" => Some(("image/svg+xml", include_str!("panel/icon.svg"))),
+        let asset: Option<(&str, &[u8])> = match path {
+            "/" => Some(("text/html; charset=utf-8", include_bytes!("panel/index.html"))),
+            "/app.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/app.js"))),
+            "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("panel/app.css"))),
+            "/icon.svg" => Some(("image/svg+xml", include_bytes!("panel/icon.svg"))),
+            "/mono.woff2" => Some(("font/woff2", include_bytes!("panel/mono.woff2"))),
+            "/mono-ext.woff2" => Some(("font/woff2", include_bytes!("panel/mono-ext.woff2"))),
+            "/OFL.txt" => Some(("text/plain; charset=utf-8", include_bytes!("panel/OFL.txt"))),
             _ => None,
         };
         if let (Some((kind, body)), Method::Get) = (asset, rq.method()) {
             let mut h = common();
+            if kind == "font/woff2" {
+                h.retain(|x| !x.field.equiv("Cache-Control"));
+                h.push(header("Cache-Control", "max-age=604800"));
+            }
             h.push(header("Content-Type", kind));
-            return rq.respond(Response::new(200.into(), h, body.as_bytes(), Some(body.len()), None));
+            let r = Response::new(200.into(), h, body, Some(body.len()), None);
+            return rq.respond(r.with_chunked_threshold(usize::MAX));
         }
         let args: HashMap<String, String> =
             query.split('&').filter_map(|p| p.split_once('=')).filter_map(|(k, v)| Some((decode(k)?, decode(v)?))).collect();

@@ -3,19 +3,42 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
 <title>Broccolino</title>
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <header id="top" hidden>
-  <a class="brand" href="#/"><img src="/icon.svg" alt="" width="28" height="28">Broccolino</a>
+  <a class="brand" href="#/"><span id="mark" aria-hidden="true"></span>broccolino</a>
   <button id="logout" class="quiet">Wyloguj</button>
 </header>
 <main id="main" tabindex="-1"></main>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
 <div id="toast" role="status"></div>
+<template id="big"><pre class="big-face" aria-hidden="true">                    <i class="c2">ocococ</i>
+                 <i class="c2">oc</i><i class="c4">oOoO°O</i><i class="c3">0O</i><i class="c2">oc</i>
+           <i class="c2">cccoco</i><i class="c4">OoOO°</i><i class="c3">O0O0OOO</i><i class="c2">oooooo</i>
+        <i class="c2">oc</i><i class="c4">OOoO°</i><i class="c2">o</i><i class="c4">oO</i><i class="c3">OooOO0</i><i class="c2">OOOOO8</i><i class="c1">%</i><i class="c4">o</i><i class="c3">0Ooo</i><i class="c2">cc</i>
+       <i class="c2">c</i><i class="c4">Oooo</i><i class="c3">Oo</i><i class="c4">O</i><i class="c2">c</i><i class="c4">°</i><i class="c3">0OO</i><i class="c2">8</i><i class="c3">o</i><i class="c2">880800O0</i><i class="c1">%</i><i class="c3">0Oo00Oo</i><i class="c1">%</i>
+      <i class="c2">oc</i><i class="c3">O</i><i class="c4">°</i><i class="c3">o00OO</i><i class="c2">o</i><i class="c3">oOo</i><i class="c2">ooc</i><i class="c4">oO</i><i class="c2">ccc</i><i class="c1">8%%8</i><i class="c2">O</i><i class="c3">O</i><i class="c2">8OO0O</i><i class="c1">%%</i>
+     <i class="c2">cc</i><i class="c3">0Oo0</i><i class="c2">O</i><i class="c3">O</i><i class="c2">088</i><i class="c1">8</i><i class="c2">c</i><i class="c4">OOo°o</i><i class="c3">OOo0o</i><i class="c2">c</i><i class="c1">8</i><i class="c3">0</i><i class="c2">OO88OO</i><i class="c1">%@8</i><i class="c2">c</i>
+   <i class="c2">o</i><i class="c4">°OO</i><i class="c2">c</i><i class="c3">O</i><i class="c2">00088cco</i><i class="c4">O°°o</i><i class="c3">OOoo</i><i class="c2">O</i><i class="c3">o</i><i class="c2">88</i><i class="c1">8</i><i class="c2">oo</i><i class="c1">%%@@@%%</i><i class="c3">00O</i><i class="c2">c</i>
+  <i class="c2">o</i><i class="c4">oO°O</i><i class="c3">O</i><i class="c1">%</i><i class="c2">8</i><i class="c1">8</i><i class="c2">oo</i><i class="c4">°°</i><i class="c2">c</i><i class="c4">°°</i><i class="c3">Oo0OO</i><i class="c2">8</i><i class="c3">O</i><i class="c2">OO800</i><i class="c1">%</i><i class="c3">O0</i><i class="c2">oc</i><i class="c1">%88</i><i class="c3">0o</i><i class="c2">O88</i><i class="c1">%</i>
+ <i class="c2">o</i><i class="c4">°°o</i><i class="c3">oo0O0</i><i class="c2">o</i><i class="c4">O°OO</i><i class="c2">co0</i><i class="c3">O</i><i class="c2">0</i><i class="c3">O</i><i class="c2">80O8</i><i class="c1">@%8@88</i><i class="c3">0</i><i class="c2">0OO</i><i class="c1">%</i><i class="c2">08OOO8</i><i class="c1">8</i><i class="c2">0</i><i class="c1">8</i>
+ <i class="c2">co</i><i class="c3">o</i><i class="c2">O</i><i class="c3">0o</i><i class="c2">080o</i><i class="c4">O</i><i class="c3">0O0o</i><i class="c1">%</i><i class="c2">0OO80OOO</i><i class="c1">88@@%</i><i class="c3">0</i><i class="c2">O000</i><i class="c1">8</i><i class="c2">8O</i><i class="c1">%</i><i class="c2">O0</i><i class="c1">@8%%</i>
+  <i class="c2">oOOO088</i><i class="c1">@</i><i class="c2">c</i><i class="c3">OoO</i><i class="c2">OO8O</i><i class="c1">%%%88@8888</i><i class="c2">8O0O</i><i class="c1">@%%8</i><i class="c2">O</i><i class="c1">@</i><i class="c2">O</i><i class="c1">@88@8</i>
+    <i class="c1">8</i><i class="c2">8</i><i class="c1">@@88@8</i><i class="c2">OO8</i><i class="c1">8%%@8@@8</i><i class="c2">88O88</i><i class="c1">@%8%@%8@8%88%%</i>
+       <i class="c1">%%%88</i><i class="c5">|</i><i class="c1">8888%%8%8  %%%%@@8%%</i><i class="c5">|</i><i class="c1">%8888</i>
+            <i class="c5">|                    |</i>
+      <i class="c5">\     |   /\          /\   |     /</i>
+       <i class="c5">\    |  </i><i class="c7">..     </i><i class="c5">__     </i><i class="c7">..  </i><i class="c5">|    /</i>
+        <i class="c5">&#x27;---|  </i><i class="c7">::    </i><i class="c5">\__/    </i><i class="c7">::  </i><i class="c5">|---&#x27;</i>
+            <i class="c5">|                    |</i>
+             <i class="c5">\                  /</i>
+              <i class="c5">&#x27;---.   __   .---&#x27;</i>
+                 <i class="c5">_|  |  |  |_</i>
+                <i class="c5">(____|  |____)</i></pre></template>
 <noscript>Panel wymaga włączonej obsługi JavaScript.</noscript>
 <script src="/app.js"></script>
 </body>

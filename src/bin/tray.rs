@@ -139,7 +139,7 @@ mod tray {
         }
     }
 
-    /// Brokuł narysowany z kół; kropka w rogu oznacza kłopot albo trwające sprawdzanie.
+    /// Uproszczony brokuł z kopułą z liter „o”; kropka w rogu oznacza kłopot albo trwające sprawdzanie.
     pub fn picture(size: usize, dot: Option<[u8; 3]>) -> Vec<u8> {
         const SUB: usize = 4;
         let shape = |x: f32, y: f32| -> Option<[u8; 3]> {
@@ -149,13 +149,13 @@ mod tray {
                     return Some(c);
                 }
             }
-            if hit(8.0, 11.0, 2.6) || hit(15.0, 6.0, 3.2) || hit(24.0, 11.0, 2.6) {
-                return Some([102, 187, 106]);
+            // Trzy różyczki „o”: jasny brzeg i ciemny środek; środkowa leży z przodu.
+            for (cx, cy, r) in [(16.0, 9.5, 9.0), (8.0, 13.0, 7.5), (24.0, 13.0, 7.5)] {
+                if hit(cx, cy, r) {
+                    return Some(if hit(cx, cy, r - 3.0) { [35, 122, 59] } else { [95, 203, 112] });
+                }
             }
-            if hit(8.0, 13.0, 7.0) || hit(24.0, 13.0, 7.0) || hit(16.0, 8.5, 8.0) || hit(16.0, 16.0, 6.0) {
-                return Some([46, 125, 50]);
-            }
-            ((12.0..20.0).contains(&x) && (18.0..31.0).contains(&y)).then_some([174, 213, 129])
+            ((10.0..22.0).contains(&x) && (18.0..30.5).contains(&y)).then_some([197, 232, 165])
         };
         let mut out = Vec::with_capacity(size * size * 4);
         for y in 0..size {
@@ -197,7 +197,7 @@ mod tray {
         let states: Vec<State> = all().iter().map(|f| f.state.lock().unwrap().clone()).collect();
         let bad = states.iter().filter(|s| matches!(s, State::Trouble(_))).count();
         let (dot, tip) = if bad > 0 {
-            (Some([229, 57, 53]), "Broccolino: problem z synchronizacją, kliknij".to_string())
+            (Some([255, 123, 107]), "Broccolino: problem z synchronizacją, kliknij".to_string())
         } else if states.contains(&State::Starting) {
             (Some([255, 179, 0]), "Broccolino: sprawdzanie zmian…".into())
         } else {
@@ -308,7 +308,7 @@ mod tray {
         fn picture_has_shape_and_dot() {
             let at = |p: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&p[(y * 32 + x) * 4..][..4]).unwrap();
             let p = super::picture(32, None);
-            assert_eq!((p.len(), at(&p, 0, 0)[3], at(&p, 16, 16)), (4096, 0, [50, 125, 46, 255]));
+            assert_eq!((p.len(), at(&p, 0, 0)[3], at(&p, 16, 16)), (4096, 0, [112, 203, 95, 255]));
             assert_eq!(at(&super::picture(32, Some([1, 2, 3])), 24, 24), [3, 2, 1, 255]);
         }
     }

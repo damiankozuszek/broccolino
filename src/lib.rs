@@ -1,6 +1,7 @@
 //! Silnik synchronizacji plików. Opis architektury: README.md.
 pub mod chunk;
 pub mod client;
+pub mod face;
 pub mod meta;
 pub mod net;
 pub mod proto;

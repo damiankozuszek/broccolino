@@ -1,14 +1,24 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use broccolino::client::{init, remote::Remote, Client, Config, Stats};
+use broccolino::face::{fail, line, say, warn, Mood};
 use broccolino::proto::Version;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
+const STYLES: clap::builder::Styles = {
+    use clap::builder::styling::{Color, RgbColor, Style, Styles};
+    const fn ink(r: u8, g: u8, b: u8) -> Style {
+        Style::new().fg_color(Some(Color::Rgb(RgbColor(r, g, b))))
+    }
+    let (stem, leaf, red) = (ink(197, 232, 165).bold(), ink(126, 224, 138), ink(255, 123, 107));
+    Styles::styled().header(stem).usage(stem).literal(leaf).placeholder(ink(143, 178, 150)).valid(leaf).invalid(red).error(red)
+};
+
 /// Klient Broccolino
 #[derive(Parser)]
-#[command(version = broccolino::VERSION)]
+#[command(version = broccolino::VERSION, styles = STYLES)]
 struct Args {
     #[command(subcommand)]
     cmd: Cmd,
@@ -89,20 +99,27 @@ fn show_trash(r: &Remote, items: &[Version], keep: u64, all: bool) {
     for (name, (folder, n, bytes, until)) in rows {
         let left = (until + keep as i64 - now).max(0) / 86400;
         let what = if folder { format!("  (folder, plików: {n})") } else { String::new() };
-        println!("{}  {:>10}  zniknie za {left:>3} dni  {name}{what}", date(until), size(bytes));
+        line(&format!("{}  {:>10}  zniknie za {left:>3} dni  {name}{what}", date(until), size(bytes)));
     }
 }
 
 fn show(s: &Stats, pending: &[&str]) {
     if let Some(t) = s.summary() {
-        println!("{t}");
+        line(&t);
     }
     for p in pending {
-        println!("  oczekuje: {p}");
+        line(&format!("  oczekuje: {p}"));
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        fail(&format!("{e:?}"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     match Args::parse().cmd {
         Cmd::Init { folder, server, library, key_file, device } => {
             let key = std::fs::read_to_string(&key_file).with_context(|| format!("nie można odczytać {}", key_file.display()))?;
@@ -112,16 +129,16 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| "urządzenie".into());
             let device = device.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
             init(&folder, &Config { server, library, device, key: broccolino::util::parse_key(&key)? })?;
-            println!("Połączono. Teraz: broc sync lub broc watch");
+            say(Mood::Happy, "Połączono. Teraz: broc sync lub broc watch");
         }
         Cmd::Sync { folder } => {
             let mut c = Client::open(&folder)?;
             let s = c.sync()?;
             show(&s, &c.pending());
-            println!("Gotowe.");
+            say(if s.conflicts > 0 { Mood::Conflict } else { Mood::Happy }, if s.conflicts > 0 { "Gotowe. W konfliktach zostały obie wersje." } else { "Gotowe." });
         }
         Cmd::Watch { folder } => {
-            println!("Obserwuję {}", folder.display());
+            say(Mood::Happy, &format!("Obserwuję {}", folder.display()));
             let mut old = Vec::new();
             Client::open(&folder)?.watch(|r, pending| {
                 match r {
@@ -131,7 +148,7 @@ fn main() -> Result<()> {
                         show(&s, if fresh { pending } else { &[] });
                         old = pending.iter().map(|s| s.to_string()).collect();
                     }
-                    Err(e) => eprintln!("{e:#}"),
+                    Err(e) => warn(&format!("{e:#}")),
                 }
                 true
             })?;
@@ -143,10 +160,12 @@ fn main() -> Result<()> {
                 autostart::set(f, !off)?;
             }
             match autostart::folders()? {
-                v if v.is_empty() => println!("Żaden folder nie jest synchronizowany w tle."),
+                v if v.is_empty() => say(Mood::Asleep, "Żaden folder nie jest synchronizowany w tle."),
                 v => {
-                    println!("Synchronizowane w tle{}:", if autostart::window().is_null() { " (program jest teraz zatrzymany)" } else { "" });
-                    v.iter().for_each(|f| println!("  {}", f.display()));
+                    let off = autostart::window().is_null();
+                    let mut t = format!("Synchronizowane w tle{}:", if off { " (program jest teraz zatrzymany)" } else { "" });
+                    v.iter().for_each(|f| t += &format!("\n  {}", f.display()));
+                    say(if off { Mood::Asleep } else { Mood::Happy }, &t);
                 }
             }
         }
@@ -158,43 +177,43 @@ fn main() -> Result<()> {
             for v in &items {
                 let note = if v.until.is_none() { "  bieżąca" } else { "" };
                 let old = if v.path.to_lowercase() == r.path.to_lowercase() { String::new() } else { format!("  jako {}", v.path) };
-                println!("{:>8}  {}  {:>10}  {}{old}{note}", v.rev, date(v.time), size(v.size), v.device);
+                line(&format!("{:>8}  {}  {:>10}  {}{old}{note}", v.rev, date(v.time), size(v.size), v.device));
             }
             match items.len() {
-                0 => println!("Serwer nie ma żadnej wersji tego pliku."),
-                _ => println!("Starsze wersje są trzymane {} dni. Przywracanie: broc restore PLIK --version NUMER", keep / 86400),
+                0 => line("Serwer nie ma żadnej wersji tego pliku."),
+                _ => line(&format!("Starsze wersje są trzymane {} dni. Przywracanie: broc restore PLIK --version NUMER", keep / 86400)),
             }
         }
         Cmd::Trash { folder, all } => {
             let mut r = Remote::open(&folder)?;
             let (items, keep) = r.trash()?;
             if items.is_empty() {
-                println!("Kosz jest pusty.");
+                say(Mood::Happy, "Kosz jest pusty.");
             }
             show_trash(&r, &items, keep, all);
         }
         Cmd::Restore { path, version } => match Remote::open(&path)?.restore(version)? {
-            0 => println!("Nie było czego przywracać."),
-            n => println!("Przywrócono na serwerze plików: {n}. Na dysk trafią przy synchronizacji (watch zrobi to od razu)."),
+            0 => line("Nie było czego przywracać."),
+            n => line(&format!("Przywrócono na serwerze plików: {n}. Na dysk trafią przy synchronizacji (watch zrobi to od razu).")),
         },
         Cmd::EmptyTrash { folder } => {
             let mut r = Remote::open(&folder)?;
             r.path.clear(); // kosz jest wspólny dla całej biblioteki
             let items = r.trash()?.0;
             if items.is_empty() {
-                println!("Kosz jest pusty.");
+                say(Mood::Happy, "Kosz jest pusty.");
                 return Ok(());
             }
             let total = items.iter().map(|v| v.size).sum();
-            println!("Plików w koszu całej biblioteki: {} ({}). Po usunięciu nie da się ich odzyskać.", items.len(), size(total));
+            line(&format!("Plików w koszu całej biblioteki: {} ({}). Po usunięciu nie da się ich odzyskać.", items.len(), size(total)));
             print!("Wpisz TAK, aby usunąć trwale: ");
             std::io::stdout().flush()?;
             let mut s = String::new();
             std::io::stdin().read_line(&mut s)?;
             if s.trim() == "TAK" {
-                println!("Usunięto plików: {}. Serwer zwolni miejsce przy czyszczeniu.", r.empty_trash()?);
+                line(&format!("Usunięto plików: {}. Serwer zwolni miejsce przy czyszczeniu.", r.empty_trash()?));
             } else {
-                println!("Nic nie usunięto.");
+                line("Nic nie usunięto.");
             }
         }
     }

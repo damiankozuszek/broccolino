@@ -14,6 +14,17 @@ function el(tag, props = {}, ...kids) {
   return e;
 }
 
+/** Mały brokuł ze znaków; mina mówi, co się dzieje. */
+const moods = { ok: ["^ ^", "u", "\\/"], sleep: ["- -", "_", "||"], warn: ["O O", "~", "/\\"], bad: ["x x", "^", "/\\"] };
+function face(mood) {
+  const [eyes, mouth, [l, r]] = moods[mood];
+  return el("pre", { class: "face " + mood, "aria-hidden": "true" },
+    el("span", { class: "crown" }, "   .oOOOo.   \n .oO0OOO0Oo. \n(O0OOO0OOO0O)\n"),
+    el("span", { class: "stem" }, " `~|     |~` \n  " + l + "| " + eyes + " |" + r + "  \n   |  " + mouth + "  |   \n   '-----'   "));
+}
+const empty = (mood, ...kids) => el("div", { class: "card empty" }, face(mood), el("div", {}, ...kids));
+$("mark").append(face("ok"));
+
 class ApiError extends Error {
   constructor(code, text) { super(text); this.code = code; }
 }
@@ -90,14 +101,14 @@ async function signIn(reset) {
   dialog.close();
   $("top").hidden = true;
   let st;
-  try { st = await api("state"); } catch (e) { return void main.replaceChildren(el("div", { class: "card login" }, el("p", {}, e.message), action("Spróbuj ponownie", "", start))); }
+  try { st = await api("state"); } catch (e) { return void main.replaceChildren(empty("bad", el("p", {}, e.message), action("Spróbuj ponownie", "", start))); }
   if (st.login) return start();
   const setup = !st.configured || reset;
   const err = el("p", { class: "error", role: "alert" });
   const key = el("input", { type: "password", autocomplete: "off", spellcheck: "false", required: true });
   const pass = el("input", { type: "password", autocomplete: setup ? "new-password" : "current-password", minlength: setup ? 10 : false, required: true });
   const send = el("button", { type: "submit" }, setup ? "Ustaw hasło" : "Zaloguj");
-  main.replaceChildren(el("form", {
+  main.replaceChildren(el("div", { class: "gate" }, $("big").content.cloneNode(true), el("form", {
     class: "card login",
     onsubmit: async e => {
       e.preventDefault();
@@ -109,14 +120,14 @@ async function signIn(reset) {
       } catch (x) { err.textContent = x.message; } finally { send.disabled = false; }
     },
   },
-    el("img", { src: "/icon.svg", alt: "", width: 56, height: 56 }),
+    el("p", { class: "word" }, "broccolino"),
     el("h1", {}, setup ? "Ustaw hasło panelu" : "Zaloguj się"),
     setup && el("p", { class: "soft" }, "Potwierdź kluczem dostępu z pliku key.txt, że to Twój serwer. Potem wystarczy hasło."),
     setup && el("label", {}, "Klucz dostępu", key),
     el("label", {}, setup ? "Nowe hasło (co najmniej 10 znaków)" : "Hasło", pass),
     err, send,
     st.configured && el("button", { type: "button", class: "quiet", onclick: () => signIn(!reset) }, reset ? "Wróć do logowania" : "Nie pamiętam hasła"),
-  ));
+  )));
   (setup ? key : pass).focus();
 }
 
@@ -129,16 +140,24 @@ const at = (id, tab, path = "") => "#/" + id + "/" + tab + (path ? "/" + path.sp
 async function home() {
   const o = await api("overview");
   document.title = "Broccolino";
-  return [
+  const n = new Set(o.libraries.flatMap(l => l.devices)).size;
+  const hello = [face(o.libraries.length && !n ? "sleep" : "ok"), el("div", {},
     el("h1", {}, "Biblioteki"),
-    el("p", { class: "soft" }, "Dane na dysku serwera: " + size(o.disk) + ", razem z koszem i poprzednimi wersjami."),
-    o.libraries.length ? el("div", { class: "libs" }, o.libraries.map(l => el("a", { class: "card lib", href: at(l.id, "pliki") },
-      el("h2", {}, l.name),
-      el("div", { class: "big" }, size(l.bytes)),
-      el("div", { class: "soft" }, files(l.files)),
-      el("p", { class: "soft small" }, l.last ? "Ostatnia zmiana: " + ago(l.last.time) + ", " + l.last.device : "Jeszcze bez zmian"),
-      l.devices.map(d => el("span", { class: "online" }, d + " – połączone")),
-    ))) : el("div", { class: "card empty" }, "Nie ma jeszcze żadnej biblioteki. Powstanie, gdy połączysz pierwszy folder poleceniem broc init."),
+    el("p", {}, n ? "Połączone urządzenia: " + n + "." : "Żadne urządzenie nie jest teraz połączone."),
+    el("p", { class: "soft small" }, "Dane na dysku serwera: " + size(o.disk) + ", razem z koszem i poprzednimi wersjami."))];
+  return [
+    el("div", { class: "hello" }, hello),
+    o.libraries.length ? el("div", { class: "card" }, el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "biblioteka"), el("th", { class: "wide" }, "pliki"), el("th", {}, "rozmiar"),
+        el("th", { class: "wide" }, "połączone"), el("th", {}, "zmiana"))),
+      el("tbody", {}, o.libraries.map(l => el("tr", {},
+        el("td", {}, el("a", { href: at(l.id, "pliki") }, l.name),
+          l.devices.length > 0 && el("span", { class: "sub soft small" }, "połączone: " + l.devices.join(", "))),
+        el("td", { class: "num wide" }, l.files.toLocaleString("pl")),
+        el("td", { class: "num" }, size(l.bytes)),
+        el("td", { class: "wide" + (l.devices.length ? "" : " soft") }, l.devices.join(", ") || "brak"),
+        el("td", {}, l.last ? ago(l.last.time) : "brak", l.last && el("div", { class: "soft small" }, l.last.device)),
+      ))))) : el("div", { class: "card empty" }, "Nie ma jeszcze żadnej biblioteki. Powstanie, gdy połączysz pierwszy folder poleceniem broc init."),
   ];
 }
 
@@ -164,17 +183,17 @@ async function filesView(lib, path) {
   try { items = await api("list", { lib: lib.id, path }); }
   catch (e) {
     if (e.code !== 404) throw e;
-    return [el("div", { class: "card empty" }, "Tego folderu już nie ma. ", el("a", { href: at(lib.id, "pliki") }, "Pokaż całą bibliotekę"))];
+    return [empty("warn", "Tego folderu już nie ma. ", el("a", { href: at(lib.id, "pliki") }, "Pokaż całą bibliotekę"))];
   }
   const full = n => path ? path + "/" + n : n;
   const parts = path ? path.split("/") : [];
   const crumbs = path && el("p", { class: "crumbs" }, el("a", { href: at(lib.id, "pliki") }, lib.name),
     parts.flatMap((p, i) => [" / ", i === parts.length - 1 ? p : el("a", { href: at(lib.id, "pliki", parts.slice(0, i + 1).join("/")) }, p)]));
-  if (!items.length) return [crumbs, el("div", { class: "card empty" }, "Ten folder jest pusty.")];
+  if (!items.length) return [crumbs, empty("ok", "Ten folder jest pusty.")];
   items.sort(order);
   return [crumbs, long(items, f => el("li", {},
-    el("span", { class: "name file" }, el("span", { "aria-hidden": "true" }, f.dir ? "📁" : "📄"),
-      f.dir ? el("a", { class: "link", href: at(lib.id, "pliki", full(f.name)) }, f.name)
+    el("span", { class: "name" },
+      f.dir ? el("a", { class: "link dir", href: at(lib.id, "pliki", full(f.name)) }, f.name + "/")
         : el("button", { class: "link", type: "button", onclick: () => details(lib, full(f.name)).catch(failed) }, f.name)),
     el("span", { class: "soft small num" }, f.dir ? "" : size(f.size)),
     el("span", { class: "soft small num wide" }, f.dir ? "" : date(f.time)),
@@ -215,7 +234,7 @@ async function details(lib, path) {
 
 async function recentView(lib) {
   const items = await api("recent", { lib: lib.id });
-  if (!items.length) return [el("div", { class: "card empty" }, "Nie było jeszcze żadnych zmian.")];
+  if (!items.length) return [empty("sleep", "Nie było jeszcze żadnych zmian.")];
   return [long(items, r => el("li", {},
     el("span", { class: "name" }, r.path,
       el("span", { class: "sub soft small" }, (r.size === null ? "usunięto" : r.from ? "przeniesiono z: " + r.from : "zapisano, " + size(r.size)) + " · " + r.device)),
@@ -225,7 +244,7 @@ async function recentView(lib) {
 
 async function trashView(lib) {
   const t = await api("trash", { lib: lib.id });
-  if (!t.items.length) return [el("div", { class: "card empty" }, "Kosz jest pusty.")];
+  if (!t.items.length) return [empty("ok", "Kosz jest pusty.")];
   const total = t.items.reduce((a, v) => a + v.size, 0);
   const restore = async path => {
     const r = await api("restore", null, { lib: lib.id, path });
@@ -291,7 +310,7 @@ async function render() {
     view = id ? await library(Number(id), tab || "pliki", rest.map(decodeURIComponent).join("/")) : await home();
   } catch (e) {
     if (e.code === 401) return;
-    view = [el("div", { class: "card empty" }, el("p", {}, e.message), action("Spróbuj ponownie", "", render))];
+    view = [empty("bad", el("p", {}, e.message), action("Spróbuj ponownie", "", render))];
   }
   // Wolniejsza odpowiedź na poprzednie kliknięcie nie może zastąpić nowszego widoku.
   if (mine === turn) main.replaceChildren(...view.filter(Boolean));
