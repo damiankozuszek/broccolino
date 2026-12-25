@@ -318,7 +318,7 @@ impl Panel {
         let text = |k: &str| body[k].as_str().unwrap_or("");
         let user = self.user(rq)?;
         if path == "/api/state" && !post {
-            let me = user.as_ref().map(|u| json!({ "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner() }));
+            let me = user.as_ref().map(|u| json!({ "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner(), "avatar": accounts::avatar(u) }));
             return Ok(json!({
                 "setup": self.sh.accounts.owner()?.is_none(),
                 "old_password": self.sh.data.join("panel.json").exists(),
@@ -398,7 +398,7 @@ impl Panel {
             }
             (false, "/api/shares") => {
                 let g = self.sh.shares.read().unwrap().clone();
-                let person = |id: i64| anyhow::Ok(self.sh.accounts.get(id)?.map_or(json!({}), |u| json!({ "id": id, "name": u.name, "email": accounts::masked(&u.email) })));
+                let person = |id: i64| anyhow::Ok(self.sh.accounts.get(id)?.map_or(json!({}), |u| json!({ "id": id, "name": u.name, "email": accounts::masked(&u.email), "avatar": accounts::avatar(&u) })));
                 let mut out = Vec::new();
                 for m in g.iter().filter(|m| m.user == user.id) {
                     let mut v = json!({ "id": m.share, "path": m.path, "mine": m.owner, "write": m.write });
@@ -418,7 +418,7 @@ impl Panel {
             }
             (false, "/api/people") => {
                 let v = self.sh.accounts.find(args.get("q").map_or("", String::as_str), user.id)?;
-                Ok(v.iter().map(|u| json!({ "id": u.id, "name": u.name, "email": accounts::masked(&u.email) })).collect())
+                Ok(v.iter().map(|u| json!({ "id": u.id, "name": u.name, "email": accounts::masked(&u.email), "avatar": accounts::avatar(u) })).collect())
             }
             (true, "/api/share") => {
                 if !valid_path(at) {
@@ -485,7 +485,7 @@ impl Panel {
                     let used = self.sh.space(&u.space)?.meta.used()?;
                     let seen = acc.devices(u.id)?.iter().map(|d| d.seen).max();
                     Ok(json!({ "id": u.id, "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner(), "quota": u.quota, "blocked": u.blocked,
-                        "used": used, "created": u.created, "active": u.has_password, "seen": seen }))
+                        "avatar": accounts::avatar(u), "used": used, "created": u.created, "active": u.has_password, "seen": seen }))
                 }).collect::<Result<Vec<Value>>>()?;
                 Ok(json!({ "users": users, "me": me.id, "disk": self.sh.store.disk_bytes() }))
             }

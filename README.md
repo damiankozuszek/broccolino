@@ -34,9 +34,12 @@ administratora. Zrób jego kopię w bezpiecznym miejscu: pozwala odzyskać to ko
 
 ### Panel WWW
 
-Panel działa pod adresem `http://ADRES_SERWERA:7421`. Loguje się do niego e-mailem i hasłem. Panel pokazuje drzewo folderów, pliki, ostatnie zmiany i połączone urządzenia. Pozwala pobierać pliki, przywracać
-wersje, zarządzać koszem i usuwać foldery (trafiają do kosza). Nie służy do wysyłania plików. Motyw jasny albo ciemny wybiera się w prawym górnym rogu.
+Panel działa pod adresem `http://ADRES_SERWERA:7421`. Loguje się do niego e-mailem i hasłem. Po zalogowaniu widać jedno drzewo folderów i plików: strzałka rozwija folder na miejscu, a nazwa go otwiera.
 
+- **Trzy kropki** przy pliku lub folderze: pobieranie, poprzednie wersje, udostępnianie, ostatnie zmiany i usuwanie (do kosza).
+- **Awatar** w prawym górnym rogu: ostatnie zmiany, kosz, urządzenia, hasło, motyw jasny albo ciemny, a dla administratorów
+  także zarządzanie kontami.
+- Panel nie służy do wysyłania plików.
 - Port 7421 nie szyfruje ruchu, więc hasło jest widoczne w sieci. Nie wystawiaj go do internetu. Do dostępu spoza domu użyj
   VPN albo proxy z HTTPS, które przekazuje nagłówek `X-Forwarded-Proto`.
 - Po restarcie serwera trzeba zalogować się ponownie. Panel wyłącza usunięcie portu 7421 z `ports`.
@@ -60,7 +63,7 @@ Każde konto ma własne pliki, historię i kosz. Nikt, także administrator, nie
 
 ### Udostępnianie
 
-W panelu otwórz folder, wybierz „Udostępnij…” i wpisz kilka liter imienia
+W panelu kliknij trzy kropki przy folderze, wybierz „Udostępnij…” i wpisz kilka liter imienia
 osoby, która ma konto na tym serwerze, albo cały jej e-mail. Wybierasz, czy może
 zmieniać pliki, czy tylko je oglądać.
 

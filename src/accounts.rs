@@ -377,6 +377,11 @@ fn plain(s: &str) -> String {
     s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ").chars().map(c).collect()
 }
 
+/// Ziarno, z którego panel rysuje awatar: stałe dla konta i nic o nim niemówiące.
+pub fn avatar(u: &User) -> String {
+    crate::util::to_hex(&blake3::hash(format!("awatar {} {}", u.id, u.created).as_bytes()).as_bytes()[..12])
+}
+
 /// Adres, po którym odróżnisz dwie osoby o tym samym imieniu, ale go nie poznasz.
 pub fn masked(mail: &str) -> String {
     let (name, host) = mail.split_once('@').unwrap_or((mail, ""));
