@@ -183,6 +183,15 @@ cargo test chaos_many -- --ignored
 python tools/bench.py target\release
 ```
 
+Podgląd zmian bez wydawania wersji: próbny serwer z panelem i przykładowymi plikami, tylko na tym komputerze.
+
+```powershell
+python tools/podglad.py
+```
+
+Zmiany w `src/server/panel` widać po odświeżeniu strony, a po zmianie kodu program sam się buduje i uruchamia.
+Dane leżą w `broccolino-podglad` w katalogu użytkownika; `--od-nowa` tworzy je jeszcze raz.
+
 `BROC_TRACE=1` przed `broc sync` wypisuje czas każdego etapu.
 
 Uwaga na NTFS: kilka wątków przenoszących pliki do **tego samego** folderu działa ok. 36 razy wolniej niż wątki

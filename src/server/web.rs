@@ -81,6 +81,13 @@ fn attachment(name: &str) -> String {
     format!("attachment; filename*=UTF-8''{enc}")
 }
 
+/// Tylko wersja robocza: plik panelu prosto z katalogu źródeł, żeby poprawkę było widać po
+/// odświeżeniu strony (tools/podglad.py). Nazwa pochodzi zawsze z listy zasobów panelu.
+fn draft(name: &str) -> Option<Vec<u8>> {
+    let dir = std::env::var_os("BROC_PANEL").filter(|_| cfg!(debug_assertions))?;
+    std::fs::read(Path::new(&dir).join(name)).ok()
+}
+
 /// Treść pliku czytana z paczek blok po bloku.
 struct Blocks {
     sh: Arc<Shared>,
@@ -147,6 +154,8 @@ impl Panel {
             _ => None,
         };
         if let (Some((kind, body)), Method::Get) = (asset, rq.method()) {
+            let fresh = draft(if path == "/" { "index.html" } else { &path[1..] });
+            let body = fresh.as_deref().unwrap_or(body);
             let mut h = common();
             if kind == "font/woff2" {
                 h.retain(|x| !x.field.equiv("Cache-Control"));
