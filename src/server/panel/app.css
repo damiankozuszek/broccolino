@@ -93,7 +93,8 @@ ul.rows > li:first-child { border-top: 0; }
 .link:hover { text-decoration: underline; }
 .link:focus-visible { outline: 3px solid var(--green); outline-offset: 2px; border-radius: 4px; }
 .dir { color: var(--stem); font-weight: 700; }
-section + section { margin-top: 26px; }
+section + section, .card + section { margin-top: 26px; }
+.end { margin-top: 22px; }
 .empty { padding: 36px 20px; text-align: center; color: var(--soft); }
 .empty .face { display: inline-block; margin-bottom: 14px; text-align: left; }
 .actions { display: flex; gap: 8px; }

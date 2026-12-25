@@ -26,15 +26,15 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Połącz folder z biblioteką na serwerze
+    /// Połącz folder z serwerem: z całym drzewem albo z wybranym folderem
     Init {
         folder: PathBuf,
         /// Adres serwera, np. 192.168.1.10:7420
         #[arg(long)]
         server: String,
-        /// Nazwa biblioteki (powstanie, jeśli jej nie ma)
-        #[arg(long)]
-        library: String,
+        /// Folder na serwerze, np. Dom/Zdjęcia (powstanie, jeśli go nie ma); bez tego całe drzewo
+        #[arg(long, default_value = "/", hide_default_value = true, alias = "library")]
+        path: String,
         /// Plik z kluczem skopiowany z serwera (key.txt)
         #[arg(long)]
         key_file: PathBuf,
@@ -121,14 +121,14 @@ fn main() {
 
 fn run() -> Result<()> {
     match Args::parse().cmd {
-        Cmd::Init { folder, server, library, key_file, device } => {
+        Cmd::Init { folder, server, path, key_file, device } => {
             let key = std::fs::read_to_string(&key_file).with_context(|| format!("nie można odczytać {}", key_file.display()))?;
             let device = device
                 .or_else(|| std::env::var("COMPUTERNAME").ok())
                 .or_else(|| std::env::var("HOSTNAME").ok())
                 .unwrap_or_else(|| "urządzenie".into());
             let device = device.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
-            init(&folder, &Config { server, library, device, key: broccolino::util::parse_key(&key)? })?;
+            init(&folder, &Config { server, remote: path, device, key: broccolino::util::parse_key(&key)? })?;
             say(Mood::Happy, "Połączono. Teraz: broc sync lub broc watch");
         }
         Cmd::Sync { folder } => {
@@ -198,14 +198,14 @@ fn run() -> Result<()> {
         },
         Cmd::EmptyTrash { folder } => {
             let mut r = Remote::open(&folder)?;
-            r.path.clear(); // kosz jest wspólny dla całej biblioteki
+            r.path.clear(); // zawsze cały połączony folder
             let items = r.trash()?.0;
             if items.is_empty() {
                 say(Mood::Happy, "Kosz jest pusty.");
                 return Ok(());
             }
             let total = items.iter().map(|v| v.size).sum();
-            line(&format!("Plików w koszu całej biblioteki: {} ({}). Po usunięciu nie da się ich odzyskać.", items.len(), size(total)));
+            line(&format!("Plików w koszu całego połączonego folderu: {} ({}). Po usunięciu nie da się ich odzyskać.", items.len(), size(total)));
             print!("Wpisz TAK, aby usunąć trwale: ");
             std::io::stdout().flush()?;
             let mut s = String::new();

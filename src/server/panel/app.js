@@ -68,7 +68,7 @@ function ago(t) {
 const base = p => p.slice(p.lastIndexOf("/") + 1);
 const parent = p => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
 const daysLeft = (v, keep) => Math.max(0, Math.floor((v.until + keep - Date.now() / 1000) / 86400));
-const download = (lib, path, rev) => "/api/download?" + query({ lib, path, rev });
+const download = (path, rev) => "/api/download?" + query({ path, rev });
 
 let toastTimer;
 function toast(text) {
@@ -110,11 +110,11 @@ themeLabel();
 
 /** Gałąź drzewa. Podfoldery wczytuje dopiero przy rozwinięciu. */
 class Branch {
-  constructor(lib, name, path) {
-    Object.assign(this, { lib, name, path, kids: new Map(), known: false });
+  constructor(name, path) {
+    Object.assign(this, { name, path, kids: new Map(), known: false });
     this.list = el("ul", { hidden: true });
     this.toggle = el("button", { type: "button", onclick: () => this.open(this.list.hidden).catch(failed) });
-    this.link = el("a", { href: at(lib, "pliki", path) }, name);
+    this.link = el("a", { href: at("pliki", path) }, name);
     this.item = el("li", {}, el("div", { class: "node" }, this.toggle, this.link), this.list);
     this.draw();
   }
@@ -127,13 +127,13 @@ class Branch {
   }
   async open(yes) {
     // Każde rozwinięcie pyta serwer od nowa, więc drzewo nie pokazuje dawno usuniętych folderów.
-    if (yes) this.fill(await api("list", { lib: this.lib, path: this.path }));
+    if (yes) this.fill(await api("list", { path: this.path }));
     this.list.hidden = !yes || !this.kids.size;
     this.draw();
   }
   fill(items) {
-    grow(this.list, this.kids, items.filter(i => i.dir).map(i => [i.name, i.name]),
-      name => new Branch(this.lib, name, this.path ? this.path + "/" + name : name));
+    grow(this.list, this.kids, items.filter(i => i.dir).map(i => i.name),
+      name => new Branch(name, this.path ? this.path + "/" + name : name));
     this.known = true;
     if (!this.kids.size) this.list.hidden = true;
     this.draw();
@@ -142,15 +142,15 @@ class Branch {
 
 /** Dopasowuje gałęzie do listy z serwera; te, które zostają, zachowują swoje rozwinięcie. */
 function grow(list, kids, wanted, make) {
-  const keys = new Set(wanted.map(w => w[0]));
-  for (const [k, n] of kids) if (!keys.has(k)) { n.item.remove(); kids.delete(k); }
+  const names = new Set(wanted);
+  for (const [k, n] of kids) if (!names.has(k)) { n.item.remove(); kids.delete(k); }
   let added = false;
-  for (const [k, name] of wanted) if (!kids.has(k)) { kids.set(k, make(name, k)); added = true; }
+  for (const name of wanted) if (!kids.has(name)) { kids.set(name, make(name)); added = true; }
   if (added) list.append(...[...kids.values()].sort((a, b) => a.name.localeCompare(b.name, "pl", { numeric: true })).map(n => n.item));
 }
 
 const tops = new Map();
-const plant = o => grow($("tree"), tops, o.libraries.map(l => [l.id, l.name]), (name, id) => new Branch(id, name, ""));
+const plant = o => grow($("tree"), tops, o.folders.map(f => f.name), name => new Branch(name, name));
 function uproot() {
   tops.clear();
   $("tree").replaceChildren();
@@ -158,9 +158,9 @@ function uproot() {
 }
 
 /** Rozwija drzewo do oglądanego folderu i zaznacza go. */
-async function reveal(id, path, mine) {
-  let n = tops.get(id);
-  const parts = path ? path.split("/") : [];
+async function reveal(path, mine) {
+  const parts = path.split("/");
+  let n = tops.get(parts.shift());
   for (const p of parts) {
     if (!n) break;
     if (n.list.hidden || !n.kids.has(p)) await n.open(true);
@@ -221,72 +221,86 @@ $("logout").addEventListener("click", async () => { try { await api("logout", nu
 
 // ---- widoki ----
 
-const at = (id, tab, path = "") => "#/" + id + "/" + tab + (path ? "/" + path.split("/").map(encodeURIComponent).join("/") : "");
+const at = (tab, path = "") => path || tab !== "pliki" ? "#/" + tab + (path ? "/" + path.split("/").map(encodeURIComponent).join("/") : "") : "#/";
+const tabs = [["pliki", "Pliki"], ["zmiany", "Ostatnie zmiany"], ["kosz", "Kosz"]];
 
-async function home() {
+async function page(tab, path) {
   const o = await api("overview");
   plant(o);
-  document.title = "Broccolino";
-  const n = new Set(o.libraries.flatMap(l => l.devices)).size;
-  const hello = [face(o.libraries.length && !n ? "sleep" : "ok"), el("div", {},
-    el("h1", {}, "Pliki"),
-    el("p", {}, n ? "Połączone urządzenia: " + n + "." : "Żadne urządzenie nie jest teraz połączone."),
-    el("p", { class: "soft small" }, "Dane na dysku serwera: " + size(o.disk) + ", razem z koszem i poprzednimi wersjami."))];
+  const name = path ? base(path) : "Pliki";
+  document.title = path ? name + " – Broccolino" : "Broccolino";
+  const parts = path ? path.split("/") : [];
+  const crumbs = path && el("p", { class: "crumbs small" }, el("a", { href: "#/" }, "Pliki"),
+    parts.flatMap((p, i) => [" / ", i === parts.length - 1 ? p : el("a", { href: at("pliki", parts.slice(0, i + 1).join("/")) }, p)]));
+  const n = o.devices.length;
+  const head = path ? el("h1", {}, name) : el("div", { class: "hello" }, face(o.folders.length && !n ? "sleep" : "ok"), el("div", {},
+    el("h1", {}, name),
+    el("p", {}, n ? "Połączone urządzenia: " + o.devices.join(", ") + "." : "Żadne urządzenie nie jest teraz połączone."),
+    el("p", { class: "soft small" }, "Dane na dysku serwera: " + size(o.disk) + ", razem z koszem i poprzednimi wersjami.")));
+  const view = { pliki: path ? filesView : homeView, zmiany: recentView, kosz: trashView }[tab] || filesView;
   return [
-    el("div", { class: "hello" }, hello),
-    o.libraries.length ? el("div", { class: "card" }, el("table", {},
+    crumbs, head,
+    el("nav", { class: "tabs", "aria-label": "Widok folderu" }, tabs.map(([t, n]) => el("a", { href: at(t, path), "aria-current": t === tab && "page" }, n))),
+    ...await view(path, o),
+  ];
+}
+
+/** Foldery główne z podsumowaniem, a pod nimi pliki leżące luzem. */
+async function homeView(_, o) {
+  const loose = (await api("list")).filter(f => !f.dir).sort(order);
+  return [
+    o.folders.length > 0 && el("div", { class: "card" }, el("table", {},
       el("thead", {}, el("tr", {}, el("th", {}, "folder"), el("th", { class: "wide" }, "pliki"), el("th", {}, "rozmiar"),
         el("th", { class: "wide" }, "połączone"), el("th", {}, "zmiana"))),
-      el("tbody", {}, o.libraries.map(l => el("tr", {},
-        el("td", {}, el("a", { href: at(l.id, "pliki") }, l.name),
+      el("tbody", {}, o.folders.sort((a, b) => a.name.localeCompare(b.name, "pl", { numeric: true })).map(l => el("tr", {},
+        el("td", {}, el("a", { href: at("pliki", l.name) }, l.name),
           l.devices.length > 0 && el("span", { class: "sub soft small" }, "połączone: " + l.devices.join(", "))),
         el("td", { class: "num wide" }, l.files.toLocaleString("pl")),
         el("td", { class: "num" }, size(l.bytes)),
         el("td", { class: "wide" + (l.devices.length ? "" : " soft") }, l.devices.join(", ") || "brak"),
         el("td", {}, l.last ? ago(l.last.time) : "brak", l.last && el("div", { class: "soft small" }, l.last.device)),
-      ))))) : el("div", { class: "card empty" }, "Nie ma jeszcze żadnego folderu. Pojawi się, gdy połączysz pierwszy poleceniem broc init."),
-  ];
-}
-
-const tabs = [["pliki", "Pliki"], ["zmiany", "Ostatnie zmiany"], ["kosz", "Kosz"], ["ustawienia", "Ustawienia"]];
-
-async function library(id, tab, path) {
-  const o = await api("overview"), lib = o.libraries.find(l => l.id === id);
-  plant(o);
-  if (!lib) return [el("h1", {}, "Nie ma takiego folderu"), el("p", {}, el("a", { href: "#/" }, "Wróć do wszystkich plików"))];
-  document.title = (path ? base(path) : lib.name) + " – Broccolino";
-  const parts = path ? path.split("/") : [];
-  const crumbs = [el("a", { href: "#/" }, "Pliki"), " / ", parts.length ? el("a", { href: at(id, "pliki") }, lib.name) : lib.name,
-    ...parts.flatMap((p, i) => [" / ", i === parts.length - 1 ? p : el("a", { href: at(id, "pliki", parts.slice(0, i + 1).join("/")) }, p)])];
-  const view = { pliki: filesView, zmiany: recentView, kosz: trashView, ustawienia: settingsView }[tab] || filesView;
-  return [
-    el("p", { class: "crumbs small" }, crumbs),
-    el("h1", {}, path ? base(path) : lib.name),
-    // Historia, kosz i ustawienia dotyczą całego folderu głównego, więc w podfolderach nie ma tych zakładek.
-    !path && el("nav", { class: "tabs", "aria-label": "Widok folderu" }, tabs.map(([t, n]) => el("a", { href: at(id, t), "aria-current": t === tab && "page" }, n))),
-    ...await view(lib, path, o),
+      ))))),
+    loose.length > 0 && el("section", {}, long(loose, f => fileRow("", f))),
+    !o.folders.length && !loose.length && el("div", { class: "card empty" }, "Nie ma jeszcze żadnych plików. Pojawią się, gdy połączysz pierwszy folder poleceniem broc init."),
   ];
 }
 
 const order = (a, b) => b.dir - a.dir || a.name.localeCompare(b.name, "pl", { numeric: true });
 
-async function filesView(lib, path) {
+const fileRow = (dir, f) => {
+  const path = dir ? dir + "/" + f.name : f.name;
+  return el("li", {},
+    el("span", { class: "name" },
+      f.dir ? el("a", { class: "link dir", href: at("pliki", path) }, f.name + "/")
+        : el("button", { class: "link", type: "button", onclick: () => details(path).catch(failed) }, f.name)),
+    el("span", { class: "soft small num" }, f.dir ? "" : size(f.size)),
+    el("span", { class: "soft small num wide" }, f.dir ? "" : date(f.time)));
+};
+
+async function filesView(path, o) {
   let items;
-  try { items = await api("list", { lib: lib.id, path }); }
+  try { items = await api("list", { path }); }
   catch (e) {
     if (e.code !== 404) throw e;
-    return [empty("warn", "Tego folderu już nie ma. ", el("a", { href: at(lib.id, "pliki") }, "Pokaż folder " + lib.name))];
+    return [empty("warn", "Tego folderu już nie ma. ", el("a", { href: "#/" }, "Pokaż wszystkie pliki"))];
   }
-  const full = n => path ? path + "/" + n : n;
-  if (!items.length) return [empty("ok", "Ten folder jest pusty.")];
   items.sort(order);
-  return [long(items, f => el("li", {},
-    el("span", { class: "name" },
-      f.dir ? el("a", { class: "link dir", href: at(lib.id, "pliki", full(f.name)) }, f.name + "/")
-        : el("button", { class: "link", type: "button", onclick: () => details(lib, full(f.name)).catch(failed) }, f.name)),
-    el("span", { class: "soft small num" }, f.dir ? "" : size(f.size)),
-    el("span", { class: "soft small num wide" }, f.dir ? "" : date(f.time)),
-  ))];
+  return [
+    items.length ? long(items, f => fileRow(path, f)) : empty("ok", "Ten folder jest pusty."),
+    el("p", { class: "end" }, action("Usuń folder…", "quiet", () => removeFolder(path, o.keep.deleted))),
+  ];
+}
+
+function removeFolder(path, keep) {
+  openDialog("Usunąć folder „" + base(path) + "”?",
+    el("p", {}, "Zniknie z serwera i z urządzeń, które synchronizują go jako część większego folderu. Pliki będą w koszu przez " + plural(Math.round(keep / 86400), "dzień", "dni", "dni") + "."),
+    el("p", {}, "Urządzenia połączone dokładnie z tym folderem albo z jego częścią zachowają swoje pliki, ale przestaną je synchronizować."),
+    el("div", { class: "foot" }, closeButton("Anuluj"), action("Usuń folder", "danger", async () => {
+      await api("delete", null, { path });
+      dialog.close();
+      toast("Przeniesiono do kosza folder " + base(path) + ".");
+      location.hash = at("pliki", parent(path));
+    })));
 }
 
 /** Długa lista po 500 wierszy, żeby przeglądarka nie stanęła na folderze z tysiącami plików. */
@@ -302,17 +316,17 @@ function long(items, row) {
   return box;
 }
 
-async function details(lib, path) {
-  const v = await api("versions", { lib: lib.id, path });
+async function details(path) {
+  const v = await api("versions", { path });
   openDialog(base(path),
     el("p", { class: "soft small" }, "Poprzednie wersje są przechowywane " + plural(Math.round(v.keep / 86400), "dzień", "dni", "dni") + "."),
     el("ul", { class: "rows" }, v.items.map(x => el("li", {},
       el("span", { class: "name" }, date(x.time), x.until === null && el("strong", {}, " – obecna"),
         el("span", { class: "sub soft small" }, size(x.size) + ", " + x.device + (x.path === path ? "" : ", wtedy: " + x.path))),
       el("span", { class: "actions" },
-        el("a", { class: "button quiet", href: download(lib.id, path, x.until === null ? undefined : x.rev), download: true }, "Pobierz"),
+        el("a", { class: "button quiet", href: download(path, x.until === null ? undefined : x.rev), download: true }, "Pobierz"),
         x.until !== null && action("Przywróć", "quiet", async () => {
-          await api("restore", null, { lib: lib.id, path, rev: x.rev });
+          await api("restore", null, { path, rev: x.rev });
           dialog.close();
           toast("Przywrócono wersję z " + date(x.time) + ". Trafi na wszystkie urządzenia.");
           await render();
@@ -321,8 +335,8 @@ async function details(lib, path) {
     el("div", { class: "foot" }, closeButton()));
 }
 
-async function recentView(lib) {
-  const items = await api("recent", { lib: lib.id });
+async function recentView(dir) {
+  const items = await api("recent", { path: dir });
   if (!items.length) return [empty("sleep", "Nie było jeszcze żadnych zmian.")];
   return [long(items, r => el("li", {},
     el("span", { class: "name" }, r.path,
@@ -331,12 +345,12 @@ async function recentView(lib) {
   ))];
 }
 
-async function trashView(lib) {
-  const t = await api("trash", { lib: lib.id });
+async function trashView(dir) {
+  const t = await api("trash", { path: dir });
   if (!t.items.length) return [empty("ok", "Kosz jest pusty.")];
   const total = t.items.reduce((a, v) => a + v.size, 0);
   const restore = async path => {
-    const r = await api("restore", null, { lib: lib.id, path });
+    const r = await api("restore", null, { path });
     toast("Przywrócono: " + files(r.count) + ". Trafią na wszystkie urządzenia.");
     await render();
   };
@@ -350,10 +364,10 @@ async function trashView(lib) {
   return [
     el("div", { class: "bar" },
       el("p", { class: "soft" }, files(t.items.length) + ", " + size(total) + ". Usunięte pliki znikają po " + plural(Math.round(t.keep / 86400), "dniu", "dniach", "dniach") + "."),
-      action("Opróżnij kosz", "quiet", () => openDialog("Opróżnić kosz?",
+      action("Opróżnij kosz", "quiet", () => openDialog(dir ? "Usunąć na zawsze to, co było w folderze „" + base(dir) + "”?" : "Opróżnić cały kosz?",
         el("p", {}, "Z serwera znikną na zawsze: " + files(t.items.length) + " (" + size(total) + "). Tego nie da się cofnąć."),
         el("div", { class: "foot" }, closeButton("Anuluj"), action("Usuń na zawsze", "danger", async () => {
-          const r = await api("empty_trash", null, { lib: lib.id });
+          const r = await api("empty_trash", null, { path: dir });
           dialog.close();
           toast("Usunięto z kosza: " + files(r.count) + ".");
           await render();
@@ -369,34 +383,16 @@ async function trashView(lib) {
   ];
 }
 
-async function settingsView(lib) {
-  const name = el("input", { autocomplete: "off", "aria-label": "Nazwa folderu" });
-  const del = action("Usuń z serwera", "danger", async () => {
-    await api("delete_library", null, { lib: lib.id, name: name.value });
-    dialog.close();
-    toast("Usunięto z serwera folder " + lib.name + ".");
-    location.hash = "#/";
-  });
-  del.disabled = true;
-  name.addEventListener("input", () => del.disabled = name.value !== lib.name);
-  return [el("section", { class: "card login" }, el("h2", {}, "Usuwanie folderu z serwera"),
-    el("p", {}, "Usuwa z serwera cały folder " + lib.name + " razem z koszem i historią. Pliki na urządzeniach zostają, ale przestają się synchronizować."),
-    lib.devices.length > 0 && el("p", { class: "error" }, "Teraz połączone: " + lib.devices.join(", ") + ". Najpierw wyłącz na nich synchronizację."),
-    action("Usuń z serwera…", "quiet", () => openDialog("Usunąć z serwera folder „" + lib.name + "”?",
-      el("p", {}, "Z serwera znikną na zawsze: " + files(lib.files) + " (" + size(lib.bytes) + "), kosz i historia. Tego nie da się cofnąć."),
-      el("label", {}, "Przepisz nazwę, aby potwierdzić: " + lib.name, name),
-      el("div", { class: "foot" }, closeButton("Anuluj"), del))))];
-}
-
 // ---- nawigacja ----
 
 let turn = 0;
 async function render() {
   const mine = ++turn;
-  const [id, tab, ...rest] = location.hash.replace(/^#\//, "").split("/");
+  const [tab, ...rest] = location.hash.replace(/^#\/?/, "").split("/");
+  const path = rest.map(decodeURIComponent).join("/");
   let view;
   try {
-    view = id ? await library(Number(id), tab || "pliki", rest.map(decodeURIComponent).join("/")) : await home();
+    view = await page(tab || "pliki", path);
   } catch (e) {
     if (e.code === 401) return;
     view = [empty("bad", el("p", {}, e.message), action("Spróbuj ponownie", "", render))];
@@ -405,7 +401,7 @@ async function render() {
   if (mine !== turn) return;
   main.replaceChildren(...view.filter(Boolean));
   // Drzewo jest dodatkiem: gdy się nie wczyta, lista plików i tak działa.
-  reveal(Number(id), !tab || tab === "pliki" ? rest.map(decodeURIComponent).join("/") : "", mine).catch(() => {});
+  reveal(path, mine).catch(() => {});
 }
 
 async function start() {

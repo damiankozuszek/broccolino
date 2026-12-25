@@ -38,7 +38,7 @@ try:
     a, b = tmp / "a", tmp / "b"
     for d in (a, b):
         d.mkdir()
-        broc("init", d, "--server", SIM, "--library", "x", "--key-file", tmp / "srv" / "key.txt")
+        broc("init", d, "--server", SIM, "--path", "x", "--key-file", tmp / "srv" / "key.txt")
     rnd = random.Random(5)
     print(f"RTT {rtt:g} ms, {mbit:g} Mb/s{'':14}wysłanie   odbiór")
     (a / "start").write_text("x")

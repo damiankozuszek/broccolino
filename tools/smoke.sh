@@ -7,7 +7,7 @@ cd "$dir"
 trap 'docker compose logs; docker compose down' EXIT
 docker compose up -d --wait --wait-timeout 60
 sync() { docker compose exec -T broccolino broc sync "/tmp/$1"; }
-folder() { docker compose exec -T broccolino broc init "/tmp/$1" --server 127.0.0.1:7420 --library x --key-file /data/key.txt --device "$1"; }
+folder() { docker compose exec -T broccolino broc init "/tmp/$1" --server 127.0.0.1:7420 --path x --key-file /data/key.txt --device "$1"; }
 docker compose exec -T broccolino sh -c 'mkdir /tmp/a && echo treść > /tmp/a/plik'
 folder a && sync a
 # Nowy kontener na tych samych danych, jak przy aktualizacji.

@@ -1,6 +1,6 @@
 mod web;
 
-use crate::meta::Meta;
+use crate::meta::{Meta, Mount};
 use crate::net::{Conn, Frame};
 use crate::proto::*;
 use crate::store::{Store, PACK_SIZE};
@@ -19,13 +19,14 @@ struct Shared {
     key: [u8; 32],
     meta: Meta,
     store: Store,
-    revs: Mutex<HashMap<i64, u64>>,
+    /// Budzi połączenia czekające na zmiany.
+    news: Mutex<()>,
     changed: Condvar,
     keep: Keep,
     started: Instant,
     clean: Sender<()>,
-    /// Otwarte połączenia: biblioteka i nazwa urządzenia.
-    online: Mutex<HashMap<u64, (i64, String)>>,
+    /// Otwarte połączenia: folder na serwerze i nazwa urządzenia.
+    online: Mutex<HashMap<u64, (String, String)>>,
     _lock: File,
 }
 
@@ -50,9 +51,9 @@ impl Default for Keep {
 }
 
 struct Session {
-    lib: i64,
+    /// Klient podaje ścieżki i rewizje względem tego folderu.
+    at: Mount,
     device: String,
-    rev: u64,
     since: Option<u64>,
 }
 
@@ -81,7 +82,7 @@ impl Server {
             key: load_key(&data.join("key.txt"))?,
             meta: Meta::open(&data.join("meta.db"))?,
             store: Store::open_sized(&data.join("packs"), keep.pack_size)?,
-            revs: Mutex::default(),
+            news: Mutex::default(),
             changed: Condvar::new(),
             keep,
             started: Instant::now(),
@@ -179,7 +180,7 @@ impl Shared {
         let (mut c, hello) = Conn::server(s, &self.key, |r| self.greet(r))?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Relaxed);
-        self.online.lock().unwrap().insert(id, (hello.lib, hello.device.clone()));
+        self.online.lock().unwrap().insert(id, (hello.at.path.clone(), hello.device.clone()));
         let r = self.session(&mut c, hello);
         self.online.lock().unwrap().remove(&id);
         if let Err(e) = &r {
@@ -191,23 +192,23 @@ impl Shared {
     }
 
     fn greet(&self, r: Req) -> Result<(Resp, Session)> {
-        let Req::Hello { proto, library, device, since } = r else { bail!("oczekiwano Hello") };
+        let Req::Hello { proto, folder, device, since } = r else { bail!("oczekiwano Hello") };
         if proto < MIN_PROTO {
             bail!("ten klient jest za stary dla serwera; zaktualizuj Broccolino na tym urządzeniu");
         }
         if proto > PROTO {
             bail!("ten klient jest nowszy niż serwer; zaktualizuj najpierw serwer");
         }
-        if library.is_empty() || library.len() > 200 {
-            bail!("nieprawidłowa nazwa biblioteki");
+        if folder.is_empty() || folder.len() > 5000 {
+            bail!("nieprawidłowy folder na serwerze");
         }
-        let (lib, library_id, rev) = self.meta.library(&library)?;
-        Ok((Resp::Hello { library_id, rev }, Session { lib, device, rev, since }))
+        let (at, rev) = self.meta.mount(&folder)?;
+        Ok((Resp::Hello { folder_id: at.id, rev: rev.saturating_sub(at.offset) }, Session { at, device, since }))
     }
 
     fn session(&self, c: &mut Conn, s: Session) -> Result<()> {
         if let Some(since) = s.since {
-            self.send_changes(c, self.meta.changes(s.lib, since)?)?;
+            self.send_changes(c, self.changes(&s.at, since)?)?;
             c.flush()?;
         }
         c.set_read_timeout(Duration::from_secs(600))?;
@@ -230,23 +231,22 @@ impl Shared {
                         c.chunk(&disk(self.store.get(h))?)?;
                     }
                 }
-                Req::Changes { since } => self.send_changes(c, self.meta.changes(s.lib, since)?)?,
+                Req::Changes { since } => self.send_changes(c, self.changes(&s.at, since)?)?,
                 Req::Commit(ops) => {
-                    let r = self.commit(s.lib, &s.device, &ops)?;
-                    c.msg(&r)?;
+                    c.msg(&self.client_commit(&s, ops)?)?;
                 }
-                Req::Watch { since } => return self.watch(c, &s, since.max(s.rev)),
+                Req::Watch { since } => return self.watch(c, &s, since),
                 Req::Versions(p) => {
-                    let items = self.meta.versions(s.lib, &self.meta.resolve(s.lib, &p)?)?;
+                    let items = self.seen_from(&s.at, self.meta.versions(&self.meta.resolve(&s.at.full(&p))?)?);
                     c.msg(&Resp::Versions { items, keep_secs: self.keep.versions.as_secs() })?;
                 }
-                Req::Trash => c.msg(&Resp::Versions { items: self.meta.trash(s.lib)?, keep_secs: self.keep.deleted.as_secs() })?,
+                Req::Trash => c.msg(&Resp::Versions { items: self.seen_from(&s.at, self.meta.trash(&s.at.path)?), keep_secs: self.keep.deleted.as_secs() })?,
                 Req::Restore { path, rev } => {
-                    let n = self.restore(s.lib, &s.device, &self.meta.resolve(s.lib, &path)?, rev)?;
+                    let n = self.restore(&s.device, &self.meta.resolve(&s.at.full(&path))?, rev)?;
                     c.msg(&Resp::Count(n))?;
                 }
                 Req::EmptyTrash => {
-                    let n = self.meta.empty_trash(s.lib)?;
+                    let n = self.meta.empty_trash(&s.at.path)?;
                     let _ = self.clean.send(());
                     c.msg(&Resp::Count(n))?;
                 }
@@ -254,6 +254,44 @@ impl Shared {
             }
             c.flush()?;
         }
+    }
+
+    /// Zmiany w folderze klienta, ze ścieżkami i rewizjami po jego stronie.
+    fn changes(&self, m: &Mount, since: u64) -> Result<(Vec<Change>, bool)> {
+        let (mut items, more) = self.meta.changes(m, since.saturating_add(m.offset))?;
+        for i in &mut items {
+            i.path = m.relative(&i.path);
+            i.rev -= m.offset;
+        }
+        Ok((items, more))
+    }
+
+    fn client_commit(&self, s: &Session, mut ops: Vec<Op>) -> Result<Resp> {
+        let m = &s.at;
+        for op in &mut ops {
+            if !valid_path(&op.path) {
+                bail!("niedozwolona ścieżka: {:?}", op.path);
+            }
+            op.path = m.full(&op.path);
+            op.base = if op.base == 0 { 0 } else { op.base.saturating_add(m.offset) };
+        }
+        let mut r = self.commit(m, &s.device, &ops)?;
+        if let Resp::Committed { before, after, results } = &mut r {
+            *before = before.saturating_sub(m.offset);
+            *after = after.saturating_sub(m.offset);
+            for r in results {
+                if let OpResult::Accepted(rev) = r {
+                    *rev = rev.saturating_sub(m.offset);
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    /// Numery wersji zostają takie jak w panelu; klient tylko je odsyła.
+    fn seen_from(&self, m: &Mount, mut items: Vec<Version>) -> Vec<Version> {
+        items.iter_mut().for_each(|v| v.path = m.relative(&v.path));
+        items
     }
 
     /// Wysyła listę zmian razem z treścią małych plików.
@@ -280,12 +318,12 @@ impl Shared {
     }
 
     /// Przywrócenie to zwykła zmiana: trafia do historii i na wszystkie urządzenia.
-    fn restore(&self, lib: i64, device: &str, path: &str, rev: Option<u64>) -> Result<u64> {
-        let ops = self.meta.restore_ops(lib, path, rev)?;
+    fn restore(&self, device: &str, path: &str, rev: Option<u64>) -> Result<u64> {
+        let ops = self.meta.restore_ops(path, rev)?;
         if ops.is_empty() {
             return Ok(0);
         }
-        match self.commit(lib, device, &ops)? {
+        match self.commit(&Mount::default(), device, &ops)? {
             Resp::Committed { results, .. } => {
                 let done = |(o, r): &(&Op, &OpResult)| matches!(r, OpResult::Accepted(_)) && o.content.as_ref().unwrap().kind == Kind::File;
                 if results.iter().all(|r| *r == OpResult::Conflict) {
@@ -297,7 +335,7 @@ impl Shared {
         }
     }
 
-    fn commit(&self, lib: i64, device: &str, ops: &[Op]) -> Result<Resp> {
+    fn commit(&self, m: &Mount, device: &str, ops: &[Op]) -> Result<Resp> {
         // Od tej chwili czyszczenie nie ruszy bloków, na które wskażą nowe metadane.
         let contents = || ops.iter().filter_map(|o| o.content.as_ref());
         self.store.touch(contents().flat_map(|c| &c.chunks).map(|c| &c.hash));
@@ -318,11 +356,9 @@ impl Shared {
         }
         // Najpierw dane na dysk, dopiero potem metadane, które na nie wskazują.
         disk(self.store.sync())?;
-        let r = self.meta.commit(lib, device, ops)?;
+        let r = self.meta.commit(m, device, ops)?;
         if r.after > r.before {
-            let mut g = self.revs.lock().unwrap();
-            let e = g.entry(lib).or_default();
-            *e = r.after.max(*e);
+            let _g = self.news.lock().unwrap();
             self.changed.notify_all();
         }
         Ok(Resp::Committed { before: r.before, after: r.after, results: r.results })
@@ -330,30 +366,37 @@ impl Shared {
 
     /// Zgłasza nowe rewizje. Niewielkie zmiany innych urządzeń wysyła od razu w całości,
     /// więc odbiorca nie musi o nic pytać.
-    fn watch(&self, c: &mut Conn, s: &Session, mut last: u64) -> Result<()> {
-        c.msg(&Resp::Rev(last))?;
+    fn watch(&self, c: &mut Conn, s: &Session, since: u64) -> Result<()> {
+        let m = &s.at;
+        let seen = |rev: u64| Resp::Rev(rev.saturating_sub(m.offset));
+        let mut last = self.meta.last(&m.path)?.max(since.saturating_add(m.offset));
+        c.msg(&seen(last))?;
         c.flush()?;
         loop {
-            let g = self.revs.lock().unwrap();
-            let (g, _) = self
-                .changed
-                .wait_timeout_while(g, Duration::from_secs(30), |g| g.get(&s.lib).is_none_or(|r| *r <= last))
-                .unwrap();
-            let rev = g.get(&s.lib).copied().unwrap_or(0).max(last);
+            let (start, wait) = (Instant::now(), Duration::from_secs(30));
+            let mut g = self.news.lock().unwrap();
+            let rev = loop {
+                let rev = self.meta.last(&m.path)?.max(last);
+                let left = wait.saturating_sub(start.elapsed());
+                if rev > last || left.is_zero() {
+                    break rev;
+                }
+                g = self.changed.wait_timeout(g, left).unwrap().0;
+            };
             drop(g);
-            let page = if rev > last && self.meta.foreign(s.lib, last, &s.device)? {
-                Some(self.meta.changes(s.lib, last)?).filter(|p| !p.1)
+            let page = if rev > last && self.meta.foreign(&m.path, last, &s.device)? {
+                Some(self.changes(m, last - m.offset)?).filter(|p| !p.1)
             } else {
                 None
             };
             last = rev;
             match page {
                 Some(p) => {
-                    last = p.0.last().map_or(last, |c| c.rev.max(last));
+                    last = p.0.last().map_or(last, |c| (c.rev + m.offset).max(last));
                     self.send_changes(c, p)?;
                 }
                 // Własne zmiany, bardzo duża lista albo znak życia co 30 s.
-                None => c.msg(&Resp::Rev(last))?,
+                None => c.msg(&seen(last))?,
             }
             c.flush()?;
         }

@@ -84,6 +84,16 @@ pub fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Czy każdą część ścieżki da się utworzyć w Windows?
+pub fn windows_name(p: &str) -> bool {
+    p.split('/').all(|c| {
+        let stem = c.split('.').next().unwrap().trim_end().to_ascii_uppercase();
+        let dev = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+        !dev && !c.ends_with(['.', ' ']) && !c.contains(|x: char| x < ' ' || "<>:\"|?*".contains(x))
+    })
+}
+
 pub fn parse_key(s: &str) -> anyhow::Result<[u8; 32]> {
     let h = blake3::Hash::from_hex(s.trim()).map_err(|_| anyhow::anyhow!("klucz musi mieć 64 znaki szesnastkowe"))?;
     Ok(*h.as_bytes())

@@ -1,5 +1,6 @@
-//! Panel WWW: podgląd bibliotek, pobieranie plików, wersje i kosz. Osobny port, własne hasło.
+//! Panel WWW: drzewo folderów, pobieranie plików, wersje i kosz. Osobny port, własne hasło.
 use super::*;
+use crate::meta::Total;
 use ring::pbkdf2;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -23,8 +24,8 @@ pub struct Panel {
     sessions: Mutex<HashMap<blake3::Hash, Instant>>,
     /// Jedna próba logowania naraz.
     login: Mutex<()>,
-    /// Policzone rozmiary bibliotek: numer -> (rewizja, pliki, bajty).
-    totals: Mutex<HashMap<i64, (u64, u64, u64)>>,
+    /// Podsumowanie folderów głównych i rewizja, dla której je policzono.
+    totals: Mutex<Option<(u64, Vec<Total>)>>,
     busy: AtomicUsize,
 }
 
@@ -279,7 +280,6 @@ impl Panel {
         if !self.logged_in(rq) {
             return refuse(401, "zaloguj się");
         }
-        let lib = args.get("lib").and_then(|l| l.parse().ok()).or(body["lib"].as_i64()).unwrap_or(0);
         let at = args.get("path").map_or(text("path"), String::as_str);
         let meta = &self.sh.meta;
         match (post, path) {
@@ -292,62 +292,64 @@ impl Panel {
             }
             (false, "/api/overview") => self.overview(),
             (false, "/api/list") => {
-                let Some(items) = meta.list(lib, at)? else { return refuse(404, "nie ma takiego folderu") };
+                let Some(items) = meta.list(at)? else { return refuse(404, "nie ma takiego folderu") };
                 Ok(items.iter().map(|(n, c)| json!({ "name": n, "dir": c.kind == Kind::Dir, "size": c.size, "time": c.mtime / 1_000_000_000 })).collect())
             }
-            (false, "/api/recent") => Ok(meta.recent(lib, 100)?.iter().map(|r| json!({ "path": r.path, "time": r.time, "device": r.device, "size": r.size, "from": r.from })).collect()),
-            (false, "/api/versions") => Ok(versions(&meta.versions(lib, at)?, self.sh.keep.versions)),
-            (false, "/api/trash") => Ok(versions(&meta.trash(lib)?, self.sh.keep.deleted)),
+            (false, "/api/recent") => Ok(meta.recent(at, 100)?.iter().map(|r| json!({ "path": r.path, "time": r.time, "device": r.device, "size": r.size, "from": r.from })).collect()),
+            (false, "/api/versions") => Ok(versions(&meta.versions(at)?, self.sh.keep.versions)),
+            (false, "/api/trash") => Ok(versions(&meta.trash(at)?, self.sh.keep.deleted)),
             (true, "/api/restore") => {
                 if !valid_path(at) {
                     return refuse(400, "wskaż plik lub folder do przywrócenia");
                 }
-                match self.sh.restore(lib, "Panel WWW", at, body["rev"].as_u64()) {
+                match self.sh.restore("Panel WWW", at, body["rev"].as_u64()) {
                     Ok(n) => Ok(json!({ "count": n })),
                     Err(e) => refuse(409, &format!("{e:#}")),
                 }
             }
             (true, "/api/empty_trash") => {
-                let n = meta.empty_trash(lib)?;
+                let n = meta.empty_trash(at)?;
                 let _ = self.sh.clean.send(());
                 Ok(json!({ "count": n }))
             }
-            (true, "/api/delete_library") => {
-                if let Err(e) = meta.delete_library(lib, text("name")) {
-                    return refuse(409, &format!("{e:#}"));
+            (true, "/api/delete") => {
+                if !valid_path(at) {
+                    return refuse(400, "wskaż plik lub folder do usunięcia");
                 }
-                println!("panel: usunięto bibliotekę {:?}", text("name"));
-                let _ = self.sh.clean.send(());
-                Ok(json!({}))
+                let ops = meta.delete_ops(at)?;
+                match self.sh.commit(&Mount::default(), "Panel WWW", &ops)? {
+                    Resp::Committed { results, .. } if !results.contains(&OpResult::Conflict) => Ok(json!({})),
+                    _ => refuse(409, "coś się tu właśnie zmieniło; sprawdź zawartość i spróbuj ponownie"),
+                }
             }
             _ => refuse(404, "nie ma takiego adresu"),
         }
     }
 
     fn overview(&self) -> Reply {
-        let online = self.sh.online.lock().unwrap().clone();
-        let mut libs = Vec::new();
-        for (id, name, rev) in self.sh.meta.libraries()? {
-            let known = self.totals.lock().unwrap().get(&id).copied().filter(|t| t.0 == rev);
-            let (_, files, bytes) = match known {
-                Some(t) => t,
-                None => {
-                    let (files, bytes) = self.sh.meta.totals(id)?;
-                    self.totals.lock().unwrap().insert(id, (rev, files, bytes));
-                    (rev, files, bytes)
-                }
-            };
-            let last = self.sh.meta.recent(id, 1)?.pop().map(|r| json!({ "time": r.time, "device": r.device }));
-            let mut devices: Vec<_> = online.values().filter(|o| o.0 == id).map(|o| o.1.as_str()).collect();
-            devices.sort();
-            devices.dedup();
-            libs.push(json!({ "id": id, "name": name, "files": files, "bytes": bytes, "last": last, "devices": devices }));
+        let online: Vec<(String, String)> = self.sh.online.lock().unwrap().values().cloned().collect();
+        let names = |hit: &dyn Fn(&str) -> bool| {
+            let mut v: Vec<&str> = online.iter().filter(|o| hit(&o.0)).map(|o| o.1.as_str()).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let rev = self.sh.meta.last("")?;
+        // Pod blokadą: dwie karty naraz nie liczą tego samego.
+        let mut known = self.totals.lock().unwrap();
+        if known.as_ref().is_none_or(|k| k.0 != rev) {
+            *known = Some((rev, self.sh.meta.totals()?));
         }
+        let folders: Vec<Value> = known.as_ref().unwrap().1.iter().map(|t| {
+            let last = t.last.as_ref().map(|(time, device)| json!({ "time": time, "device": device }));
+            let devices = names(&|p| p.is_empty() || p.split('/').next() == Some(&t.name));
+            json!({ "name": t.name, "files": t.files, "bytes": t.bytes, "last": last, "devices": devices })
+        }).collect();
         Ok(json!({
-            "libraries": libs,
+            "folders": folders,
+            "devices": names(&|_| true),
             "disk": self.sh.store.disk_bytes(),
             "keep": { "deleted": self.sh.keep.deleted.as_secs(), "versions": self.sh.keep.versions.as_secs() },
-            "uptime": self.sh.started.elapsed().as_secs(),
         }))
     }
 
@@ -355,10 +357,9 @@ impl Panel {
         if !self.logged_in(rq) {
             return refuse(401, "zaloguj się");
         }
-        let lib = args.get("lib").and_then(|l| l.parse().ok()).unwrap_or(0);
         let path = args.get("path").map_or("", String::as_str);
         let rev = args.get("rev").map(|r| r.parse()).transpose()?;
-        let ct = self.sh.meta.content(lib, path, rev)?.filter(|c| c.kind == Kind::File);
+        let ct = self.sh.meta.content(path, rev)?.filter(|c| c.kind == Kind::File);
         let Some(ct) = ct else { return refuse(404, "nie ma takiego pliku") };
         // Czyszczenie nie zabierze bloków w trakcie pobierania.
         self.sh.store.touch(ct.chunks.iter().map(|c| &c.hash));

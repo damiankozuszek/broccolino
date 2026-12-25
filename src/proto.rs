@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// obsługuje klientów od `MIN_PROTO`, więc nowe warianty `Req` i `Resp` dopisuj wyłącznie
 /// na końcu, a istniejących nie zmieniaj. Klient nie może dostać wariantu, którego nie zna.
 /// Gdy zgodności nie da się zachować, podnieś też `MIN_PROTO`.
-pub const PROTO: u32 = 3;
+pub const PROTO: u32 = 4;
 pub const MIN_PROTO: u32 = 3;
 
 /// Pliki do tego rozmiaru podróżują razem z listą zmian lub commitem, bez osobnej rundy.
@@ -65,8 +65,10 @@ pub enum OpResult {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Req {
     /// Idzie w pierwszym komunikacie uzgadniania klucza. Z `since` serwer od razu
-    /// dosyła też odpowiedź jak na `Changes`.
-    Hello { proto: u32, library: String, device: String, since: Option<u64> },
+    /// dosyła też odpowiedź jak na `Changes`. `folder` to miejsce na serwerze: `/` albo
+    /// `/Dom/Zdjęcia`; bez ukośnika na początku to nazwa biblioteki sprzed wersji 0.3.
+    /// Ścieżki i rewizje w dalszych komunikatach są liczone względem tego folderu.
+    Hello { proto: u32, folder: String, device: String, since: Option<u64> },
     /// Których z tych bloków serwer nie ma?
     Have(Vec<Hash>),
     /// Potwierdź przetworzenie wszystkich wysłanych dotąd bloków.
@@ -85,7 +87,7 @@ pub enum Req {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Resp {
-    Hello { library_id: [u8; 16], rev: u64 },
+    Hello { folder_id: [u8; 16], rev: u64 },
     Have(Vec<bool>),
     Done,
     Committed { before: u64, after: u64, results: Vec<OpResult> },
@@ -130,8 +132,7 @@ pub fn valid_path(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 4096
         && !p.contains(['\\', '\0'])
-        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
-        && !p.split('/').next().unwrap().eq_ignore_ascii_case(META_DIR)
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.eq_ignore_ascii_case(META_DIR))
 }
 
 #[cfg(test)]
@@ -142,7 +143,7 @@ mod tests {
     #[test]
     fn wire_format_is_stable() {
         let req = |r: Req| postcard::to_stdvec(&r).unwrap();
-        let hello = Req::Hello { proto: 3, library: "ab".into(), device: "c".into(), since: Some(300) };
+        let hello = Req::Hello { proto: 3, folder: "ab".into(), device: "c".into(), since: Some(300) };
         assert_eq!(req(hello), [0, 3, 2, b'a', b'b', 1, b'c', 1, 0xac, 2]);
         let content = Content { kind: Kind::Dir, size: 1, mtime: -1, chunks: vec![] };
         assert_eq!(req(Req::Commit(vec![Op { path: "p".into(), base: 5, content: Some(content) }])), [4, 1, 1, b'p', 5, 1, 1, 1, 1, 0]);

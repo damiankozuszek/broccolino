@@ -35,7 +35,7 @@ Ostatnie polecenie pokazuje klucz dostępu. Zapisz go na swoim urządzeniu w pli
 w bezpiecznym miejscu. Kto ma klucz, ma dostęp do wszystkich plików.
 
 - **Aktualizacja:** `docker compose pull && docker compose up -d`
-- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.2.1`, i ponownie `docker compose up -d`.
+- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.3.0`, i ponownie `docker compose up -d`.
 - **Dane** leżą w `./data`. Inne miejsce ustawia się w `volumes`.
 - **Zapora:** porty otwarte przez Dockera omijają `ufw`. Żeby słuchać tylko w jednej sieci, wpisz w `ports`
   np. `"192.168.1.10:7420:7420"`.
@@ -44,16 +44,12 @@ w bezpiecznym miejscu. Kto ma klucz, ma dostęp do wszystkich plików.
 
 Panel działa pod adresem `http://ADRES_SERWERA:7421`. Przy pierwszym wejściu ustawia się hasło, potwierdzając je kluczem
 dostępu. Panel pokazuje drzewo folderów, pliki, ostatnie zmiany i połączone urządzenia. Pozwala pobierać pliki, przywracać
-wersje, zarządzać koszem i usuwać foldery główne. Nie służy do wysyłania plików.
-
-Folder główny w panelu to nazwa podana w `broc init --library`. Motyw jasny albo ciemny wybiera się w prawym górnym rogu.
+wersje, zarządzać koszem i usuwać foldery (trafiają do kosza). Nie służy do wysyłania plików. Motyw jasny albo ciemny wybiera się w prawym górnym rogu.
 
 - Port 7421 nie szyfruje ruchu, więc hasło jest widoczne w sieci. Nie wystawiaj go do internetu. Do dostępu spoza domu użyj
   VPN albo proxy z HTTPS, które przekazuje nagłówek `X-Forwarded-Proto`.
 - Zapomniane hasło ustawia się ponownie przyciskiem „Nie pamiętam hasła” i kluczem dostępu.
 - Po restarcie serwera trzeba zalogować się ponownie. Panel wyłącza usunięcie portu 7421 z `ports`.
-- Przed usunięciem folderu głównego wyłącz jego synchronizację na urządzeniach. Inaczej łączący się klient założy na serwerze
-  nowy, pusty folder o tej nazwie i zgłosi błąd; jego pliki zostają na miejscu.
 
 ### Kolejność aktualizacji
 
@@ -62,14 +58,29 @@ dostaje czytelny komunikat. Przed zmianą układu bazy serwer zapisuje jej kopi�
 nie uruchomi się na nowszej bazie, więc po takiej aktualizacji nie wystarczy wrócić do poprzedniego obrazu. Przywrócenie
 kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczność.
 
+**Z wersji 0.2 na 0.3:** biblioteki stają się folderami głównymi jednego drzewa, razem z historią i koszem. Połączone
+urządzenia działają dalej bez zmian, także ze starszym programem. Nazwy bibliotek różniące się tylko wielkością liter dostają
+dopisek `(2)`, a znaki niedozwolone w Windows zmieniają się w `_`.
+
 ## Klient
 
 Program `broc` dla Windows i Linuksa jest w [wydaniach](https://github.com/damiankozuszek/broccolino/releases).
 
 ```powershell
-broc init C:\Pliki --server 192.168.1.10:7420 --library dom --key-file key.txt
+broc init C:\Pliki --server 192.168.1.10:7420 --key-file key.txt
 broc watch C:\Pliki
 ```
+
+Na serwerze jest jedno drzewo folderów. `broc init` łączy folder z całym drzewem albo, z opcją `--path`, tylko z jego częścią:
+
+```powershell
+broc init C:\Faktury --server 192.168.1.10:7420 --path Dom/Faktury --key-file key.txt
+```
+
+- Brakujący folder na serwerze powstaje przy `init`. Jeden komputer może mieć kilka takich folderów.
+- Gdy ktoś usunie, przeniesie albo przemianuje na serwerze folder podany w `--path`, urządzenie zgłasza błąd i zostawia swoje
+  pliki w spokoju. Aby je połączyć ponownie, usuń z ich folderu katalog `.broccolino` i użyj `broc init`; pliki, które
+  serwer już ma, nie są przesyłane drugi raz.
 
 ### Synchronizacja w tle
 
@@ -115,8 +126,8 @@ broc empty-trash C:\Pliki
 - Przywrócenie starszej wersji nie kasuje obecnej: ona też zostaje w historii.
 - Zmiana nazwy lub przeniesienie nie trafia do kosza, a historia idzie za plikiem.
 - `broc restore FOLDER` przywraca wszystko, co jest w koszu pod tą ścieżką. Pustych folderów kosz nie pamięta.
-- Kosz jest wspólny dla całej biblioteki; opróżnia go każdy, kto ma klucz. Opróżnienie kasuje też wersje tych plików
-  sprzed zmian nazwy.
+- Kosz jest wspólny dla wszystkich urządzeń; `broc` pokazuje i opróżnia część z połączonego folderu, a panel z oglądanego.
+  Opróżnienie kasuje też wersje tych plików sprzed zmian nazwy.
 
 Serwer zwalnia miejsce godzinę po starcie i potem raz na dobę (`--clean-now`: od razu). Paczka jest przepisywana,
 gdy co najmniej 1/4 jej zawartości to śmieci. Bloki wysłane w ciągu ostatnich 48 godzin są chronione do restartu serwera.
@@ -134,7 +145,7 @@ Po skoku zegara o ponad tydzień jedno czyszczenie historii jest pomijane.
 | Szyfrowanie | Noise `NNpsk0`, klucz 256 bitów; AES-GCM, a bez sprzętowego AES ChaCha20 | poufność i uwierzytelnienie bez certyfikatów |
 | Kompresja | zstd, tylko gdy próbka bloku się kompresuje | zdjęcia i wideo nie tracą czasu |
 | Dane na serwerze | paczki do 1 GB, tylko dopisywanie | brak milionów małych plików i osobnych fsync |
-| Metadane | SQLite, każda zmiana dostaje kolejny numer rewizji | klient pyta „co nowego od N?" |
+| Metadane | SQLite, jedno drzewo, każda zmiana dostaje kolejny numer rewizji | klient pyta „co nowego od N?" |
 | Powiadomienia | otwarte połączenie, serwer sam wysyła małe zmiany z treścią | brak odpytywania |
 | Mało rund | pytanie o zmiany idzie w powitaniu; pliki do 64 KB jadą z listą zmian, a do 256 KB łącznie z commitem | liczy się przy dużych opóźnieniach |
 
@@ -147,7 +158,7 @@ Po skoku zegara o ponad tydzień jedno czyszczenie historii jest pomijane.
 - Edycja wygrywa z usunięciem.
 - Plik jest podmieniany atomowo, po sprawdzeniu hashy wszystkich bloków.
 - Nieczytelny katalog lub plik nigdy nie jest traktowany jako usunięty.
-- Klient odmawia pracy, gdy serwer ma starsze dane albo jest inną biblioteką.
+- Klient odmawia pracy, gdy serwer ma starsze dane, został podmieniony albo nie ma już połączonego folderu.
 - Ścieżki nie mogą różnić się samą wielkością liter (na Linuksie druga dostaje nazwę jak przy konflikcie); każdy wpis leży w istniejącym katalogu.
 
 ### Czego nie synchronizuje

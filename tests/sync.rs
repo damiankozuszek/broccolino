@@ -33,9 +33,13 @@ impl Env {
         self.dir.path().join(n)
     }
     fn client(&self, n: &str) -> (Client, PathBuf) {
+        self.client_at(n, "")
+    }
+    /// Klient połączony z wybranym folderem na serwerze.
+    fn client_at(&self, n: &str, remote: &str) -> (Client, PathBuf) {
         let root = self.root(n);
         fs::create_dir_all(&root).unwrap();
-        let cfg = Config { server: self.addr.clone(), library: "test".into(), device: n.into(), key: self.key };
+        let cfg = Config { server: self.addr.clone(), remote: remote.into(), device: n.into(), key: self.key };
         init(&root, &cfg).unwrap();
         (Client::open(&root).unwrap(), root)
     }
@@ -250,7 +254,7 @@ fn rejects_wrong_key_and_replaced_server() {
     fs::write(ra.join("ważne"), "dane").unwrap();
     a.sync().unwrap();
     drop(a);
-    let bad = Config { server: e.addr.clone(), library: "test".into(), device: "z".into(), key: [7; 32] };
+    let bad = Config { server: e.addr.clone(), remote: "test".into(), device: "z".into(), key: [7; 32] };
     assert!(format!("{:#}", init(&e.root("z"), &bad).unwrap_err()).contains("klucz"));
     // Milczący serwer to nie zły klucz.
     let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -265,7 +269,7 @@ fn rejects_wrong_key_and_replaced_server() {
     db.execute("UPDATE kv SET v=? WHERE k='key'", [&e2.key[..]]).unwrap();
     drop(db);
     let mut a = Client::open(&ra).unwrap();
-    assert!(a.sync().unwrap_err().to_string().contains("nie jest ta sama biblioteka"));
+    assert!(a.sync().unwrap_err().to_string().contains("nie jest ten sam folder"));
     assert!(ra.join("ważne").exists());
 }
 
@@ -512,7 +516,15 @@ fn sync_with(c: &mut Client, forgetful: bool) -> Result<Stats, String> {
 fn chaos(seed: u64) {
     let forgetful = seed.is_multiple_of(2);
     let e = if forgetful { Env::forgetful() } else { Env::new() };
-    let mut c: Vec<_> = ["a", "b", "c"].iter().map(|n| e.client(n)).collect();
+    // W co trzecim przebiegu dwa urządzenia widzą tylko folder „M”, a pierwsze całe drzewo
+    // i stale zmienia też coś obok, więc rewizje folderu i serwera się rozjeżdżają.
+    let part = if seed % 3 == 1 { "M" } else { "" };
+    let mut c: Vec<_> = [("a", ""), ("b", part), ("c", part)].iter().map(|(n, at)| e.client_at(n, at)).collect();
+    if !part.is_empty() {
+        sync_with(&mut c[0].0, forgetful).unwrap();
+        c[0].1.push(part);
+        assert!(c[0].1.is_dir());
+    }
     let mut r = Rng(seed * 7919 + 1);
     let names = ["x", "y", "d", "D", "e.txt"];
     // Wartości, które ktoś zapisał i których nikt świadomie nie nadpisał ani nie usunął.
@@ -522,6 +534,9 @@ fn chaos(seed: u64) {
     };
     let mut serial = 0;
     for step in 0..60 {
+        if !part.is_empty() && r.next(3) == 0 {
+            fs::write(e.root("a").join(format!("obok{}", r.next(3))), format!("{step}")).unwrap();
+        }
         let i = r.next(3);
         let root = c[i].1.clone();
         let mut p = root.clone();
@@ -583,6 +598,94 @@ fn chaos(seed: u64) {
     for x in &alive {
         assert!(all.contains(x), "seed {seed}: zginęła treść {:?}", String::from_utf8_lossy(&x[..x.len().min(20)]));
     }
+}
+
+/// Urządzenia łączą się z różnymi miejscami jednego drzewa.
+#[test]
+fn folders_of_one_tree() {
+    let e = Env::new();
+    let ((mut all, ra), (mut inv, ri)) = (e.client("a"), e.client_at("b", "Dom/Faktury"));
+    all.sync().unwrap();
+    assert!(ra.join("Dom/Faktury").is_dir(), "połączenie zakłada brakujący folder");
+    let big = Rng(5).bytes(3 << 20);
+    fs::write(ri.join("duży"), &big).unwrap();
+    fs::write(ra.join("luzem.txt"), "poza folderem").unwrap();
+    inv.sync().unwrap();
+    all.sync().unwrap();
+    assert_eq!(fs::read(ra.join("Dom/Faktury/duży")).unwrap(), big);
+    assert_eq!(inv.sync().unwrap(), Stats::default());
+    assert_eq!(tree(&ri).len(), 1, "reszta drzewa tu nie trafia");
+
+    // Przeniesienie między folderami głównymi nie przesyła treści i zachowuje historię.
+    fs::create_dir(ra.join("Praca")).unwrap();
+    fs::rename(ra.join("Dom/Faktury/duży"), ra.join("Praca/duży")).unwrap();
+    let up = all.sync().unwrap();
+    assert_eq!((up.bytes_up, up.bytes_read), (0, 0));
+    inv.sync().unwrap();
+    assert!(tree(&ri).is_empty());
+    assert_eq!(Remote::open(&ra.join("Praca/duży")).unwrap().versions().unwrap().0.len(), 2);
+    let (mut work, rw) = e.client_at("c", "/Praca/");
+    work.sync().unwrap();
+    let v = Remote::open(&rw.join("duży")).unwrap().versions().unwrap().0;
+    assert_eq!(v.iter().map(|v| v.path.as_str()).collect::<Vec<_>>(), ["duży", "/Dom/Faktury/duży"]);
+
+    // Kosz widać i opróżnia się tylko w połączonym folderze.
+    fs::remove_file(rw.join("duży")).unwrap();
+    work.sync().unwrap();
+    all.sync().unwrap();
+    fs::remove_file(ra.join("luzem.txt")).unwrap();
+    all.sync().unwrap();
+    let paths = |r: &Path| Remote::open(r).unwrap().trash().unwrap().0.into_iter().map(|v| v.path).collect::<Vec<_>>();
+    assert_eq!((paths(&rw), paths(&ri)), (vec!["duży".into()], vec![]));
+    assert_eq!(paths(&ra), ["Praca/duży", "luzem.txt"]);
+    assert_eq!(Remote::open(&rw.join("duży")).unwrap().restore(None).unwrap(), 1);
+    work.sync().unwrap();
+    assert_eq!(fs::read(rw.join("duży")).unwrap(), big);
+    assert_eq!(Remote::open(&ri).unwrap().empty_trash().unwrap(), 0);
+    assert_eq!(paths(&ra), ["luzem.txt"]);
+
+    // Usunięcie albo zmiana nazwy połączonego folderu nie kasuje plików na jego urządzeniu.
+    all.sync().unwrap();
+    fs::rename(ra.join("Praca"), ra.join("Biuro")).unwrap();
+    all.sync().unwrap();
+    for _ in 0..2 {
+        let err = format!("{:#}", work.sync().unwrap_err());
+        assert!(err.contains("nie ma już folderu „Praca”"), "{err}");
+    }
+    fs::create_dir(ra.join("Praca")).unwrap();
+    all.sync().unwrap();
+    assert!(format!("{:#}", work.sync().unwrap_err()).contains("nie jest ten sam folder"));
+    assert_eq!(fs::read(rw.join("duży")).unwrap(), big);
+
+    // Połączenie z folderem o innej wielkości liter albo z plikiem jest odrzucane od razu.
+    let cfg = |p: &str| Config { server: e.addr.clone(), remote: p.into(), device: "z".into(), key: e.key };
+    for p in ["dom", "Biuro/duży", "../x", "a//b"] {
+        assert!(init(&e.root("z"), &cfg(p)).is_err(), "{p}");
+    }
+}
+
+#[test]
+fn watch_works_between_folders() {
+    let e = Env::new();
+    let ((mut b, rb), (mut a, ra)) = (e.client_at("b", "Dom"), e.client("a"));
+    std::thread::spawn(move || a.watch(|r, _| r.is_ok()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || b.watch(|r, _| r.map_err(|e| tx.send(format!("{e:#}"))).is_ok()));
+    std::thread::sleep(Duration::from_secs(1));
+    for (i, (from, to)) in [(ra.join("Dom"), rb.clone()), (rb.clone(), ra.join("Dom"))].into_iter().enumerate() {
+        fs::write(ra.join(format!("szum{i}")), "x").unwrap();
+        fs::write(from.join(format!("f{i}")), "treść").unwrap();
+        let t = Instant::now();
+        while fs::read(to.join(format!("f{i}"))).ok().as_deref() != Some("treść".as_bytes()) {
+            assert!(t.elapsed() < Duration::from_secs(5), "zmiana {i} nie dotarła");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    // Zniknięcie folderu z serwera urządzenie zgłasza od razu, a pliki zostają.
+    fs::rename(ra.join("Dom"), ra.join("Inny")).unwrap();
+    let err = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(err.contains("nie ma już folderu"), "{err}");
+    assert!(rb.join("f0").exists() && rb.join("f1").exists());
 }
 
 #[test]

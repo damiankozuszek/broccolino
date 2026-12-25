@@ -41,7 +41,10 @@ fn listen(cfg: Config, tx: Sender<Event>) {
                 }
             }
         })();
-        if r.is_err_and(|e| e.is::<std::sync::mpsc::SendError<Event>>()) {
+        let Err(e) = r else { continue };
+        // Serwer odmówił, np. bo ktoś usunął ten folder: niech zgłosi to główna pętla.
+        let refused = !e.chain().any(|c| c.is::<std::io::Error>());
+        if e.is::<std::sync::mpsc::SendError<Event>>() || (refused && tx.send(Event::Remote(u64::MAX)).is_err()) {
             return;
         }
         std::thread::sleep(Duration::from_secs(2));

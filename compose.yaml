@@ -1,6 +1,6 @@
 services:
   broccolino:
-    image: ghcr.io/damiankozuszek/broccolino:0.2
+    image: ghcr.io/damiankozuszek/broccolino:0.3
     container_name: broccolino
     restart: unless-stopped
     init: true

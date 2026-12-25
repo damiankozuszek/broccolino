@@ -24,7 +24,9 @@ const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
 #[derive(Clone)]
 pub struct Config {
     pub server: String,
-    pub library: String,
+    /// Folder na serwerze: `/` to całe drzewo, `/Dom/Zdjęcia` jego część. Foldery połączone
+    /// przed wersją 0.3 mają tu nazwę biblioteki, bez ukośnika.
+    pub remote: String,
     pub device: String,
     pub key: [u8; 32],
 }
@@ -80,16 +82,33 @@ fn state_path(root: &Path) -> PathBuf {
     root.join(META_DIR).join("state.db")
 }
 
-/// Łączy folder z biblioteką na serwerze.
+/// Łączy folder z całym drzewem na serwerze albo z jego częścią; brakujący folder zakłada.
 pub fn init(root: &Path, cfg: &Config) -> Result<()> {
     if state_path(root).exists() {
         bail!("{} jest już połączony z serwerem", root.display());
     }
-    transfer::connect(cfg, None)?; // błędny adres lub klucz ma wyjść teraz
+    let path = cfg.remote.replace('\\', "/");
+    let path = path.trim_matches('/');
+    if !path.is_empty() && (!valid_path(path) || path.split('/').any(ignored)) {
+        bail!("nieprawidłowy folder na serwerze: {path}");
+    }
+    let mut cfg = cfg.clone();
+    cfg.remote = "/".into();
+    let mut c = transfer::connect(&cfg, None)?.0; // błędny adres lub klucz ma wyjść teraz
+    if !path.is_empty() {
+        let ends = path.match_indices('/').map(|x| x.0).chain([path.len()]);
+        let dir = || Some(Content { kind: Kind::Dir, size: 0, mtime: 0, chunks: vec![] });
+        let ops = ends.map(|i| Op { path: path[..i].into(), base: 0, content: dir() }).collect();
+        let Resp::Committed { results, .. } = c.call(&Req::Commit(ops))? else { bail!("nieoczekiwana odpowiedź") };
+        if results.contains(&OpResult::Conflict) {
+            bail!("nie można założyć na serwerze folderu „{path}”: jest tam już plik albo folder o nazwie z inną wielkością liter");
+        }
+        cfg.remote = format!("/{path}");
+    }
     std::fs::create_dir_all(root.join(META_DIR))?;
     let st = State::open(&state_path(root))?;
     st.set("server", cfg.server.as_bytes())?;
-    st.set("library", cfg.library.as_bytes())?;
+    st.set("library", cfg.remote.as_bytes())?;
     st.set("device", cfg.device.as_bytes())?;
     st.set("key", &cfg.key)
 }
@@ -103,7 +122,7 @@ fn load_config(root: &Path) -> Result<Config> {
     let text = |k: &str| anyhow::Ok(String::from_utf8(get(k)?)?);
     Ok(Config {
         server: text("server")?,
-        library: text("library")?,
+        remote: text("library")?,
         device: text("device")?,
         key: get("key")?.try_into().ok().context("uszkodzony klucz")?,
     })
@@ -179,7 +198,7 @@ impl Client {
         let Some((id, rev)) = self.net.hello(since)? else { return Ok(()) };
         match self.st.get("library_id")? {
             None => self.st.set("library_id", &id)?,
-            Some(old) if old != id => bail!("to nie jest ta sama biblioteka, z którą folder był połączony (serwer założony od nowa?)"),
+            Some(old) if old != id => bail!("to nie jest ten sam folder na serwerze, z którym był połączony ten (usunięty i założony od nowa?); pliki na tym urządzeniu zostają. Aby połączyć je ponownie, usuń stąd katalog {META_DIR} i użyj broc init"),
             _ => {}
         }
         if rev < self.st.cursor {
@@ -236,17 +255,11 @@ fn is_junk(name: &str) -> bool {
 }
 
 /// Pliki systemowe i blokady pakietu Office nie są synchronizowane.
-fn ignored(name: &str) -> bool {
+pub(crate) fn ignored(name: &str) -> bool {
     is_junk(name) || name.starts_with("~$") || name.eq_ignore_ascii_case(META_DIR)
 }
 
 /// Czy ścieżkę da się utworzyć na tym systemie?
 fn creatable(p: &str) -> bool {
-    !cfg!(windows)
-        || p.split('/').all(|c| {
-            let stem = c.split('.').next().unwrap().trim_end().to_ascii_uppercase();
-            let dev = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
-            !dev && !c.ends_with(['.', ' ']) && !c.contains(|x: char| x < ' ' || "<>:\"|?*".contains(x))
-        })
+    !cfg!(windows) || util::windows_name(p)
 }

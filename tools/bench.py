@@ -44,7 +44,7 @@ try:
     a, b = tmp / "a", tmp / "b"
     for d in (a, b):
         d.mkdir()
-        broc("init", d, "--server", ADDR, "--library", "bench", "--key-file", tmp / "srv" / "key.txt")
+        broc("init", d, "--server", ADDR, "--path", "bench", "--key-file", tmp / "srv" / "key.txt")
     rnd = random.Random(1)
 
     n = 10000

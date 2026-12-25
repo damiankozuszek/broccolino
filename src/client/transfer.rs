@@ -46,12 +46,12 @@ fn open(cfg: &Config) -> Result<TcpStream> {
 
 /// Z `since` prosi od razu o zmiany; odpowiedź trzeba potem odczytać jako pierwszą.
 pub fn connect(cfg: &Config, since: Option<u64>) -> Result<(Conn, [u8; 16], u64)> {
-    let hello = Req::Hello { proto: PROTO, library: cfg.library.clone(), device: cfg.device.clone(), since };
-    let (c, Resp::Hello { library_id, rev }) = Conn::client(|| open(cfg), &cfg.key, &hello)? else {
+    let hello = Req::Hello { proto: PROTO, folder: cfg.remote.clone(), device: cfg.device.clone(), since };
+    let (c, Resp::Hello { folder_id, rev }) = Conn::client(|| open(cfg), &cfg.key, &hello)? else {
         bail!("nieoczekiwana odpowiedź")
     };
     c.set_read_timeout(TIMEOUT)?;
-    Ok((c, library_id, rev))
+    Ok((c, folder_id, rev))
 }
 
 pub struct Net {

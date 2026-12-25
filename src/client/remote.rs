@@ -4,7 +4,7 @@ use crate::net::Conn;
 
 pub struct Remote {
     conn: Conn,
-    /// Ścieżka w bibliotece; pusta oznacza cały folder.
+    /// Ścieżka względem połączonego folderu; pusta oznacza cały.
     pub path: String,
     pub root: PathBuf,
 }
