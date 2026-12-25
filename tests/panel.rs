@@ -51,6 +51,7 @@ fn panel_guards_and_serves_files() {
 
     // Bez logowania nic poza stroną; samo ciasteczko nie wystarczy do zmian.
     assert_eq!(h.raw("GET", "/", "", "").0, 200);
+    assert_eq!(h.raw("GET", "/theme.js", "", "").0, 200);
     let (code, head, font) = h.raw("GET", "/mono.woff2", "", "");
     assert!(code == 200 && font.starts_with(b"wOF2") && head.contains("max-age") && !head.contains("no-store"));
     for p in ["overview", "list?lib=1", "trash?lib=1", "recent?lib=1", "versions?lib=1&path=t", "download?lib=1&path=t"] {

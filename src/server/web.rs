@@ -137,6 +137,7 @@ impl Panel {
         let asset: Option<(&str, &[u8])> = match path {
             "/" => Some(("text/html; charset=utf-8", include_bytes!("panel/index.html"))),
             "/app.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/app.js"))),
+            "/theme.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/theme.js"))),
             "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("panel/app.css"))),
             "/icon.svg" => Some(("image/svg+xml", include_bytes!("panel/icon.svg"))),
             "/mono.woff2" => Some(("font/woff2", include_bytes!("panel/mono.woff2"))),

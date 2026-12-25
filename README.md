@@ -43,15 +43,17 @@ w bezpiecznym miejscu. Kto ma klucz, ma dostęp do wszystkich plików.
 ### Panel WWW
 
 Panel działa pod adresem `http://ADRES_SERWERA:7421`. Przy pierwszym wejściu ustawia się hasło, potwierdzając je kluczem
-dostępu. Panel pokazuje biblioteki, pliki, ostatnie zmiany i połączone urządzenia. Pozwala pobierać pliki, przywracać
-wersje, zarządzać koszem i usuwać biblioteki. Nie służy do wysyłania plików.
+dostępu. Panel pokazuje drzewo folderów, pliki, ostatnie zmiany i połączone urządzenia. Pozwala pobierać pliki, przywracać
+wersje, zarządzać koszem i usuwać foldery główne. Nie służy do wysyłania plików.
+
+Folder główny w panelu to nazwa podana w `broc init --library`. Motyw jasny albo ciemny wybiera się w prawym górnym rogu.
 
 - Port 7421 nie szyfruje ruchu, więc hasło jest widoczne w sieci. Nie wystawiaj go do internetu. Do dostępu spoza domu użyj
   VPN albo proxy z HTTPS, które przekazuje nagłówek `X-Forwarded-Proto`.
 - Zapomniane hasło ustawia się ponownie przyciskiem „Nie pamiętam hasła” i kluczem dostępu.
 - Po restarcie serwera trzeba zalogować się ponownie. Panel wyłącza usunięcie portu 7421 z `ports`.
-- Przed usunięciem biblioteki wyłącz jej synchronizację na urządzeniach. Inaczej łączący się klient założy na serwerze
-  nową, pustą bibliotekę o tej nazwie i zgłosi błąd; jego pliki zostają na miejscu.
+- Przed usunięciem folderu głównego wyłącz jego synchronizację na urządzeniach. Inaczej łączący się klient założy na serwerze
+  nowy, pusty folder o tej nazwie i zgłosi błąd; jego pliki zostają na miejscu.
 
 ### Kolejność aktualizacji
 

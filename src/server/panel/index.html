@@ -7,13 +7,20 @@
 <title>Broccolino</title>
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/app.css">
+<script src="/theme.js"></script>
 </head>
 <body>
 <header id="top" hidden>
   <a class="brand" href="#/"><span id="mark" aria-hidden="true"></span>broccolino</a>
-  <button id="logout" class="quiet">Wyloguj</button>
+  <span class="actions"><button id="theme" class="quiet" type="button"></button><button id="logout" class="quiet" type="button">Wyloguj</button></span>
 </header>
-<main id="main" tabindex="-1"></main>
+<div id="layout">
+  <nav id="side" aria-label="Foldery" hidden>
+    <button id="side-open" class="quiet" type="button" aria-expanded="false" aria-controls="tree">Foldery</button>
+    <ul id="tree"></ul>
+  </nav>
+  <main id="main" tabindex="-1"></main>
+</div>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
 <div id="toast" role="status"></div>
 <template id="big"><pre class="big-face" aria-hidden="true">                    <i class="c2">ocococ</i>
