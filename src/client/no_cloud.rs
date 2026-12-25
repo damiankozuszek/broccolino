@@ -1,0 +1,61 @@
+//! Dysk wirtualny istnieje tylko w Windows; tutaj typ, którego nie da się utworzyć.
+use super::*;
+
+pub enum Cloud {}
+
+pub fn is_online_only(_: &Metadata) -> bool {
+    false
+}
+
+pub fn wish(_: &Metadata) -> Option<bool> {
+    None
+}
+
+pub fn changed(_: &Path) -> bool {
+    false
+}
+
+pub fn register(_: &Path, _: bool) -> Result<()> {
+    bail!("dysk wirtualny działa tylko w Windows")
+}
+
+pub fn unregister(root: &Path) -> Result<()> {
+    register(root, false)
+}
+
+impl Cloud {
+    pub fn connect(root: &Path, _: Config) -> Result<Cloud> {
+        register(root, false)?;
+        unreachable!()
+    }
+    pub fn known_chunks(&self, _: &Path, _: u64) -> Option<Vec<ChunkRef>> {
+        match *self {}
+    }
+    pub fn wants_content(&self, _: &str) -> (bool, Option<bool>) {
+        match *self {}
+    }
+    pub fn create(&self, _: &Path, _: &[(String, &Content)]) -> Result<()> {
+        match *self {}
+    }
+    pub fn mark(&self, _: &Path, _: &[ChunkRef], _: u64, _: Option<i64>) -> Result<()> {
+        match *self {}
+    }
+    pub fn mark_dir(&self, _: &Path) -> Result<()> {
+        match *self {}
+    }
+    pub fn set_pin(&self, _: &Path, _: Option<bool>) -> Result<()> {
+        match *self {}
+    }
+    pub fn free(&self, _: &Path) -> Result<()> {
+        match *self {}
+    }
+    pub fn fill(&self, _: PathBuf) {
+        match *self {}
+    }
+    pub fn take_failed(&self) -> Vec<PathBuf> {
+        match *self {}
+    }
+    pub fn filling(&self) -> usize {
+        match *self {}
+    }
+}

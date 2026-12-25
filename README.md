@@ -62,9 +62,28 @@ kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczno�
 urządzenia działają dalej bez zmian, także ze starszym programem. Nazwy bibliotek różniące się tylko wielkością liter dostają
 dopisek `(2)`, a znaki niedozwolone w Windows zmieniają się w `_`.
 
-## Klient
+## Program dla Windows
 
-Program `broc` dla Windows i Linuksa jest w [wydaniach](https://github.com/damiankozuszek/broccolino/releases).
+Pobierz `Broccolino-…-instalator.exe` z [wydań](https://github.com/damiankozuszek/broccolino/releases) i uruchom. Nie wymaga
+uprawnień administratora; potrzebny jest Windows 10 1809 lub nowszy. Program nie ma podpisu cyfrowego, więc Windows może ostrzec
+przed nieznanym wydawcą („Więcej informacji” → „Uruchom mimo to”).
+
+W oknie połączenia podaj adres serwera i klucz dostępu. W Eksploratorze pojawi się Broccolino ze wszystkimi plikami z serwera:
+
+- **Chmurka:** plik jest tylko na serwerze i nie zajmuje miejsca. Pobiera się przy otwarciu, więc wymaga wtedy połączenia.
+- **Ptaszek:** plik jest też na dysku i otwiera się bez sieci. Zmiany wysyłają się same.
+- **„Zawsze zachowuj na tym urządzeniu”** w menu pliku lub folderu pobiera go na stałe, razem z tym, co dojdzie do folderu później.
+- **„Zwolnij miejsce”** usuwa treść z dysku, a plik zostaje na serwerze.
+
+Kliknięcie ikony przy zegarze pokazuje stan, dzienniki i odłączanie. Odłączenie i odinstalowanie zostawiają pliki pobrane na
+dysk i nie zmieniają niczego na serwerze. Aktualizacja to uruchomienie nowszego instalatora.
+
+Usunięcie pliku z chmurką usuwa go także z serwera (trafia tam do kosza), tak samo jak każdego innego.
+
+## Klient w wierszu poleceń
+
+Program `broc` dla Windows i Linuksa jest w [wydaniach](https://github.com/damiankozuszek/broccolino/releases). Domyślnie trzyma
+wszystkie pliki na dysku; dysk wirtualny w Windows włącza opcja `--virtual` przy `broc init`.
 
 ```powershell
 broc init C:\Pliki --server 192.168.1.10:7420 --key-file key.txt
@@ -94,7 +113,7 @@ Folder synchronizuje się odtąd bez otwartego okna, także po ponownym zalogowa
 to sprawdzanie zmian, czerwona to problem. Kliknięcie otwiera listę folderów i dzienniki. Można dodać kilka folderów.
 `broc autostart` pokazuje listę, a `broc autostart C:\Pliki --off` wyłącza folder.
 
-Przed podmianą programów na nowsze wybierz z ikony „Zakończ synchronizację”, a potem uruchom `broc-tray.exe`.
+Przed podmianą programów na nowsze wybierz z ikony „Zakończ”, a potem uruchom `broc-tray.exe`.
 
 Linux: usługa użytkownika w `~/.config/systemd/user/broccolino.service`, włączana przez
 `systemctl --user enable --now broccolino` (bez zalogowania działa po `loginctl enable-linger`):

@@ -1,10 +1,17 @@
 //! Klient: wykrywa zmiany lokalne, wysyła je i nanosi zmiany z serwera.
 #[cfg(windows)]
 pub mod autostart;
+#[cfg(windows)]
+mod cloud;
+#[cfg(not(windows))]
+#[path = "no_cloud.rs"]
+mod cloud;
 mod pull;
 mod push;
 pub mod remote;
 mod scan;
+#[cfg(windows)]
+pub mod setup;
 mod transfer;
 mod watch;
 
@@ -16,6 +23,7 @@ use scan::Scope;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
+use cloud::Cloud;
 use transfer::{Net, Page};
 
 /// Systemy, na których `Plik` i `plik` to ten sam plik.
@@ -75,6 +83,8 @@ pub struct Client {
     inline: HashMap<Hash, Vec<u8>>,
     /// Serwer nie ma już bloków, które znamy ze stanu: czytaj przeniesione pliki z dysku.
     reread: bool,
+    /// Dysk wirtualny; bez niego folder ma zawsze komplet plików.
+    cloud: Option<Cloud>,
     _lock: File,
 }
 
@@ -113,6 +123,74 @@ pub fn init(root: &Path, cfg: &Config) -> Result<()> {
     st.set("key", &cfg.key)
 }
 
+/// Jak `init`, ale pliki z serwera pojawią się bez treści, pobieranej dopiero przy otwarciu.
+/// Z `explorer` folder dostaje też własną pozycję z ikoną po lewej stronie Eksploratora.
+pub fn init_virtual(root: &Path, cfg: &Config, explorer: bool) -> Result<()> {
+    if half_left(root) {
+        leave_virtual(root)?;
+    }
+    init(root, cfg)?;
+    let r = (|| {
+        State::open(&state_path(root))?.set("virtual", b"1")?;
+        cloud::register(&std::path::absolute(root)?, explorer)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(root.join(META_DIR)); // inaczej druga próba uznałaby folder za połączony
+    }
+    r
+}
+
+pub fn is_virtual(root: &Path) -> bool {
+    let db = state_path(root);
+    let has = |db: rusqlite::Connection| db.query_row("SELECT 1 FROM kv WHERE k='virtual'", [], |_| Ok(())).is_ok();
+    db.exists() && rusqlite::Connection::open(db).is_ok_and(has)
+}
+
+/// Klucz w bazie: trwa odłączanie dysku wirtualnego.
+const LEAVING: &str = "leaving";
+
+/// Kończy pracę dysku wirtualnego. Pliki pobrane na dysk zostają w folderze jako zwykłe,
+/// a z pozostałych, które są tylko na serwerze, znikają ich odpowiedniki bez treści.
+pub fn leave_virtual(root: &Path) -> Result<()> {
+    use rayon::prelude::*;
+    let root = std::path::absolute(root)?;
+    let c = Client::open_any(&root)?; // do końca nikt inny nie może używać tego folderu
+    fn walk(d: &Path, f: &(dyn Fn(&Path) -> Result<()> + Sync)) -> Result<()> {
+        std::fs::read_dir(d)?.collect::<Vec<_>>().into_par_iter().try_for_each(|e| {
+            let e = e?;
+            let m = e.metadata()?;
+            if cloud::is_online_only(&m) {
+                f(&e.path())?;
+            } else if m.is_dir() && !e.file_name().eq_ignore_ascii_case(META_DIR) {
+                walk(&e.path(), f)?;
+                let _ = std::fs::remove_dir(e.path()); // uda się tylko dla pustego
+            }
+            Ok(())
+        })
+    }
+    if c.st.get(LEAVING)?.is_none() {
+        for (p, e) in &c.st.map {
+            let at = c.abs(p);
+            if e.kind == Kind::File && std::fs::symlink_metadata(&at).is_ok_and(|m| cloud::is_online_only(&m)) && cloud::changed(&at) {
+                bail!("{p} ma zmiany, których serwer jeszcze nie dostał; poczekaj na synchronizację");
+            }
+        }
+        // Od tej chwili braki w folderze nie znaczą, że ktoś skasował pliki. Bez tego znacznika
+        // synchronizacja po przerwanym odłączaniu usunęłaby je z serwera.
+        c.st.set(LEAVING, b"1")?;
+    }
+    walk(&root, &|p| Ok(std::fs::remove_file(p)?))?;
+    drop(c);
+    cloud::unregister(&root)?;
+    Ok(std::fs::remove_dir_all(root.join(META_DIR))?)
+}
+
+/// Czy odłączanie tego folderu zostało przerwane w połowie.
+fn half_left(root: &Path) -> bool {
+    let db = state_path(root);
+    db.exists() && State::open(&db).and_then(|s| s.get(LEAVING)).is_ok_and(|v| v.is_some())
+}
+
 /// Czyta same ustawienia, także gdy folder jest właśnie synchronizowany.
 fn load_config(root: &Path) -> Result<Config> {
     let db = rusqlite::Connection::open(state_path(root))?;
@@ -130,6 +208,14 @@ fn load_config(root: &Path) -> Result<Config> {
 
 impl Client {
     pub fn open(root: &Path) -> Result<Client> {
+        let c = Client::open_any(root)?;
+        if c.st.get(LEAVING)?.is_some() {
+            bail!("odłączanie tego folderu zostało przerwane; odłącz go jeszcze raz");
+        }
+        Ok(c)
+    }
+
+    fn open_any(root: &Path) -> Result<Client> {
         let p = state_path(root);
         if !p.exists() {
             bail!("{} nie jest połączony z serwerem; użyj najpierw `broc init`", root.display());
@@ -141,7 +227,8 @@ impl Client {
         let cfg = load_config(&root)?;
         std::fs::create_dir_all(root.join(META_DIR).join("tmp"))?;
         let net = Net::new(cfg.clone());
-        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), reread: false, _lock: lock })
+        let cloud = st.get("virtual")?.map(|_| Cloud::connect(&root, cfg.clone())).transpose()?;
+        Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), reread: false, cloud, _lock: lock })
     }
 
     /// Pełna synchronizacja w obie strony.
@@ -173,9 +260,12 @@ impl Client {
             scope.add(std::mem::take(&mut self.dirty));
             scope.add(std::mem::take(&mut self.retry));
             util::trace("start");
-            let found = self.scan(&scope)?;
+            let mut found = self.scan(&scope)?;
+            let wishes = std::mem::take(&mut found.wishes);
             util::trace("skanowanie folderu");
-            if !self.push(found)? {
+            let conflict = self.push(found)?;
+            self.fulfil(wishes);
+            if !conflict {
                 self.reread = false;
                 if self.st.deferred.is_empty() {
                     self.clear_tmp();
@@ -205,6 +295,39 @@ impl Client {
             bail!("serwer ma starsze dane niż ten folder (przywrócony z kopii?); wstrzymuję synchronizację");
         }
         Ok(())
+    }
+
+    /// Pobiera lub zwalnia treść plików zgodnie z wyborem w menu Eksploratora.
+    fn fulfil(&mut self, wishes: Vec<(String, bool)>) {
+        let Some(c) = &self.cloud else { return };
+        for p in c.take_failed() {
+            if let Some(p) = p.strip_prefix(&self.root).ok().and_then(|p| p.to_str()) {
+                self.retry.insert(p.replace('\\', "/"));
+            }
+        }
+        for (p, want) in wishes {
+            if want {
+                c.fill(self.abs(&p));
+            } else if c.free(&self.abs(&p)).is_err() {
+                self.retry.insert(p); // np. plik jest właśnie otwarty
+            }
+        }
+    }
+
+    /// Ile plików dysku wirtualnego jeszcze się pobiera na stałe.
+    pub fn filling(&self) -> usize {
+        self.cloud.as_ref().map_or(0, |c| c.filling())
+    }
+
+    /// Mówi systemowi, że te pliki są zgodne z serwerem. Niepowodzenie jest niegroźne: plik
+    /// pozostanie na dysku z oznaczeniem „w trakcie synchronizacji”.
+    fn mark(&self, entries: &[(String, Option<Entry>)]) {
+        let Some(c) = &self.cloud else { return };
+        util::par_by_dir(entries, |e| &e.0, |(p, e)| match e {
+            Some(e) if e.kind == Kind::Dir => c.mark_dir(&self.abs(p)).is_ok(),
+            Some(e) => c.mark(&self.abs(p), &e.chunks, e.size, Some(e.mtime)).is_ok(),
+            None => true,
+        });
     }
 
     fn clear_tmp(&self) {

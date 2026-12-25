@@ -66,8 +66,8 @@ impl Client {
 
     fn prepare(&mut self, batch: Vec<Found>, gone: &Gone, out: &mut Ready) -> Result<()> {
         // Katalogi i pliki przeniesione nie wymagają czytania treści.
-        let root = &self.root;
-        let quick: Vec<Result<Local, Found>> = batch.into_par_iter().map(|f| without_reading(root, gone, f)).collect();
+        let (root, cloud) = (&self.root, self.cloud.as_ref());
+        let quick: Vec<Result<Local, Found>> = batch.into_par_iter().map(|f| without_reading(root, gone, cloud, f)).collect();
         let (mut read, mut slow) = (Vec::new(), Vec::new());
         for q in quick {
             match q {
@@ -177,6 +177,7 @@ impl Client {
                 up.cursor = Some(after); // same nasze zmiany, nie trzeba ich pobierać
             }
         }
+        self.mark(&up.entries);
         self.st.apply(up)?;
         util::trace("wysyłanie: zapis stanu");
         if !CASE_INSENSITIVE && !refused.is_empty() {
@@ -205,9 +206,22 @@ impl Client {
 
 /// Rozpoznaje przeniesiony plik po identyfikatorze, rozmiarze i czasie modyfikacji,
 /// czyli z tą samą pewnością, z jaką uznajemy plik za niezmieniony.
-fn without_reading(root: &Path, gone: &Gone, f: Found) -> Result<Local, Found> {
+fn without_reading(root: &Path, gone: &Gone, cloud: Option<&Cloud>, f: Found) -> Result<Local, Found> {
     if f.kind == Kind::Dir {
         return Ok(Local { f, fid: 0, chunks: vec![] });
+    }
+    if let Some(c) = cloud {
+        // Treści nie ma na dysku, ale plik pamięta, z czego się składa.
+        let p = join(root, &f.path);
+        if let Some(m) = lstat(&p).ok().flatten().filter(cloud::is_online_only) {
+            return match c.known_chunks(&p, f.size) {
+                Some(chunks) => Ok(Local { fid: util::path_id(&p, &m), f, chunks }),
+                None => {
+                    c.fill(p); // zmieniony w trakcie pobierania: najpierw brakująca reszta
+                    Err(f)
+                }
+            };
+        }
     }
     let Some(old) = gone.get(&(f.size, f.mtime)) else { return Err(f) };
     let Ok(h) = util::open_meta(&join(root, &f.path)) else { return Err(f) };

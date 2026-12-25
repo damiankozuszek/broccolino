@@ -1,4 +1,5 @@
-//! Synchronizacja w tle z ikoną przy zegarze (Windows). Foldery ustawia `broc autostart`.
+//! Program działający w tle z ikoną przy zegarze (Windows). Bez połączonego folderu pokazuje
+//! okno połączenia; foldery można też ustawiać poleceniem `broc autostart`.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
@@ -14,15 +15,15 @@ fn main() {
 
 #[cfg(windows)]
 mod tray {
-    use broccolino::client::autostart::{folders, wide, window, WINDOW};
-    use broccolino::client::Client;
+    use broccolino::client::autostart::{folders, save, stop, wide, window, WINDOW};
+    use broccolino::client::{is_virtual, leave_virtual, setup, Client};
     use broccolino::proto::META_DIR;
     use std::io::Write;
     use std::mem::{size_of, zeroed};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,10 +32,15 @@ mod tray {
 
     const ON_ICON: u32 = WM_APP + 1;
     const REFRESH: u32 = WM_APP + 2;
+    /// Ktoś uruchomił program drugi raz, np. z menu Start.
+    const OPEN: u32 = WM_APP + 3;
+    const ADDED: u32 = WM_APP + 4;
     const LOG_LIMIT: u64 = 1 << 20;
     const QUIT: usize = 1;
+    const ADD: usize = 2;
     const FOLDER: usize = 100;
     const LOG: usize = 10_000;
+    const LEAVE: usize = 20_000;
 
     #[derive(Clone, PartialEq)]
     enum State {
@@ -48,13 +54,68 @@ mod tray {
         state: Mutex<State>,
     }
 
-    static FOLDERS: OnceLock<Vec<Folder>> = OnceLock::new();
+    static FOLDERS: Mutex<Vec<&'static Folder>> = Mutex::new(Vec::new());
     static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static HWND_: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
-    fn all() -> &'static [Folder] {
-        FOLDERS.get().map_or(&[], |v| v)
+    fn all() -> Vec<&'static Folder> {
+        FOLDERS.lock().unwrap().clone()
+    }
+
+    fn add_folder(root: PathBuf) {
+        let f: &'static Folder = Box::leak(Box::new(Folder { root, state: Mutex::new(State::Starting) }));
+        FOLDERS.lock().unwrap().push(f);
+        std::thread::spawn(|| f.run());
+    }
+
+    fn message(text: &str, style: u32) -> i32 {
+        unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("Broccolino").as_ptr(), style | MB_SETFOREGROUND) }
+    }
+
+    /// Zapisuje nowy folder na liście uruchamianych z Windows i zaczyna go synchronizować.
+    fn connect_window() {
+        setup::show(|folder| {
+            let r = (|| {
+                let mut list = folders()?;
+                list.push(folder.clone());
+                save(&list, &std::env::current_exe()?)
+            })();
+            if let Err(e) = r {
+                message(&format!("Folder działa, ale nie uruchomi się razem z Windows: {e:#}"), MB_ICONWARNING);
+            }
+            add_folder(folder.clone());
+            open(&folder);
+            unsafe { PostMessageW(HWND_.load(Relaxed) as HWND, ADDED, 0, 0) };
+        });
+    }
+
+    /// Osobny proces, bo ShellExecute potrafi czekać na odpowiedź dysku, który sami obsługujemy.
+    fn open(p: &Path) {
+        let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+    }
+
+    /// Odłącza dysk. Musi to zrobić osobne uruchomienie, bo to jeszcze trzyma folder.
+    fn leave(root: &Path) -> bool {
+        let q = format!(
+            "Odłączyć {}?\n\nPliki na serwerze zostaną bez zmian. Te, które są pobrane na ten komputer, zostaną w folderze jako zwykłe pliki, a pozostałe znikną z niego do ponownego połączenia.",
+            root.display()
+        );
+        if message(&q, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES {
+            return false;
+        }
+        let r = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg("--leave").arg(root).spawn());
+        r.is_ok()
+    }
+
+    /// Usuwa folder z listy, a dysk wirtualny zamienia w zwykły folder.
+    fn forget(root: &Path) -> anyhow::Result<()> {
+        if is_virtual(root) {
+            leave_virtual(root)?;
+        }
+        let mut list = folders()?;
+        list.retain(|f| f != root);
+        save(&list, &std::env::current_exe()?)
     }
 
     fn log_path(root: &Path) -> PathBuf {
@@ -215,6 +276,8 @@ mod tray {
         let bad = states.iter().filter(|s| matches!(s, State::Trouble(_))).count();
         let (dot, tip) = if bad > 0 {
             (Some([255, 123, 107]), "Broccolino: problem z synchronizacją, kliknij".to_string())
+        } else if states.is_empty() {
+            (Some([255, 179, 0]), "Broccolino: brak połączenia, kliknij".into())
         } else if states.contains(&State::Starting) {
             (Some([255, 179, 0]), "Broccolino: sprawdzanie zmian…".into())
         } else {
@@ -245,12 +308,16 @@ mod tray {
         for (i, f) in all().iter().enumerate() {
             add(FOLDER + i, &f.label());
         }
+        add(ADD, "Połącz z serwerem…");
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         for (i, f) in all().iter().enumerate() {
             add(LOG + i, &format!("Dziennik: {}", f.root.display()));
         }
+        for (i, f) in all().iter().enumerate().filter(|f| is_virtual(&f.1.root)) {
+            add(LEAVE + i, &format!("Odłącz: {}…", f.root.display()));
+        }
         AppendMenuW(m, MF_SEPARATOR, 0, null());
-        add(QUIT, "Zakończ synchronizację");
+        add(QUIT, "Zakończ");
         let mut p: POINT = zeroed();
         GetCursorPos(&mut p);
         SetForegroundWindow(w); // inaczej menu nie zniknie po kliknięciu obok
@@ -262,12 +329,22 @@ mod tray {
                 DestroyWindow(w);
                 return;
             }
+            ADD => {
+                connect_window();
+                return;
+            }
+            LEAVE.. => {
+                if all().get(id - LEAVE).is_some_and(|f| leave(&f.root)) {
+                    DestroyWindow(w);
+                }
+                return;
+            }
             LOG.. => all().get(id - LOG).map(|f| log_path(&f.root)),
             FOLDER.. => all().get(id - FOLDER).map(|f| f.root.clone()),
             _ => None,
         };
-        if let Some(t) = target.as_deref().and_then(Path::to_str) {
-            ShellExecuteW(w, null(), wide(t).as_ptr(), null(), null(), SW_SHOWNORMAL);
+        if let Some(t) = target {
+            open(&t);
         }
     }
 
@@ -275,6 +352,14 @@ mod tray {
         match msg {
             ON_ICON if [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(lp as u32)) => menu(w),
             REFRESH => update(w, NIM_MODIFY),
+            ADDED => {
+                NOTES.lock().unwrap().push("Połączono. Pliki z serwera pojawiają się w Eksploratorze.".into());
+                update(w, NIM_MODIFY)
+            }
+            OPEN => match all().first() {
+                Some(f) => open(&f.root),
+                None => connect_window(),
+            },
             WM_DESTROY => {
                 let mut d: NOTIFYICONDATAW = zeroed();
                 (d.cbSize, d.hWnd, d.uID) = (size_of::<NOTIFYICONDATAW>() as u32, w, 1);
@@ -288,10 +373,30 @@ mod tray {
     }
 
     pub fn main() {
-        let list = folders().unwrap_or_default();
-        if list.is_empty() || !window().is_null() {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        match args.first().and_then(|a| a.to_str()) {
+            // Dla instalatora: zwolnij pliki programu przed ich podmianą.
+            Some("--stop") => std::process::exit(stop().is_err() as i32),
+            Some("--uninstall") => {
+                let r = stop().and_then(|_| folders()).and_then(|v| v.iter().try_for_each(|f| forget(f)));
+                if let Err(e) = r {
+                    message(&format!("Nie udało się odłączyć folderu: {e:#}"), MB_ICONWARNING);
+                }
+                return;
+            }
+            Some("--leave") if args.len() == 2 => {
+                if let Err(e) = stop().and_then(|_| forget(Path::new(&args[1]))) {
+                    message(&format!("Nie udało się odłączyć folderu: {e:#}"), MB_ICONERROR);
+                }
+            }
+            _ => {}
+        }
+        let running = window();
+        if !running.is_null() {
+            unsafe { PostMessageW(running, OPEN, 0, 0) };
             return;
         }
+        let list = folders().unwrap_or_default();
         unsafe {
             let class = wide(WINDOW);
             let mut c: WNDCLASSW = zeroed();
@@ -304,14 +409,19 @@ mod tray {
             if w.is_null() {
                 return;
             }
-            let _ = FOLDERS.set(list.into_iter().map(|root| Folder { root, state: Mutex::new(State::Starting) }).collect());
             HWND_.store(w as isize, Relaxed);
+            let first = list.is_empty();
+            list.into_iter().for_each(add_folder);
             update(w, NIM_ADD);
-            for f in all() {
-                std::thread::spawn(|| f.run());
+            if first {
+                connect_window();
             }
             let mut m: MSG = zeroed();
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                if setup::dialog_message(&m) {
+                    continue;
+                }
+                TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
         }
@@ -321,6 +431,25 @@ mod tray {
 
     #[cfg(test)]
     mod tests {
+        /// Po zmianie rysunku: cargo test --bin broc-tray write_icon -- --ignored
+        #[test]
+        #[ignore = "zapisuje installer/broccolino.ico"]
+        fn write_icon() {
+            let sizes = [16usize, 20, 24, 32, 40, 48, 64, 128, 256];
+            let (mut head, mut body) = (vec![0u8, 0, 1, 0, sizes.len() as u8, 0], Vec::new());
+            for s in sizes {
+                let mut b = Vec::new();
+                [40u32, s as u32, s as u32 * 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0].iter().for_each(|v| b.extend(v.to_le_bytes()));
+                super::picture(s, None).chunks(s * 4).rev().for_each(|r| b.extend(r));
+                b.resize(b.len() + s.div_ceil(32) * 4 * s, 0);
+                head.extend([s as u8, s as u8, 0, 0, 1, 0, 32, 0]);
+                head.extend((b.len() as u32).to_le_bytes());
+                head.extend(((6 + 16 * sizes.len() + body.len()) as u32).to_le_bytes());
+                body.extend(b);
+            }
+            std::fs::write("installer/broccolino.ico", [head, body].concat()).unwrap();
+        }
+
         #[test]
         fn picture_has_shape_and_dot() {
             let at = |p: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&p[(y * 32 + x) * 4..][..4]).unwrap();

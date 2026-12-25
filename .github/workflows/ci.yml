@@ -1,5 +1,5 @@
 # Każda zmiana: testy na Linuksie i Windowsie, budowa programów i próbny start obrazu, wszystko naraz.
-# Znacznik v1.2.3: gdy całość przejdzie, dodatkowo obraz w ghcr.io i wydanie z programem dla Windows i Linuksa.
+# Znacznik v1.2.3: gdy całość przejdzie, dodatkowo obraz w ghcr.io i wydanie z instalatorem dla Windows i programami.
 # Uruchomienie ręczne: próba wydania, która niczego nie publikuje.
 # Przed wydaniem szerszy test losowy w Windows robimy u siebie: cargo test --release chaos_many -- --ignored
 name: CI
@@ -52,6 +52,19 @@ jobs:
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked --bins
+      - name: Instalator dla Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" installer\broccolino.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        if: env.RELEASE == 'true' && runner.os == 'Windows'
+        with:
+          name: instalator
+          retention-days: 3
+          path: installer/output/*.exe
       - uses: actions/upload-artifact@v7
         if: env.RELEASE == 'true'
         with:
@@ -109,6 +122,7 @@ jobs:
           out/broccolino-Linux/broc --version
           tar -czf broccolino-linux-x86_64.tar.gz -C out/broccolino-Linux .
           (cd out/broccolino-Windows && ls broc.exe broc-server.exe broc-tray.exe && zip -q ../../broccolino-windows-x86_64.zip *)
+          ls out/instalator/Broccolino-*-instalator.exe
           docker load < out/image/image.tar.gz
           docker run --rm --entrypoint broc broccolino:test --version
       - uses: docker/login-action@v4
@@ -132,4 +146,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "Broccolino $GITHUB_REF_NAME" --generate-notes \
-            broccolino-linux-x86_64.tar.gz broccolino-windows-x86_64.zip compose.yaml
+            out/instalator/Broccolino-*-instalator.exe broccolino-linux-x86_64.tar.gz broccolino-windows-x86_64.zip compose.yaml

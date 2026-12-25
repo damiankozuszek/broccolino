@@ -59,7 +59,7 @@ pub fn folders() -> Result<Vec<PathBuf>> {
     Ok(read(SETTINGS, "Folders")?.into_iter().map(PathBuf::from).collect())
 }
 
-fn save(folders: &[PathBuf], tray: &Path) -> Result<()> {
+pub fn save(folders: &[PathBuf], tray: &Path) -> Result<()> {
     let text: Option<Vec<String>> = folders.iter().map(|f| f.to_str().map(String::from)).collect();
     let text = text.context("nazwa spoza Unicode")?;
     write(SETTINGS, "Folders", REG_MULTI_SZ, &text)?;
@@ -72,7 +72,7 @@ pub fn window() -> HWND {
 }
 
 /// Zamyka działający program w tle i czeka, aż zwolni foldery.
-fn stop() -> Result<()> {
+pub fn stop() -> Result<()> {
     let w = window();
     if w.is_null() {
         return Ok(());

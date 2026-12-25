@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use broccolino::client::{init, remote::Remote, Client, Config, Stats};
+use broccolino::client::{init, init_virtual, remote::Remote, Client, Config, Stats};
 use broccolino::face::{fail, line, say, warn, Mood};
 use broccolino::proto::Version;
 use std::collections::BTreeMap;
@@ -41,6 +41,9 @@ enum Cmd {
         /// Nazwa tego urządzenia, widoczna w plikach konfliktów
         #[arg(long)]
         device: Option<String>,
+        /// Windows: dysk wirtualny, pliki pobierają się dopiero przy otwarciu
+        #[arg(long = "virtual")]
+        on_demand: bool,
     },
     /// Zsynchronizuj raz i zakończ
     Sync { folder: PathBuf },
@@ -121,14 +124,20 @@ fn main() {
 
 fn run() -> Result<()> {
     match Args::parse().cmd {
-        Cmd::Init { folder, server, path, key_file, device } => {
+        Cmd::Init { folder, server, path, key_file, device, on_demand } => {
             let key = std::fs::read_to_string(&key_file).with_context(|| format!("nie można odczytać {}", key_file.display()))?;
             let device = device
                 .or_else(|| std::env::var("COMPUTERNAME").ok())
                 .or_else(|| std::env::var("HOSTNAME").ok())
                 .unwrap_or_else(|| "urządzenie".into());
             let device = device.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
-            init(&folder, &Config { server, remote: path, device, key: broccolino::util::parse_key(&key)? })?;
+            let cfg = Config { server, remote: path, device, key: broccolino::util::parse_key(&key)? };
+            if on_demand {
+                std::fs::create_dir_all(&folder)?;
+                init_virtual(&folder, &cfg, true)?;
+            } else {
+                init(&folder, &cfg)?;
+            }
             say(Mood::Happy, "Połączono. Teraz: broc sync lub broc watch");
         }
         Cmd::Sync { folder } => {

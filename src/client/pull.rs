@@ -196,6 +196,7 @@ impl Client {
             }
         }
         util::trace("pobieranie: podmiana plików");
+        self.mark(&up.entries); // dopiero teraz, bo przeniesienie na miejsce zdejmuje oznaczenie
         self.st.apply(up)?;
         util::trace("pobieranie: zapis stanu");
         Ok(())
@@ -250,6 +251,10 @@ impl Client {
         }
         if is_clean(st, &m, || util::path_id(&p, &m)) {
             return st.filter(|e| e.chunks == ct.chunks).map(|e| entry(&m, e.fid));
+        }
+        if cloud::is_online_only(&m) {
+            let known = self.cloud.as_ref()?.known_chunks(&p, ct.size)?;
+            return (known == ct.chunks).then(|| entry(&m, util::path_id(&p, &m)));
         }
         util::settle(util::mtime_ns(&m));
         let local = chunk::chunk_file(&p).ok()?;
@@ -334,6 +339,10 @@ impl Client {
         let dir = self.tmp_dir();
         for d in staged {
             std::fs::create_dir_all(self.stage(d))?;
+        }
+        let (files, mut light, pins) = self.without_content(files, staged)?;
+        if files.is_empty() {
+            return Ok(light);
         }
         let this = &*self;
         let prepared: Vec<Result<(Target, Vec<bool>)>> = files
@@ -432,7 +441,52 @@ impl Client {
             }
         }
         util::barrier(&dir)?;
-        Ok(files.iter().zip(&targets).map(|(c, t)| (c.path.clone(), t.fid)).collect())
+        if let Some(cl) = &self.cloud {
+            files.par_iter().zip(&targets).try_for_each(|(c, t)| {
+                let ct = c.content.as_ref().unwrap();
+                cl.mark(&t.tmp, &ct.chunks, ct.size, None)?;
+                pins.get(&c.path).map_or(Ok(()), |p| cl.set_pin(&t.tmp, Some(*p)))
+            })?;
+        }
+        light.extend(files.iter().zip(&targets).map(|(c, t)| (c.path.clone(), t.fid)));
+        Ok(light)
+    }
+
+    /// Na dysku wirtualnym większość plików powstaje bez treści. Zwraca te, które trzeba
+    /// pobrać, identyfikatory gotowych i wybór użytkownika do przeniesienia na nową wersję.
+    #[allow(clippy::type_complexity)]
+    fn without_content<'a>(&self, files: Vec<&'a Change>, staged: &HashSet<String>) -> Result<(Vec<&'a Change>, HashMap<String, i64>, HashMap<String, bool>)> {
+        let (mut fids, mut pins) = (HashMap::new(), HashMap::new());
+        let Some(cl) = &self.cloud else { return Ok((files, fids, pins)) };
+        let wants: Vec<(bool, Option<bool>)> = files.par_iter().map(|c| cl.wants_content(&c.path)).collect();
+        let (mut full, mut dirs) = (Vec::new(), BTreeMap::<PathBuf, Vec<(String, &Change)>>::new());
+        for (c, (content, pin)) in files.into_iter().zip(wants) {
+            pins.extend(pin.map(|p| (c.path.clone(), p)));
+            if content || c.content.as_ref().unwrap().size == 0 {
+                full.push(c);
+                continue;
+            }
+            let (d, name) = match c.path.rsplit_once('/') {
+                Some((d, name)) if staged.contains(d) => (self.stage(d), name.to_string()),
+                _ => (self.tmp_dir(), tmp_name(c)),
+            };
+            dirs.entry(d).or_default().push((name, c));
+        }
+        for (d, v) in dirs {
+            for e in std::fs::read_dir(&d)?.flatten() {
+                if v.iter().any(|x| e.file_name() == x.0.as_str()) {
+                    std::fs::remove_file(e.path())?; // resztka po przerwanej próbie
+                }
+            }
+            let items: Vec<(String, &Content)> = v.iter().map(|(n, c)| (n.clone(), c.content.as_ref().unwrap())).collect();
+            cl.create(&d, &items)?;
+            #[cfg(windows)]
+            {
+                let ids = util::dir_ids(&d);
+                fids.extend(v.into_iter().map(|(n, c)| (c.path.clone(), ids.get(std::ffi::OsStr::new(&n)).copied().unwrap_or(0))));
+            }
+        }
+        Ok((full, fids, pins))
     }
 
     /// Foldery, których jeszcze nie ma na dysku. Składamy je w całości na boku
@@ -504,7 +558,8 @@ impl Client {
         if out.len() != names.len() {
             bail!("niekompletny folder");
         }
-        std::fs::rename(from, to)?;
+        std::fs::rename(from, &to)?;
+        self.cloud.as_ref().map(|c| c.mark_dir(&to));
         parents.insert(dir.into());
         Ok(out)
     }
@@ -634,7 +689,9 @@ impl Client {
                 self.move_aside(path)?;
             }
         }
-        Ok(std::fs::create_dir(&p)?)
+        std::fs::create_dir(&p)?;
+        self.cloud.as_ref().map(|c| c.mark_dir(&p));
+        Ok(())
     }
 
     /// Zachowuje lokalną wersję pod nową nazwą, żeby zrobić miejsce wersji z serwera.

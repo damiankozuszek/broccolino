@@ -39,6 +39,8 @@ pub struct Found {
 pub struct Scan {
     pub changed: Vec<Found>,
     pub deleted: Vec<String>,
+    /// Pliki, których treść użytkownik chce mieć na dysku (`true`) albo z niego usunąć.
+    pub wishes: Vec<(String, bool)>,
     dirs: Vec<(String, bool)>,
     unreadable: Vec<String>,
 }
@@ -62,6 +64,7 @@ impl Client {
             for p in parts {
                 out.changed.extend(p.changed);
                 out.deleted.extend(p.deleted);
+                out.wishes.extend(p.wishes);
                 frontier.extend(p.dirs);
                 self.retry.extend(p.unreadable);
             }
@@ -117,7 +120,9 @@ fn list((st, root): (&State, &PathBuf), dir: &str, all: bool, scope: &Scope) -> 
             if !is_known {
                 out.changed.push(Found { path, kind: Kind::Dir, size: 0, mtime: 0 });
             }
-        } else if m.is_file() && !is_clean(known, &m, || ids(&e, &m)) {
+        } else if m.is_file() && is_clean(known, &m, || ids(&e, &m)) {
+            out.wishes.extend(cloud::wish(&m).map(|w| (path, w)));
+        } else if m.is_file() {
             out.changed.push(Found { path, kind: Kind::File, size: m.len(), mtime: util::mtime_ns(&m) });
         }
         // Dowiązania nie są synchronizowane, ale też nie znaczą „usunięto".
