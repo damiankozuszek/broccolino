@@ -7,7 +7,7 @@ use crate::meta::within;
 use serde_json::{json, Value};
 use tiny_http::{Header, Request};
 
-type Res<T> = std::result::Result<T, Refuse>;
+pub(super) type Res<T> = std::result::Result<T, Refuse>;
 
 /// Większych plików edytor nie otwiera.
 const TEXT_MAX: u64 = 8 << 20;
@@ -119,7 +119,7 @@ impl Scope {
         if self.may(sh, &p) & perm != perm { refuse(403, "nie masz do tego uprawnień") } else { Ok(p) }
     }
 
-    fn token(&self) -> String {
+    pub(super) fn token(&self) -> String {
         self.link.as_ref().map_or(String::new(), |l| l.token.clone())
     }
 
@@ -143,6 +143,12 @@ impl Scope {
     pub(super) fn own_room(&self) -> Result<Option<u64>> {
         self.owner.limit().map(|l| Ok(l.saturating_sub(self.space.meta.used()?))).transpose()
     }
+}
+
+/// Odpowiedź po zapisaniu pliku: rewizja i ścieżka widziana przez pytającego.
+fn saved(rel: &str, rev: u64, name: &str) -> Reply {
+    let dir = rel.rsplit_once('/').map_or("", |x| x.0);
+    Ok(json!({ "rev": rev, "path": if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") } }))
 }
 
 impl Panel {
@@ -396,7 +402,7 @@ impl Panel {
     }
 
     /// Sprawdza nazwę, którą ktoś wpisał: musi dać się zapisać także w Windows.
-    fn new_name(&self, s: &Scope, rel: &str) -> Res<(String, String)> {
+    pub(super) fn new_name(&self, s: &Scope, rel: &str) -> Res<(String, String)> {
         let name = base(rel);
         if name.is_empty() || name.len() > 250 || !valid_path(rel) || !util::windows_name(name) || crate::client::ignored(name) {
             return refuse(400, "takiej nazwy nie da się użyć");
@@ -423,6 +429,10 @@ impl Panel {
     /// Zapisuje treść żądania: z `base` jako nową wersję pliku, bez niej jako nowy plik.
     pub(super) fn put(&self, rq: &mut Request, s: &Scope, args: &HashMap<String, String>) -> Reply {
         let rel = args.get("path").map_or("", String::as_str);
+        let once = args.get("once").map(|id| Panel::once(s, id));
+        if let Some(v) = once.as_ref().and_then(|k| self.finished(k)) {
+            return Ok(v);
+        }
         let base: Option<u64> = args.get("base").map(|b| b.parse()).transpose()?;
         let (dir, name, old) = match base {
             None => {
@@ -448,19 +458,32 @@ impl Panel {
         if expected.is_some_and(|n| n as u64 != c.size) {
             return refuse(400, "wysyłanie zostało przerwane");
         }
-        if let Some(t) = args.get("time").and_then(|t| t.parse::<i64>().ok()).filter(|t| (0..=accounts::now() + 86400).contains(t)) {
-            c.mtime = t * 1_000_000_000;
-        }
-        let saved = |rev, n: &str| {
-            let dir = rel.rsplit_once('/').map_or("", |x| x.0);
-            Ok(json!({ "rev": rev, "path": if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") } }))
-        };
+        c.mtime = self.mtime(args.get("time").and_then(|t| t.parse().ok()));
         if let Some(base) = base {
             return match self.commit_one(s, Op { path: place(&name), base, content: Some(c) })? {
-                OpResult::Accepted(rev) => saved(rev, &name),
+                OpResult::Accepted(rev) => saved(rel, rev, &name),
                 _ => refuse(409, "ten plik zmienił się w międzyczasie"),
             };
         }
+        let v = self.save_new(s, rel, c)?;
+        if let Some(k) = once {
+            self.remember(k, &v);
+        }
+        Ok(v)
+    }
+
+    /// Czas pliku podany przez przeglądarkę, o ile ma sens; inaczej teraz.
+    pub(super) fn mtime(&self, t: Option<i64>) -> i64 {
+        match t.filter(|t| (0..=accounts::now() + 86400).contains(t)) {
+            Some(t) => t * 1_000_000_000,
+            None => chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        }
+    }
+
+    /// Zapisuje nowy plik; zajęta nazwa dostaje numer.
+    pub(super) fn save_new(&self, s: &Scope, rel: &str, c: Content) -> Reply {
+        let (dir, name) = self.new_name(s, rel)?;
+        let place = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
         for i in 1..1000 {
             let n = numbered(&name, i);
             if s.space.meta.entry(&place(&n))?.is_some() {
@@ -468,7 +491,7 @@ impl Panel {
             }
             // Konflikt oznacza tu nazwę różniącą się wielkością liter.
             if let OpResult::Accepted(rev) = self.commit_one(s, Op { path: place(&n), base: 0, content: Some(c.clone()) })? {
-                return saved(rev, &n);
+                return saved(rel, rev, &n);
             }
         }
         refuse(409, "jest tu już za dużo plików o tej nazwie")
@@ -732,7 +755,7 @@ impl Panel {
 
     /// Czynności na plikach wspólne dla własnego drzewa i linków. `None`: to nie jest żadna z nich.
     pub(super) fn file_api(&self, rq: &Request, post: bool, path: &str, token: &str, at: &str, args: &HashMap<String, String>, body: &Value) -> Res<Option<Value>> {
-        let known = matches!((post, path), (false, "/api/list" | "/api/search") | (true, "/api/pick" | "/api/mkdir" | "/api/paste" | "/api/rename" | "/api/delete" | "/api/share" | "/api/link"));
+        let known = matches!((post, path), (false, "/api/list" | "/api/search" | "/api/tracks") | (true, "/api/pick" | "/api/upload" | "/api/upload_done" | "/api/upload_cancel" | "/api/track_stop" | "/api/mkdir" | "/api/paste" | "/api/rename" | "/api/delete" | "/api/share" | "/api/link"));
         if !known {
             return Ok(None);
         }
@@ -743,6 +766,11 @@ impl Panel {
             "/api/search" if s.link.is_some() => return refuse(400, "tu nie da się szukać"),
             "/api/search" => self.search(&s, args.get("q").map_or("", String::as_str), args.contains_key("inside"))?,
             "/api/pick" => self.pick(&s, paths(body))?,
+            "/api/upload" => self.upload_start(&s, at, body)?,
+            "/api/upload_done" => self.upload_done(&s, body["id"].as_str().unwrap_or(""))?,
+            "/api/upload_cancel" => self.upload_cancel(&s, body["id"].as_str().unwrap_or(""))?,
+            "/api/tracks" => self.tracks(args.get("ids").map_or("", String::as_str))?,
+            "/api/track_stop" => self.track_stop(body["id"].as_str().unwrap_or(""))?,
             "/api/mkdir" => self.mkdir(&s, at)?,
             "/api/paste" => self.paste(&s, &paths(body), body["to"].as_str().unwrap_or(""), body["copy"] != true)?,
             "/api/rename" => self.rename(&s, at, body["name"].as_str().unwrap_or("").trim())?,

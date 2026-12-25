@@ -265,7 +265,7 @@ function editorView({ path, name, text, bom, rev, readOnly, why, line }) {
       const sent = editor.doc();
       state.textContent = "Zapisuję…";
       try {
-        const r = await put({ path, base: over ?? rev, link: scope.token }, new Blob([bom ? "\ufeff" : "", editor.text()]));
+        const r = await putFile({ path, base: over ?? rev, link: scope.token }, new Blob([bom ? "\ufeff" : "", editor.text()]));
         rev = r.rev;
         self.dirty = editor.doc() !== sent; // ktoś mógł pisać dalej w trakcie zapisywania
         saveButton.disabled = !self.dirty;
@@ -283,7 +283,7 @@ function editorView({ path, name, text, bom, rev, readOnly, why, line }) {
     openDialog("Plik zmienił się w międzyczasie", el("p", {}, text[0].toUpperCase() + text.slice(1) + ". Niczego nie nadpisano, a Twoje zmiany są nadal w edytorze."),
       el("div", { class: "foot" }, closeButton("Wróć do edytora"),
         action("Zapisz jako kopię", "quiet", async () => {
-          const r = await put({ path, link: scope.token }, new Blob([editor.text()]));
+          const r = await putFile({ path, link: scope.token }, new Blob([editor.text()]));
           self.dirty = false;
           dialog.close();
           toast("Zapisano jako " + base(r.path) + ".");
@@ -338,41 +338,6 @@ function resolve(dir, src) {
 
 // ---- nowe pliki ----
 
-function put(args, body, progress) {
-  return new Promise((ok, no) => {
-    const x = new XMLHttpRequest();
-    x.open("PUT", "/api/put?" + query(args));
-    x.setRequestHeader("X-Broccolino", "1");
-    if (progress) x.upload.onprogress = e => progress(e.loaded / (e.total || 1));
-    x.onerror = () => no(new ApiError(0, "Połączenie zostało przerwane."));
-    x.onload = () => {
-      let v = {};
-      try { v = JSON.parse(x.responseText); } catch { /* odpowiedź pośrednika, a nie serwera */ }
-      if (x.status === 200) return ok(v);
-      if (x.status === 401) { try { signedOut(); } catch (e) { return no(e); } }
-      no(new ApiError(x.status, v.error || (x.status === 413 ? "Serwer pośredniczący nie przyjmuje tak dużych plików." : "Błąd serwera " + x.status)));
-    };
-    x.send(body);
-  });
-}
-
-async function send(dir, list) {
-  const all = [...list];
-  let n = 0;
-  try {
-    for (const f of all) {
-      n++;
-      const show = p => toast("Wysyłam " + (all.length > 1 ? n + " z " + all.length + ": " : "") + f.name + " – " + Math.floor(p * 100) + "%");
-      show(0);
-      await put({ path: inside(dir, f.name), time: Math.floor(f.lastModified / 1000), link: scope.token }, f, show);
-    }
-    toast("Wysłano: " + files(all.length) + ".");
-  } catch (e) {
-    toast(all[n - 1].name + ": " + e.message + (n > 1 ? " Wcześniejsze pliki są już na serwerze." : ""));
-  }
-  if (!editing) await render();
-}
-
 function chooseFiles(dir) {
   const i = el("input", { type: "file", multiple: true, onchange: () => send(dir, i.files) });
   i.click();
@@ -387,7 +352,7 @@ function nameDialog(title, value, label, run, whole) {
 }
 
 const newFile = (dir, value) => nameDialog("Nowy plik", value, "Utwórz", async name => {
-  const r = await put({ path: inside(dir, /\./.test(name) ? name : name + value.slice(value.lastIndexOf("."))), link: scope.token }, new Blob([]));
+  const r = await putFile({ path: inside(dir, /\./.test(name) ? name : name + value.slice(value.lastIndexOf("."))), link: scope.token }, new Blob([]));
   dialog.close();
   await go(at("plik", r.path));
 });

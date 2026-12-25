@@ -2,6 +2,7 @@ mod shares;
 mod dav;
 mod files;
 mod search;
+mod transfers;
 mod web;
 mod zip;
 
@@ -43,6 +44,8 @@ struct Shared {
     /// Jednorazowe wejścia do panelu dla okien programu: konto, urządzenie i czas wydania.
     windows: Mutex<HashMap<blake3::Hash, (i64, Option<[u8; 16]>, Instant)>>,
     web_port: AtomicU16,
+    /// Połączenia przekaźnika z serwerem HTTP, według adresu, który ten serwer widzi.
+    relays: Mutex<HashMap<SocketAddr, TcpStream>>,
     _lock: File,
 }
 
@@ -204,6 +207,7 @@ impl Server {
             online: Mutex::default(),
             windows: Mutex::default(),
             web_port: AtomicU16::new(0),
+            relays: Mutex::default(),
             _lock: lock,
         };
         sh.space("")?; // zmiana układu bazy i ewentualne błędy mają wyjść od razu przy starcie
@@ -347,12 +351,23 @@ impl Shared {
         s.set_read_timeout(None)?;
         let t = TcpStream::connect(inner)?;
         t.set_nodelay(true)?;
+        let at = t.local_addr()?;
+        self.relays.lock().unwrap().insert(at, t.try_clone()?);
         std::thread::scope(|x| {
             x.spawn(|| pump(&s, &t));
             pump(&t, &s);
             let _ = s.shutdown(std::net::Shutdown::Both);
         });
+        self.relays.lock().unwrap().remove(&at);
         Ok(())
+    }
+
+    /// Zamyka połączenie, w którym odpowiedź urwała się w połowie. Serwer HTTP tego nie robi,
+    /// więc przeglądarka czekałaby na resztę bez końca.
+    fn cut(&self, at: Option<SocketAddr>) {
+        if let Some(t) = at.and_then(|a| self.relays.lock().unwrap().remove(&a)) {
+            let _ = t.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// Zapomina przeterminowane wersje i zwalnia miejsce po blokach, których nikt nie używa.

@@ -175,10 +175,12 @@ fn active_lock(l: &Lock) -> String {
 impl Panel {
     pub(super) fn dav(&self, mut rq: Request) -> std::io::Result<()> {
         let r = self.dav_answer(&mut rq).unwrap_or_else(|Refuse(code, text)| {
+            super::web::drain(&mut rq);
             let a = Answer::new(code, "text/plain; charset=utf-8", text);
             if code == 401 { a.with("WWW-Authenticate", "Basic realm=\"Broccolino\", charset=\"UTF-8\"") } else { a }
         });
-        rq.respond(Response::new(r.code.into(), r.head, r.body, usize::try_from(r.size).ok(), None).with_chunked_threshold(usize::MAX))
+        let at = rq.remote_addr().copied();
+        rq.respond(Response::new(r.code.into(), r.head, r.body, usize::try_from(r.size).ok(), None).with_chunked_threshold(usize::MAX)).inspect_err(|_| self.sh.cut(at))
     }
 
     /// Windows pyta o możliwości serwera także poza katalogiem WebDAV.

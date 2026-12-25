@@ -23,6 +23,7 @@ pub struct Panel {
     pub(super) picks: Mutex<HashMap<String, files::Pick>>,
     pub(super) locks: Mutex<Vec<dav::Lock>>,
     pub(super) searching: Mutex<()>,
+    pub(super) transfers: transfers::Transfers,
 }
 
 #[derive(Clone, Copy)]
@@ -86,10 +87,20 @@ pub(super) fn attachment(name: &str) -> String {
     format!("attachment; filename*=UTF-8''{enc}")
 }
 
-fn send(rq: Request, f: files::File) -> std::io::Result<()> {
+/// Doczytuje resztę odrzuconego żądania. Odpowiedź wysłana w trakcie nadawania urwałaby połączenie
+/// i przeglądarka zamiast powodu odmowy zobaczyłaby błąd sieci, a potem próbowała od nowa.
+pub(super) fn drain(rq: &mut Request) {
+    if find(rq, "Expect").is_some() {
+        return; // ten program czeka z danymi na zgodę
+    }
+    let _ = std::io::copy(&mut rq.as_reader().take(64 << 20), &mut std::io::sink());
+}
+
+fn send(sh: &Shared, rq: Request, f: files::File) -> std::io::Result<()> {
     // Domyślnie duże odpowiedzi idą bez podanego rozmiaru: bez paska postępu i bez wykrycia urwania.
     let r = Response::new(200.into(), f.head, f.body, usize::try_from(f.size).ok(), None);
-    rq.respond(r.with_chunked_threshold(usize::MAX))
+    let at = rq.remote_addr().copied();
+    rq.respond(r.with_chunked_threshold(usize::MAX)).inspect_err(|_| sh.cut(at))
 }
 
 /// Treść pliku czytana z paczek blok po bloku.
@@ -136,7 +147,7 @@ impl Read for Blocks {
 
 impl Panel {
     pub fn new(sh: Arc<Shared>) -> Panel {
-        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default(), locks: Mutex::default(), searching: Mutex::default() }
+        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default(), locks: Mutex::default(), searching: Mutex::default(), transfers: Default::default() }
     }
 
     pub fn run(self: Arc<Self>, http: tiny_http::Server) {
@@ -170,6 +181,7 @@ impl Panel {
             "/search.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/search.js"))),
             "/move.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/move.js"))),
             "/photo.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/photo.js"))),
+            "/transfers.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/transfers.js"))),
             "/window.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/window.js"))),
             "/view.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/view.js"))),
             "/theme.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/theme.js"))),
@@ -206,7 +218,7 @@ impl Panel {
                 _ => None,
             };
             if let Some(f) = direct {
-                return send(rq, f);
+                return send(&self.sh, rq, f);
             }
             let mut h = common();
             if !what.is_empty() {
@@ -227,16 +239,33 @@ impl Panel {
                     Some(id) => self.picked(&s, id)?,
                     None => vec![args.get("path").cloned().unwrap_or_default()],
                 };
-                self.download(&s, &paths, args.get("rev").map(|r| r.parse()).transpose()?)
+                let mut f = self.download(&s, &paths, args.get("rev").map(|r| r.parse()).transpose()?)?;
+                if let Some(id) = args.get("track") {
+                    // Bez tego nginx zebrałby plik u siebie i postęp wyprzedzałby pobieranie.
+                    f.head.push(header("X-Accel-Buffering", "no"));
+                    self.track(id, &mut f)?;
+                }
+                Ok(f)
             })),
             ("/api/view", Method::Get) => Some(self.scope(&rq, token).and_then(|s| self.view(&s, args.get("path").map_or("", String::as_str)))),
             _ => None,
         };
         let r = match file {
-            Some(Ok(f)) => return send(rq, f),
+            Some(Ok(f)) => return send(&self.sh, rq, f),
             Some(Err(e)) => Err(e),
-            None if path == "/api/put" && *rq.method() == Method::Put => {
-                if find(&rq, "X-Broccolino").is_none() { refuse(403, "żądanie spoza panelu") } else { self.scope(&rq, token).and_then(|s| self.put(&mut rq, &s, &args)) }
+            None if matches!(path, "/api/put" | "/api/part") && *rq.method() == Method::Put => {
+                let r = if find(&rq, "X-Broccolino").is_none() {
+                    refuse(403, "żądanie spoza panelu")
+                } else {
+                    self.scope(&rq, token).and_then(|s| match path {
+                        "/api/put" => self.put(&mut rq, &s, &args),
+                        _ => self.upload_part(&mut rq, &s, args.get("id").map_or("", String::as_str), args.get("n").and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)),
+                    })
+                };
+                if r.is_err() {
+                    drain(&mut rq);
+                }
+                r
             }
             None => self.api(&mut rq, path, &args, &mut extra),
         };

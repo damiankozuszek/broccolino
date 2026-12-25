@@ -100,6 +100,42 @@ pub fn chunk_stream(path: &Path, mut sink: impl FnMut(Vec<Piece>) -> Result<()>)
     }
 }
 
+/// Dzieli dane dopływające kawałkami dowolnej wielkości. Bloki wychodzą takie same jak w `chunk_stream`.
+#[derive(Default)]
+pub struct Feed {
+    buf: Vec<u8>,
+    pub chunks: Vec<ChunkRef>,
+    pub size: u64,
+}
+
+type Sink<'a> = &'a [(Hash, &'a [u8])];
+
+impl Feed {
+    pub fn push(&mut self, b: &[u8], sink: impl Fn(Sink) -> Result<()>) -> Result<()> {
+        self.buf.extend_from_slice(b);
+        if self.buf.len() < BUF { Ok(()) } else { self.pass(self.buf.len(), sink) }
+    }
+
+    /// Koniec danych. Ponowione po błędzie niczego nie powtórzy.
+    pub fn end(&mut self, sink: impl Fn(Sink) -> Result<()>) -> Result<()> {
+        let have = self.buf.len();
+        self.buf.push(0); // bufor niepełny, więc `cut` weźmie wszystko
+        let r = self.pass(have, sink);
+        self.buf.pop();
+        r
+    }
+
+    fn pass(&mut self, have: usize, sink: impl Fn(Sink) -> Result<()>) -> Result<()> {
+        let (cuts, pos) = cut(&self.buf, have);
+        let ids: Vec<(Hash, &[u8])> = cuts.par_iter().map(|&(o, l)| (hash(&self.buf[o..o + l]), &self.buf[o..o + l])).collect();
+        sink(&ids)?;
+        self.chunks.extend(ids.iter().map(|(h, b)| ChunkRef { hash: *h, len: b.len() as u32 }));
+        self.size += pos as u64;
+        self.buf.drain(..pos);
+        Ok(())
+    }
+}
+
 /// Wyznacza bloki w buforze; niepełny bufor oznacza koniec pliku.
 /// Zwraca też miejsce, od którego dane przechodzą do następnego bufora.
 fn cut(buf: &[u8], have: usize) -> (Vec<(usize, usize)>, usize) {
@@ -188,6 +224,15 @@ mod tests {
             })
             .unwrap();
             assert!(sent == data, "treść, rozmiar {n}");
+            let (mut fed, kept) = (Feed::default(), std::sync::Mutex::new(Vec::new()));
+            let keep = |v: Sink| {
+                v.iter().for_each(|x| kept.lock().unwrap().extend_from_slice(x.1));
+                Ok(())
+            };
+            data.chunks((4 << 20) - 7).for_each(|b| fed.push(b, keep).unwrap());
+            fed.end(keep).unwrap();
+            fed.end(keep).unwrap();
+            assert!(kept.into_inner().unwrap() == data && fed.size == n as u64 && fed.chunks == got.chunks, "części, rozmiar {n}");
             let want: Vec<_> = fastcdc::v2020::FastCDC::new(&data, MIN as u32, AVG as u32, MAX as u32)
                 .map(|c| ChunkRef { hash: hash(&data[c.offset..c.offset + c.length]), len: c.length as u32 })
                 .collect();

@@ -162,6 +162,23 @@ dialog ul.rows > li { padding-inline: 0; }
 
 .row { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .row.on { background: color-mix(in srgb, var(--green) 20%, transparent); box-shadow: inset 3px 0 var(--green); }
+#transfers { position: fixed; right: 18px; bottom: 18px; z-index: 1; display: flex; flex-direction: column; gap: 8px; width: min(420px, calc(100vw - 20px)); max-height: min(60vh, 520px); padding: 10px 10px 10px 16px; border: 1px solid var(--mid); border-radius: 10px; background: var(--raised); box-shadow: 0 8px 28px rgb(0 0 0 / .35); }
+#transfers[hidden], #transfers.folded :is(ul, .head ~ p) { display: none; }
+#transfers .head { display: flex; align-items: center; gap: 4px; }
+#transfers .head strong { flex: 1; min-width: 0; overflow: hidden; color: var(--stem); text-overflow: ellipsis; white-space: nowrap; }
+#transfers .quiet { padding-inline: 10px; white-space: nowrap; font-size: .85em; }
+#transfers .head .red { color: var(--red); border-color: var(--red); white-space: nowrap; }
+#transfers .icon.i-arrow { transform: rotate(90deg); } #transfers.folded .icon.i-arrow { transform: rotate(-90deg); }
+#transfers progress { max-width: none; height: 6px; } #transfers progress[hidden] { display: none; }
+#transfers ul { margin: 0; padding: 0; overflow: auto; list-style: none; }
+#transfers li { display: flex; align-items: center; gap: 6px; padding: 7px 0; border-top: 1px solid var(--line); }
+#transfers li .name { display: grid; flex: 1; gap: 4px; min-width: 0; }
+#transfers .file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#transfers p { margin: 0; }
+#transfers li.bad .small { color: var(--red); }
+#transfers :is(button, li)[hidden] { display: none; }
+.picking #transfers { bottom: 96px; }
+.solo #transfers { display: none; }
 .row.cut .name, .row.cut .num { opacity: .5; }
 .row.drop, .path a.drop { background: color-mix(in srgb, var(--green) 14%, transparent); outline: 2px solid var(--green); outline-offset: -2px; border-radius: 6px; }
 main.drop { box-shadow: inset 0 0 0 2px var(--green); border-radius: 8px; }
@@ -234,6 +251,7 @@ input[type=number] { appearance: textfield; } input::-webkit-inner-spin-button, 
 
 @media (max-width: 640px) {
   .photo { margin-inline: -14px; }
+  #transfers { right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); max-height: 50vh; } .picking #transfers { bottom: 176px; }
   #picked { left: 0; right: 0; bottom: 0; transform: none; width: auto; max-width: none; gap: 6px; padding: 6px 10px calc(10px + env(safe-area-inset-bottom)); border-width: 1px 0 0; border-radius: 14px 14px 0 0; }
   #picked .count { flex: 1 0 calc(100% - 60px); margin: 0; }
   #picked > button:not(.dots) { flex: 1 1 auto; padding-inline: 8px; }

@@ -33,6 +33,8 @@ Panel działa pod adresem `http://ADRES_SERWERA:7421`. Loguje się do niego e-ma
   dostaje dopisek `(2)`. Kopia nie zajmuje dodatkowego dysku na serwerze, ale liczy się do limitu konta.
 - **Trzy kropki** albo prawy przycisk myszy: wszystkie czynności na pliku lub folderze, także poprzednie wersje.
 - **Plus**: nowy plik Markdown lub tekstowy, nowy folder i wysyłanie plików. Pliki można też przeciągnąć na stronę, od razu na wybrany folder.
+- **Wysyłanie i pobieranie:** panel w rogu pokazuje postęp każdego pliku i całości. Anulować można jeden plik albo wszystkie.
+  Duże pliki idą w częściach, więc zerwane połączenie nie cofa ich do zera, dopóki karta przeglądarki jest otwarta.
 - **Obrazy** otwierają się na stronie. Kółko myszy, podwójne kliknięcie albo uszczypnięcie przybliża, a przesunięcie w bok
   pokazuje następne zdjęcie.
 - **Pliki tekstowe** otwierają się w edytorze z kolorowaniem składni, wyszukiwaniem i zamianą.
@@ -52,7 +54,8 @@ Port 7421 sam nie szyfruje ruchu, więc do internetu wystawiaj go tylko przez pr
 - Przekazuj domenę na `http://ADRES_SERWERA:7421`.
 - Włącz „Websockets Support”. Tą samą drogą łączy się wtedy także program na komputerze i nie trzeba otwierać portu 7420.
 - Własna konfiguracja nginx potrzebuje `proxy_http_version 1.1`, nagłówków `Upgrade` i `Connection` oraz
-  `X-Forwarded-Proto`. Rozmiar plików wysyłanych z przeglądarki ogranicza `client_max_body_size`.
+  `X-Forwarded-Proto`. Przeglądarka wysyła pliki w częściach po 4 MB, więc
+  `client_max_body_size` musi wynosić co najmniej `5m`. Dla WebDAV musi być większe niż największy plik.
 
 W programie podaj wtedy adres domeny, np. `https://pliki.example.com`. Własny urząd certyfikacji wskazuje zmienna `SSL_CERT_FILE`.
 W domu szybszy jest adres lokalny `192.168.1.10`, bo omija proxy.
