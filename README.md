@@ -35,7 +35,7 @@ Ostatnie polecenie pokazuje klucz dostępu. Zapisz go na swoim urządzeniu w pli
 w bezpiecznym miejscu. Kto ma klucz, ma dostęp do wszystkich plików.
 
 - **Aktualizacja:** `docker compose pull && docker compose up -d`
-- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.2.0`, i ponownie `docker compose up -d`.
+- **Konkretna wersja:** wpisz jej numer w `image`, np. `:0.2.1`, i ponownie `docker compose up -d`.
 - **Dane** leżą w `./data`. Inne miejsce ustawia się w `volumes`.
 - **Zapora:** porty otwarte przez Dockera omijają `ufw`. Żeby słuchać tylko w jednej sieci, wpisz w `ports`
   np. `"192.168.1.10:7420:7420"`.
