@@ -17,16 +17,18 @@ const PICK_TIME: Duration = Duration::from_secs(3600);
 /// Skąd bierzemy pliki i co wolno z nimi zrobić.
 pub(super) struct Scope {
     /// W czyim drzewie leżą pliki.
-    owner: User,
-    space: Arc<Space>,
+    pub owner: User,
+    pub space: Arc<Space>,
     /// Kto ogląda, jeśli jest zalogowany.
-    user: Option<User>,
-    link: Option<Link>,
-    perms: i64,
+    pub user: Option<User>,
+    pub link: Option<Link>,
+    pub perms: i64,
     /// Link do jednego folderu pokazuje od razu jego zawartość.
-    folder: Option<String>,
+    pub folder: Option<String>,
     /// W pozostałych linkach: nazwa na liście i prawdziwe miejsce.
-    roots: Vec<(String, String)>,
+    pub roots: Vec<(String, String)>,
+    /// Podpis w historii, jeśli to nie panel.
+    pub via: Option<String>,
 }
 
 /// Wybrane pliki, zebrane przed pobieraniem, bo setki nazw nie zmieszczą się w adresie.
@@ -60,7 +62,7 @@ fn numbered(name: &str, i: u32) -> String {
 }
 
 /// Obrazy, które przeglądarka może pokazać. SVG to dokument, który może zawierać skrypty, więc go tu nie ma.
-fn image(name: &str) -> Option<&'static str> {
+pub(super) fn image(name: &str) -> Option<&'static str> {
     Some(match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
         "png" | "apng" => "image/png",
         "jpg" | "jpeg" | "jfif" => "image/jpeg",
@@ -112,7 +114,7 @@ impl Scope {
         if self.link.is_some() && r & may::SHARE == 0 { 0 } else { r & self.perms }
     }
 
-    fn need(&self, sh: &Shared, rel: &str, perm: i64) -> Res<String> {
+    pub(super) fn need(&self, sh: &Shared, rel: &str, perm: i64) -> Res<String> {
         let Some(p) = self.real(rel) else { return refuse(404, "nie ma takiego pliku") };
         if self.may(sh, &p) & perm != perm { refuse(403, "nie masz do tego uprawnień") } else { Ok(p) }
     }
@@ -122,23 +124,23 @@ impl Scope {
     }
 
     /// Podpis zmian w historii plików.
-    fn device(&self) -> String {
+    pub(super) fn device(&self) -> String {
         match (&self.link, &self.user) {
-            (None, _) => "Panel WWW".into(),
+            (None, _) => self.via.clone().unwrap_or("Panel WWW".into()),
             (Some(l), Some(u)) if l.guest.is_some() => format!("Panel WWW · {}", u.name),
             _ => "Link publiczny".into(),
         }
     }
 
     /// Wolne miejsce tam, gdzie trafi plik.
-    fn room(&self, sh: &Shared, real: &str) -> Result<Option<u64>> {
+    pub(super) fn room(&self, sh: &Shared, real: &str) -> Result<Option<u64>> {
         if let Some(z) = sh.rooms(&self.space, &Mount::default())?.into_iter().find(|z| within(real, &z.0)) {
             return Ok(z.2);
         }
         self.own_room()
     }
 
-    fn own_room(&self) -> Result<Option<u64>> {
+    pub(super) fn own_room(&self) -> Result<Option<u64>> {
         self.owner.limit().map(|l| Ok(l.saturating_sub(self.space.meta.used()?))).transpose()
     }
 }
@@ -182,7 +184,7 @@ impl Panel {
         let user = self.user(rq)?;
         if token.is_empty() {
             let Some(u) = user else { return refuse(401, "zaloguj się") };
-            return Ok(Scope { space: self.sh.space(&u.space)?, owner: u.clone(), user: Some(u), link: None, perms: may::ALL, folder: None, roots: vec![] });
+            return Ok(Scope { space: self.sh.space(&u.space)?, owner: u.clone(), user: Some(u), link: None, perms: may::ALL, folder: None, roots: vec![], via: None });
         }
         let (l, perms) = self.live_link(token, user.as_ref())?;
         if !self.unlocked(rq, &l) {
@@ -200,7 +202,7 @@ impl Panel {
             return refuse(410, "tych plików już tu nie ma");
         }
         let folder = if l.paths.len() == 1 && space.meta.is_dir(&there[0])? { there.pop() } else { None };
-        Ok(Scope { owner, space, user, link: Some(l), perms, folder, roots: unique(&there) })
+        Ok(Scope { owner, space, user, link: Some(l), perms, folder, roots: unique(&there), via: None })
     }
 
     fn person(&self, id: i64) -> Result<Value> {
@@ -323,7 +325,7 @@ impl Panel {
     }
 
     /// Czyszczenie nie zabierze bloków w trakcie pobierania.
-    fn hold<'a>(&self, all: impl Iterator<Item = &'a Content> + Clone) -> Res<()> {
+    pub(super) fn hold<'a>(&self, all: impl Iterator<Item = &'a Content> + Clone) -> Res<()> {
         let hashes = || all.clone().flat_map(|c| &c.chunks).map(|c| &c.hash);
         self.sh.store.touch(hashes());
         if hashes().all(|h| self.sh.store.has(h)) { Ok(()) } else { refuse(410, "serwer nie ma już danych tej wersji") }
@@ -624,8 +626,8 @@ impl Panel {
     }
 
     /// Czynności na plikach wspólne dla własnego drzewa i linków. `None`: to nie jest żadna z nich.
-    pub(super) fn file_api(&self, rq: &Request, post: bool, path: &str, token: &str, at: &str, body: &Value) -> Res<Option<Value>> {
-        let known = matches!((post, path), (false, "/api/list") | (true, "/api/pick" | "/api/mkdir" | "/api/delete" | "/api/share" | "/api/link"));
+    pub(super) fn file_api(&self, rq: &Request, post: bool, path: &str, token: &str, at: &str, args: &HashMap<String, String>, body: &Value) -> Res<Option<Value>> {
+        let known = matches!((post, path), (false, "/api/list" | "/api/search") | (true, "/api/pick" | "/api/mkdir" | "/api/delete" | "/api/share" | "/api/link"));
         if !known {
             return Ok(None);
         }
@@ -633,6 +635,8 @@ impl Panel {
         let me = || s.user.clone().ok_or(Refuse(401, "zaloguj się".into()));
         Ok(Some(match path {
             "/api/list" => self.list(&s, at)?,
+            "/api/search" if s.link.is_some() => return refuse(400, "tu nie da się szukać"),
+            "/api/search" => self.search(&s, args.get("q").map_or("", String::as_str), args.contains_key("inside"))?,
             "/api/pick" => self.pick(&s, paths(body))?,
             "/api/mkdir" => self.mkdir(&s, at)?,
             "/api/delete" => self.delete(&s, &paths(body))?,

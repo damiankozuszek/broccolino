@@ -184,10 +184,11 @@ dependencies = [
 
 [[package]]
 name = "broccolino"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anstream",
  "anyhow",
+ "base64",
  "blake3",
  "chrono",
  "clap",

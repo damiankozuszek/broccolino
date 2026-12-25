@@ -1,5 +1,7 @@
 mod shares;
+mod dav;
 mod files;
+mod search;
 mod web;
 mod zip;
 

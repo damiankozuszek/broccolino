@@ -80,6 +80,21 @@ pub fn write_private(p: &std::path::Path, b: &[u8]) -> io::Result<()> {
     f.sync_all()
 }
 
+/// Małe litery bez polskich znaków, zawsze znak za znak: „Łukasz” znajdzie też „luk”.
+pub fn fold(s: &str) -> String {
+    s.chars().map(|c| match c.to_lowercase().next().unwrap_or(c) {
+        'ą' => 'a',
+        'ć' => 'c',
+        'ę' => 'e',
+        'ł' => 'l',
+        'ń' => 'n',
+        'ó' => 'o',
+        'ś' => 's',
+        'ź' | 'ż' => 'z',
+        c => c,
+    }).collect()
+}
+
 pub fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }

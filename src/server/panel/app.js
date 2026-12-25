@@ -143,11 +143,15 @@ dialog.addEventListener("click", e => { if (e.target === dialog) dialog.close();
 
 // ---- motyw ----
 
-const root = document.documentElement;
-function flipTheme() {
-  root.dataset.theme = root.dataset.theme === "light" ? "dark" : "light";
-  try { localStorage.setItem("theme", root.dataset.theme); } catch { /* wybór zadziała do odświeżenia strony */ }
+function setTheme(t) {
+  try { localStorage.setItem("theme", t); } catch { /* wybór zadziała do odświeżenia strony */ }
+  showTheme(t);
 }
+const themes = () => el("div", { class: "themes", role: "group", "aria-label": "Motyw" }, [["light", "Jasny"], ["dark", "Ciemny"], ["system", "Systemowy"]].map(([t, label]) =>
+  el("button", { role: "menuitemradio", type: "button", "aria-checked": String(themeChoice() === t), title: t === "system" ? "Taki, jaki ma przeglądarka" : null, onclick: e => {
+    setTheme(t);
+    for (const b of e.currentTarget.parentNode.children) b.setAttribute("aria-checked", b === e.currentTarget);
+  } }, label)));
 
 // ---- menu ----
 
@@ -159,8 +163,8 @@ popup.addEventListener("beforetoggle", e => {
   shown.closed = Date.now();
 });
 popup.addEventListener("keydown", e => {
-  const items = [...popup.querySelectorAll("[role=menuitem]")], i = items.indexOf(document.activeElement);
-  const next = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: items.length - 1 }[e.key];
+  const items = [...popup.querySelectorAll("[role^=menuitem]")], i = items.indexOf(document.activeElement);
+  const next = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: i - 1, ArrowLeft: i - 1, Home: 0, End: items.length - 1 }[e.key];
   if (next === undefined) return;
   e.preventDefault();
   items.at(next % items.length).focus();
@@ -175,6 +179,8 @@ function openMenu(button, kids, point) {
   // Naciśnięcie przycisku otwartego menu już je zamknęło; nie otwieramy go od razu na nowo.
   if (shown.button === button && Date.now() - shown.closed < 250) return;
   popup.replaceChildren(...kids.filter(Boolean));
+  // Otwarte okno wyłącza resztę strony, więc jego menu musi leżeć w nim samym.
+  (dialog.open ? dialog : document.body).append(popup);
   popup.showPopover();
   shown = { button, closed: 0 };
   button.setAttribute("aria-expanded", "true");
@@ -191,12 +197,12 @@ $("me").addEventListener("click", e => openMenu(e.currentTarget, [
   info && usage(info.used, info.limit),
   el("hr"),
   item("Ostatnie zmiany", "#/zmiany"),
-  item("Udostępnione", "#/udostepnione"),
+  item("Udostępnienia", "#/udostepnione"),
   item("Kosz", "#/kosz"),
   el("hr"),
   item("Konto i urządzenia", "#/konto"),
   me.admin && item("Administracja", "#/admin"),
-  item(root.dataset.theme === "light" ? "Ciemny motyw" : "Jasny motyw", flipTheme),
+  themes(),
   el("hr"),
   item("Wyloguj", async () => { await api("logout", null, {}); me = null; await signIn(); })]));
 
@@ -322,9 +328,10 @@ async function page(tab, path) {
   const name = end || base(path) || scope.link?.title;
   document.title = name ? name + " – Broccolino" : "Broccolino";
   const o = info, full = !end && !scope.token && o.limit !== null && o.used > o.limit * 0.95;
+  const find = !end && !scope.token && el("a", { class: "dots", href: "#/szukaj", title: "Szukaj", "aria-label": "Szukaj" }, icon("search"));
   const plus = !end && allowed(path) & UPLOAD && el("button", { class: "dots plus", type: "button", title: "Dodaj", "aria-label": "Dodaj", "aria-haspopup": "menu", "aria-expanded": "false", onclick: e => openMenu(e.currentTarget, newMenu(path)) }, icon("plus"));
   return [
-    pathLine(path, end, plus, path && !end && dots(base(path), () => folderMenu({ path, dir: true }))),
+    pathLine(path, end, el("span", { class: "gap" }), find, plus, path && !end && dots(base(path), () => folderMenu({ path, dir: true }))),
     !end && shareLine(path),
     full && el("p", { class: "error" }, "Kończy się miejsce: zajęte " + size(o.used) + " z " + size(o.limit) + ". Gdy go zabraknie, nowe pliki zostaną tylko na komputerze."),
     ...await view(path),
@@ -599,12 +606,44 @@ async function accountPage() {
           })))),
       ))) : el("p", { class: "soft" }, "Nie ma jeszcze urządzeń zalogowanych na to konto."),
       me.owner && el("p", { class: "soft small" }, "Urządzenia połączone dawniej kluczem serwera działają dalej, ale nie ma ich na tej liście.")),
+    el("section", {}, el("div", { class: "bar" }, el("h2", {}, "Dysk sieciowy (WebDAV)"), action("Dodaj dostęp", "quiet", davDialog)),
+      a.dav.length > 0 && el("ul", { class: "card rows" }, a.dav.map(d => el("li", {},
+        el("span", { class: "name" }, d.name, el("span", { class: "sub soft small" }, (d.read_only ? "tylko odczyt" : "odczyt i zapis") + " · " + (d.seen ? "ostatnio: " + ago(d.seen) : "jeszcze nieużywany"))),
+        action("Usuń", "quiet", () => openDialog("Usunąć dostęp „" + d.name + "”?",
+          el("p", {}, "Programy, które używają tego hasła, od razu stracą dostęp do plików."),
+          el("div", { class: "foot" }, closeButton("Anuluj"), action("Usuń dostęp", "danger", async () => {
+            await api("remove_dav", null, { id: d.id });
+            dialog.close();
+            await render();
+          }))))))),
+      el("p", { class: "soft small end" }, "Twoje pliki jako dysk w Eksploratorze, Finderze albo aplikacji w telefonie, bez instalowania Broccolino. Usunięte tak pliki też trafiają do kosza.")),
     el("section", {}, el("h2", {}, "Zmiana hasła"), el("div", { class: "card narrow" }, form("Zmień hasło", async () => {
       await api("password", null, { old: old.value, password: pass.value });
       toast("Hasło zmienione. Połączone komputery działają dalej.");
       await render();
     }, oldRow, passRow))),
   ];
+}
+
+/** Nowe hasło dysku sieciowego. Pokazuje się tylko raz. */
+function davDialog() {
+  const [nameRow, name] = input("Do czego to hasło?", { required: true, maxlength: 60, placeholder: "np. laptop albo telefon", autocomplete: "off" });
+  const only = el("input", { type: "checkbox" });
+  openDialog("Nowy dostęp do dysku sieciowego", form("Utwórz hasło", async () => {
+    const r = await api("add_dav", null, { name: name.value, read_only: only.checked });
+    await render();
+    const field = (label, value) => {
+      const [line, box] = input(label, { value, readonly: true, onfocus: e => e.target.select() });
+      return el("div", { class: "copied" }, line, action("Kopiuj", "quiet", () => copy(value, "Skopiowano.", box)));
+    };
+    openDialog("Dane do dysku sieciowego",
+      field("Adres", location.origin + "/dav/"), field("Użytkownik", r.email), field("Hasło", r.password),
+      el("p", { class: "error" }, "Hasła nie da się później odczytać. Wpisz je teraz albo zapisz w menedżerze haseł."),
+      el("p", { class: "soft small" }, "Windows: Eksplorator → Ten komputer → Mapuj dysk sieciowy → podaj adres. Mac: Finder → Idź → Połącz z serwerem."),
+      location.protocol !== "https:" && el("p", { class: "soft small" }, "Windows łączy się tylko z adresem https://, więc otwórz panel przez swoją domenę i użyj jej adresu."),
+      el("div", { class: "foot" }, closeButton("Gotowe")));
+  }, nameRow, el("label", { class: "choice" }, only, el("span", {}, "Tylko odczyt", el("span", { class: "sub soft small" }, "tym hasłem nikt niczego nie zmieni ani nie usunie")))),
+  el("div", { class: "foot" }, closeButton("Anuluj")));
 }
 
 // ---- administracja ----
@@ -637,11 +676,11 @@ function userDialog(u, mine) {
   const [mailRow, mail] = input("E-mail", { type: "email", required: true, value: u?.email });
   const [nameRow, name] = input("Imię i nazwisko", { maxlength: 80, value: u?.name });
   const [rankRow, rank] = select("Ranga", [["user", "Użytkownik"], ["admin", "Administrator"]], u?.admin ? "admin" : "user");
-  const [quotaRow, quota] = input("Miejsce w GB (puste: bez limitu)", { type: "number", min: 0, step: "any", value: u ? u.quota === null ? "" : u.quota / GB : 50 });
+  const [quotaRow, quota] = input("Miejsce w GB (puste: bez limitu)", { inputmode: "decimal", pattern: "[0-9]+([.,][0-9]+)?", title: "Liczba, np. 50", autocomplete: "off", value: u && u.quota !== null ? String(u.quota / GB).replace(".", ",") : "" });
   const adjust = () => { quotaRow.hidden = rank.value === "admin"; };
   rank.addEventListener("change", adjust);
   adjust();
-  const values = blocked => ({ id: u?.id, email: mail.value, name: name.value, admin: rank.value === "admin", quota: quota.value === "" ? null : Math.round(Number(quota.value) * GB), blocked });
+  const values = blocked => ({ id: u?.id, email: mail.value, name: name.value, admin: rank.value === "admin", quota: quota.value === "" ? null : Math.round(Number(quota.value.replace(",", ".")) * GB), blocked });
   const save = async v => { await api("admin/edit_user", null, v); dialog.close(); await render(); };
   openDialog(u ? u.name : "Nowy użytkownik",
     form(u ? "Zapisz" : "Utwórz konto", async () => {
@@ -742,9 +781,9 @@ async function render() {
       scope = { token: undefined, page: false, link: null };
       await loadInfo();
     }
-    const special = { konto: accountPage, admin: adminPage, udostepnione: sharedPage }[token ? "" : tab];
+    const special = { konto: accountPage, admin: adminPage, udostepnione: sharedPage, szukaj: () => searchPage(path) }[token ? "" : tab];
     if (special) {
-      document.title = { konto: "Konto", admin: "Administracja", udostepnione: "Udostępnione" }[tab] + " – Broccolino";
+      document.title = { konto: "Konto", admin: "Administracja", udostepnione: "Udostępnienia", szukaj: path ? "Szukaj: " + path : "Szukaj" }[tab] + " – Broccolino";
       view = await special();
     } else if (tab === "plik") {
       view = await fileView(path);

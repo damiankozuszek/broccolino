@@ -1,6 +1,6 @@
 [package]
 name = "broccolino"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/damiankozuszek/broccolino"
@@ -24,6 +24,7 @@ path = "src/bin/tray.rs"
 [dependencies]
 anstream = "1"
 anyhow = "1"
+base64 = "0.23"
 blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }

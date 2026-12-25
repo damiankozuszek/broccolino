@@ -41,11 +41,13 @@ function personField(known) {
 }
 
 /** Kopiuje tekst, na który trzeba jeszcze poczekać. Safari pozwala na to tylko od razu po kliknięciu. */
-async function copy(promise, done) {
+async function copy(promise, done, box = dialog.querySelector(".address")) {
   const wait = Promise.resolve(promise);
   try {
     if (navigator.clipboard && window.ClipboardItem) {
-      await navigator.clipboard.write([new ClipboardItem({ "text/plain": wait.then(t => new Blob([t], { type: "text/plain" })) })]);
+      const blob = wait.then(t => new Blob([t], { type: "text/plain" }));
+      blob.catch(() => {}); // ten sam błąd zgłosi niżej `await wait`
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
       return toast(done);
     }
   } catch { /* spróbujemy starszym sposobem */ }
@@ -53,7 +55,6 @@ async function copy(promise, done) {
   try {
     if (navigator.clipboard) { await navigator.clipboard.writeText(text); return toast(done); }
   } catch { /* jak wyżej */ }
-  const box = dialog.querySelector(".address");
   if (box) { box.value = text.replaceAll("\n", " "); box.select(); } // w oknie ma być dokładnie to, co miało się skopiować
   // Bez HTTPS przeglądarka nie udostępnia nowszego sposobu kopiowania.
   toast(box && !text.includes("\n") && document.execCommand("copy") ? done : "Przeglądarka nie pozwala kopiować. Zaznacz i skopiuj adres z okna.");
@@ -103,13 +104,17 @@ async function shareDialog(items, edit) {
   // Link publiczny.
   const address = el("input", { class: "address", readonly: true, "aria-label": "Adres linku", onfocus: e => e.target.select() });
   const [passRow, pass] = input("Hasło do linku" + (saved?.password ? " (puste: bez zmiany)" : " (nieobowiązkowe)"), { type: "text", autocomplete: "off", maxlength: 200 });
-  const [untilRow, until] = select("Jak długo działa", [...(saved?.until ? [["keep", untilText(saved)]] : []), ["", "Bez terminu"], ["1", "1 dzień"], ["7", "7 dni"], ["30", "30 dni"], ["365", "rok"]], saved?.until ? "keep" : "");
+  // Pole pokazuje pełne dni do końca; nietknięte zostawia dokładny termin istniejącego linku.
+  const left = saved ? saved.until ? String(Math.max(0, Math.ceil((saved.until - Date.now() / 1000) / DAY))) : "" : "90";
+  const [untilRow, until] = input("Ile dni działa (puste: bez terminu)", { inputmode: "numeric", autocomplete: "off", maxlength: 5, value: left });
   const noPass = saved?.password && el("label", { class: "choice" }, el("input", { type: "checkbox" }), el("span", {}, "Usuń dotychczasowe hasło"));
   let last = null;
   async function save() {
     const now = JSON.stringify([perms, pass.value, until.value, noPass && noPass.firstChild.checked]);
     if (saved && last === now) return saved;
-    const time = until.value === "keep" ? saved.until : until.value ? Math.floor(Date.now() / 1000) + until.value * DAY : null;
+    const days = until.value.trim();
+    if (days && !/^[1-9]\d*$/.test(days) && !(saved && days === left)) throw new Error("Liczba dni musi być większa od zera. Puste pole oznacza brak terminu.");
+    const time = !days ? null : saved?.until && days === left && !last ? saved.until : Math.floor(Date.now() / 1000) + days * DAY;
     saved = await api("link", null, {
       id: saved?.id, paths: items.map(f => f.path), link: scope.token, perms: perms & ~SHARE, until: time,
       password: pass.value || (noPass && noPass.firstChild.checked ? "" : undefined),
@@ -123,15 +128,22 @@ async function shareDialog(items, edit) {
   address.hidden = !saved;
   if (saved) address.value = linkUrl(saved);
   const err = el("p", { class: "error", role: "alert" });
-  const copier = (label, cls, text, done) => action(label, cls, async () => {
+  const copyLink = async (text, done) => {
     err.textContent = "";
     try { await copy(save().then(text), done); } catch (e) { err.textContent = e.message; }
-  });
-  const openCopy = images.length > 0 && copier("Kopiuj link do otwarcia w przeglądarce", "quiet", l => images.map(f => directUrl(l, "open", f.name)).join("\n"), images.length > 1 ? "Skopiowano adresy obrazów." : "Skopiowano adres obrazu.");
-  const getCopy = copier("Kopiuj link do bezpośredniego pobrania", "quiet", l => directUrl(l, "get", single ? single.dir ? single.name + ".zip" : single.name : "Broccolino.zip"), "Skopiowano link do pobrania.");
+  };
+  const page = () => copyLink(linkUrl, "Skopiowano link.");
+  const openCopy = () => copyLink(l => images.map(f => directUrl(l, "open", f.name)).join("\n"), images.length > 1 ? "Skopiowano adresy obrazów." : "Skopiowano adres obrazu.");
+  const getCopy = () => copyLink(l => directUrl(l, "get", single ? single.dir ? single.name + ".zip" : single.name : "Broccolino.zip"), "Skopiowano link do pobrania.");
   const forLink = el("div", {}, address, err,
-    el("details", { open: !!edit }, el("summary", {}, "Więcej opcji"), el("div", { class: "stack" }, openCopy, getCopy), passRow, noPass, untilRow),
-    el("div", { class: "foot" }, closeButton(), copier("Kopiuj link", "", linkUrl, "Skopiowano link.")));
+    untilRow, passRow, noPass,
+    el("div", { class: "foot" }, closeButton(), el("span", { class: "split" }, action("Kopiuj link", "", page),
+      el("button", { type: "button", "aria-haspopup": "menu", "aria-expanded": "false", "aria-label": "Inne rodzaje linku", onclick: e => openMenu(e.currentTarget, [
+        !!(perms & VIEW) && item("Kopiuj link do podglądu", page),
+        !!(perms & VIEW) && images.length > 0 && item("Kopiuj link do otwarcia w przeglądarce", openCopy),
+        !!(perms & DOWNLOAD) && item("Kopiuj link do pobrania", getCopy),
+        !(perms & VIEW) && item("Kopiuj link do wysyłania plików", page),
+      ]) }, icon("arrow")))));
 
   // Inna osoba.
   const forUser = form("Wyślij", async () => {
@@ -153,8 +165,6 @@ async function shareDialog(items, edit) {
     }
     forLink.hidden = !pub;
     forUser.hidden = personRow.hidden = pub;
-    if (openCopy) openCopy.hidden = !(perms & VIEW);
-    getCopy.hidden = !(perms & DOWNLOAD);
     const only = (perms & (VIEW | DOWNLOAD)) === VIEW, drop = !(perms & VIEW) && perms & UPLOAD;
     note.textContent = drop ? "Sama możliwość wysyłania: ta osoba doda pliki do folderu, ale nie zobaczy, co w nim jest."
       : only ? "Bez pobierania pliki widać tylko w przeglądarce. To, co widać na ekranie, da się jednak zawsze skopiować, choćby zdjęciem ekranu."
@@ -178,7 +188,7 @@ function accessRow(h, items, again, title) {
   const who = h.token ? h.guest?.name || "Link publiczny" : h.name;
   const more = [rights(h.perms), h.token && !h.guest && untilText(h), h.password && "z hasłem"].filter(Boolean).join(" · ");
   return el("li", { class: "person" }, h.token && !h.guest ? el("span", { class: "avatar globe", "aria-hidden": "true" }, "://") : avatar((h.guest || h).avatar),
-    el("span", { class: "name" }, title || who, el("span", { class: "sub soft small" }, (title ? who + " · " : "") + more)),
+    el("span", { class: "name" }, title || who, el("span", { class: "sub soft small" }, (title && !(h.token && !h.guest) ? who + " · " : "") + more)),
     dots(who, () => [
       h.token && !h.guest && item("Kopiuj link", () => copy(linkUrl(h), "Skopiowano link.")),
       h.token && !h.guest && item("Otwórz", linkUrl(h)),
@@ -191,13 +201,14 @@ function accessRow(h, items, again, title) {
     ]));
 }
 
-/** Wszystko, co udostępniam i co udostępniono mnie. */
+/** Panel udostępnień: osobom, linkami publicznymi i to, co udostępniono mnie. */
 async function sharedPage() {
   const names = l => l.items.map(i => i.name).slice(0, 3).join(", ") + (l.items.length > 3 ? " i " + (l.items.length - 3) + " więcej" : "") + (l.items.every(i => i.gone) ? " (już nie ma tych plików)" : "");
   const itemsOf = l => l.items.map(i => ({ ...i, path: i.path || i.name }));
-  const out = [
+  const people = [
     ...info.shares.flatMap(s => s.guests.map(g => accessRow({ ...g, share: s.id }, [{ path: s.path, name: base(s.path), dir: true }], render, s.path))),
-    ...info.links.filter(l => !l.incoming).map(l => accessRow(l, itemsOf(l), render, names(l)))];
+    ...info.links.filter(l => !l.incoming && l.guest).map(l => accessRow(l, itemsOf(l), render, names(l)))];
+  const open = info.links.filter(l => !l.incoming && !l.guest).map(l => accessRow(l, itemsOf(l), render, names(l)));
   const given = [
     ...info.shares.filter(s => !s.mine).map(s => el("li", { class: "person" }, avatar(s.from.avatar),
       el("span", { class: "name" }, el("a", { href: at("pliki", s.path) }, s.path), el("span", { class: "sub soft small" }, s.from.name + " · " + rights(s.perms))),
@@ -206,8 +217,9 @@ async function sharedPage() {
       el("span", { class: "name" }, el("a", { href: "#/od/" + l.token }, names(l)), el("span", { class: "sub soft small" }, l.from.name + " · " + rights(l.perms) + " · tylko w przeglądarce")),
       dots(names(l), () => [item("Zrezygnuj", async () => { await api("unlink", null, { id: l.id }); await render(); }, "red")])))];
   return [
-    pathLine("", "Udostępnione"),
-    el("section", {}, el("h2", {}, "Przeze mnie"), out.length ? el("ul", { class: "card rows" }, out) : el("p", { class: "soft" }, "Niczego jeszcze nie udostępniasz.")),
-    el("section", {}, el("h2", {}, "Dla mnie"), given.length ? el("ul", { class: "card rows" }, given) : el("p", { class: "soft" }, "Nikt Ci jeszcze niczego nie udostępnił.")),
+    pathLine("", "Udostępnienia"),
+    el("section", {}, el("h2", {}, "Innym użytkownikom"), people.length ? el("ul", { class: "card rows" }, people) : el("p", { class: "soft" }, "Nie udostępniasz nikomu żadnych plików.")),
+    el("section", {}, el("h2", {}, "Linki publiczne"), open.length ? el("ul", { class: "card rows" }, open) : el("p", { class: "soft" }, "Nie masz żadnych linków publicznych.")),
+    el("section", {}, el("h2", {}, "Udostępnione mnie"), given.length ? el("ul", { class: "card rows" }, given) : el("p", { class: "soft" }, "Nikt Ci jeszcze niczego nie udostępnił.")),
   ];
 }

@@ -778,6 +778,30 @@ impl Meta {
         row.map(|(rev, b)| Ok((rev, postcard::from_bytes(&b)?))).transpose()
     }
 
+    /// Istniejąca ścieżka bez względu na wielkość liter, w zapisie z serwera.
+    pub fn find(&self, path: &str) -> Result<Option<(String, u64, Content)>> {
+        let c = &self.db.lock().unwrap().c;
+        let row: Option<(String, u64, Vec<u8>)> = c
+            .prepare_cached("SELECT path, rev, content FROM entries INDEXED BY entries_fold WHERE fold=? AND content IS NOT NULL LIMIT 1")?
+            .query_row([path.to_lowercase()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        row.map(|(p, rev, b)| Ok((p, rev, postcard::from_bytes(&b)?))).transpose()
+    }
+
+    /// Pliki i foldery, których ścieżka spełnia warunek. Czyta osobnym połączeniem, bo przegląda całe drzewo.
+    pub fn select(&self, want: impl Fn(&str) -> bool) -> Result<Vec<(String, Content)>> {
+        let c = Connection::open(&self.file)?;
+        let mut q = c.prepare("SELECT path, content FROM entries WHERE content IS NOT NULL")?;
+        let (mut rows, mut out) = (q.query([])?, Vec::new());
+        while let Some(r) = rows.next()? {
+            let path = r.get_ref(0)?.as_str()?;
+            if want(path) {
+                out.push((path.to_string(), postcard::from_bytes(r.get_ref(1)?.as_blob()?)?));
+            }
+        }
+        Ok(out)
+    }
+
     /// Bieżąca treść ścieżki albo jej wersja z historii.
     pub fn content(&self, path: &str, rev: Option<u64>) -> Result<Option<Content>> {
         if let Some(rev) = rev {

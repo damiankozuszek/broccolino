@@ -21,6 +21,8 @@ pub struct Panel {
     busy: AtomicUsize,
     /// Wybory plików przygotowane do pobrania.
     pub(super) picks: Mutex<HashMap<String, files::Pick>>,
+    pub(super) locks: Mutex<Vec<dav::Lock>>,
+    pub(super) searching: Mutex<()>,
 }
 
 /// Odpowiedź odmowna: kod HTTP i komunikat dla użytkownika.
@@ -55,7 +57,7 @@ pub(super) fn find<'a>(rq: &'a Request, name: &str) -> Option<&'a str> {
     rq.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str())
 }
 
-fn decode(s: &str) -> Option<String> {
+pub(super) fn decode(s: &str) -> Option<String> {
     let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
     while i < b.len() {
         if b[i] == b'%' {
@@ -92,6 +94,18 @@ impl Blocks {
     pub fn new(sh: Arc<Shared>, chunks: Vec<ChunkRef>) -> Blocks {
         Blocks { sh, left: chunks.into_iter(), cur: Default::default() }
     }
+
+    /// Tylko bajty od `from` do `to`. Wcześniejszych bloków w ogóle nie czyta.
+    pub fn part(sh: Arc<Shared>, mut chunks: Vec<ChunkRef>, from: u64, to: u64) -> std::io::Result<std::io::Take<Blocks>> {
+        let (mut skip, mut n) = (from, 0);
+        while n < chunks.len() && skip >= chunks[n].len as u64 {
+            skip -= chunks[n].len as u64;
+            n += 1;
+        }
+        let mut b = Blocks::new(sh, chunks.split_off(n));
+        std::io::copy(&mut (&mut b).take(skip), &mut std::io::sink())?;
+        Ok(b.take(to - from))
+    }
 }
 
 impl Read for Blocks {
@@ -113,7 +127,7 @@ impl Read for Blocks {
 
 impl Panel {
     pub fn new(sh: Arc<Shared>) -> Panel {
-        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default() }
+        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default(), locks: Mutex::default(), searching: Mutex::default() }
     }
 
     pub fn run(self: Arc<Self>, http: tiny_http::Server) {
@@ -134,10 +148,17 @@ impl Panel {
     fn handle(&self, mut rq: Request) -> std::io::Result<()> {
         let url = rq.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        if path.strip_prefix(dav::ROOT).is_some_and(|r| r.is_empty() || r.starts_with('/')) {
+            return self.dav(rq);
+        }
+        if *rq.method() == Method::Options {
+            return self.dav_options(rq);
+        }
         let asset: Option<(&str, &[u8])> = match path {
             "/" => Some(("text/html; charset=utf-8", include_bytes!("panel/index.html"))),
             "/app.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/app.js"))),
             "/share.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/share.js"))),
+            "/search.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/search.js"))),
             "/view.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/view.js"))),
             "/theme.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/theme.js"))),
             "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("panel/app.css"))),
@@ -386,7 +407,7 @@ impl Panel {
             _ => {}
         }
         let at = args.get("path").map_or(text("path"), String::as_str);
-        if let Some(v) = self.file_api(rq, post, path, token, at, &body)? {
+        if let Some(v) = self.file_api(rq, post, path, token, at, args, &body)? {
             return Ok(v);
         }
         let Some(user) = user else { return refuse(401, "zaloguj się") };
@@ -409,7 +430,8 @@ impl Panel {
                 let devices: Vec<Value> = self.sh.accounts.devices(user.id)?.iter().map(|d| {
                     json!({ "id": util::to_hex(&d.id), "name": d.name, "created": d.created, "seen": d.seen, "online": active.contains(&d.id) })
                 }).collect();
-                Ok(json!({ "used": meta.used()?, "limit": user.limit(), "devices": devices }))
+                let dav: Vec<Value> = self.sh.accounts.dav_list(user.id)?.iter().map(|d| json!({ "id": d.id, "name": d.name, "read_only": d.read_only, "created": d.created, "seen": d.seen })).collect();
+                Ok(json!({ "used": meta.used()?, "limit": user.limit(), "devices": devices, "dav": dav }))
             }
             (true, "/api/password") => {
                 if let Err(e) = accounts::password_rules(text("password")) {
@@ -429,6 +451,12 @@ impl Panel {
                 let Some(d) = list.iter().find(|d| util::to_hex(&d.id) == text("id")) else { return refuse(404, "tego urządzenia już nie ma") };
                 self.sh.accounts.remove_device(user.id, &d.id)?;
                 self.sh.hang_up(|o| o.device == Some(d.id));
+                Ok(json!({}))
+            }
+            // Hasło pokazujemy tylko raz; serwer pamięta sam jego skrót.
+            (true, "/api/add_dav") => Ok(json!({ "email": user.email, "password": self.sh.accounts.add_dav(user.id, text("name"), body["read_only"] == true)? })),
+            (true, "/api/remove_dav") => {
+                self.sh.accounts.remove_dav(user.id, body["id"].as_i64().unwrap_or(0))?;
                 Ok(json!({}))
             }
             (false, "/api/recent") => Ok(meta.recent(at, 100)?.iter().map(|r| json!({ "path": r.path, "time": r.time, "device": r.device, "size": r.size, "from": r.from })).collect()),

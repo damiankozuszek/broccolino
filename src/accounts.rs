@@ -29,6 +29,9 @@ const TABLES: &str = "
         id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE NOT NULL, owner INTEGER NOT NULL, maker INTEGER NOT NULL,
         parent INTEGER, guest INTEGER, paths TEXT NOT NULL, perms INTEGER NOT NULL, salt BLOB, hash BLOB, until INTEGER,
         created INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS dav(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user INTEGER NOT NULL, name TEXT NOT NULL, hash BLOB UNIQUE NOT NULL,
+        read_only INTEGER NOT NULL, created INTEGER NOT NULL, seen INTEGER);
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 ";
 // users.space: katalog z danymi konta; pusty oznacza właściciela serwera i dane sprzed wprowadzenia kont.
@@ -111,6 +114,15 @@ impl User {
     pub fn limit(&self) -> Option<u64> {
         self.quota.filter(|_| !self.admin)
     }
+}
+
+/// Osobne hasło dla dysku sieciowego (WebDAV).
+pub struct Dav {
+    pub id: i64,
+    pub name: String,
+    pub read_only: bool,
+    pub created: i64,
+    pub seen: Option<i64>,
 }
 
 pub struct Device {
@@ -296,7 +308,7 @@ impl Accounts {
     pub fn delete(&self, id: i64) -> Result<()> {
         let mut c = self.db.lock().unwrap();
         let tx = c.transaction()?;
-        for t in ["DELETE FROM links WHERE ?1 IN (owner, maker, guest)", "DELETE FROM members WHERE user=?", "DELETE FROM codes WHERE user=?", "DELETE FROM devices WHERE user=?", "DELETE FROM users WHERE id=?"] {
+        for t in ["DELETE FROM links WHERE ?1 IN (owner, maker, guest)", "DELETE FROM members WHERE user=?", "DELETE FROM codes WHERE user=?", "DELETE FROM devices WHERE user=?", "DELETE FROM dav WHERE user=?", "DELETE FROM users WHERE id=?"] {
             tx.execute(t, [id])?;
         }
         Ok(tx.commit()?)
@@ -378,6 +390,41 @@ impl Accounts {
 
     pub fn remove_device(&self, user: i64, id: &[u8; 16]) -> Result<bool> {
         Ok(self.db.lock().unwrap().execute("DELETE FROM devices WHERE id=? AND user=?", params![id, user])? > 0)
+    }
+
+    /// Tworzy hasło dysku sieciowego: 100 losowych bitów, w grupach łatwych do przepisania.
+    pub fn add_dav(&self, user: i64, name: &str, read_only: bool) -> Result<String> {
+        let code: String = util::random::<20>().iter().map(|b| b"abcdefghijkmnpqrstuvwxyz23456789"[*b as usize % 32] as char).collect();
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+        let name = if name.is_empty() { "dysk sieciowy".into() } else { name };
+        self.db.lock().unwrap().execute("INSERT INTO dav(user, name, hash, read_only, created) VALUES(?, ?, ?, ?, ?)", params![user, name, blake3::hash(code.as_bytes()).as_bytes(), read_only, now()])?;
+        Ok(code.as_bytes().chunks(5).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-"))
+    }
+
+    fn dav_where(&self, filter: &str, p: impl rusqlite::Params) -> Result<Vec<Dav>> {
+        let c = self.db.lock().unwrap();
+        let get = |r: &Row| Ok(Dav { id: r.get(0)?, name: r.get(1)?, read_only: r.get(2)?, created: r.get(3)?, seen: r.get(4)? });
+        let v = c.prepare_cached(&format!("SELECT id, name, read_only, created, seen FROM dav WHERE {filter} ORDER BY id DESC"))?.query_map(p, get)?.collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
+    pub fn dav_list(&self, user: i64) -> Result<Vec<Dav>> {
+        self.dav_where("user=?", [user])
+    }
+
+    /// Konto i rodzaj dostępu dla e-maila i hasła dysku. Szybki skrót wystarcza, bo hasło jest w całości losowe.
+    pub fn dav_user(&self, email: &str, password: &str) -> Result<Option<(User, Dav)>> {
+        let Some(u) = self.by_email(email)?.filter(|u| !u.blocked) else { return Ok(None) };
+        let code: String = password.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        let hash = blake3::hash(code.as_bytes());
+        let Some(d) = self.dav_where("user=? AND hash=?", params![u.id, hash.as_bytes()])?.pop() else { return Ok(None) };
+        self.db.lock().unwrap().prepare_cached("UPDATE dav SET seen=?1 WHERE id=?2 AND ifnull(seen, 0)<?1-60")?.execute(params![now(), d.id])?;
+        Ok(Some((u, d)))
+    }
+
+    pub fn remove_dav(&self, user: i64, id: i64) -> Result<()> {
+        self.db.lock().unwrap().execute("DELETE FROM dav WHERE id=? AND user=?", [id, user])?;
+        Ok(())
     }
 
     pub fn members(&self) -> Result<Vec<Member>> {
@@ -488,18 +535,7 @@ impl Accounts {
 
 /// Małe litery bez polskich znaków i zbędnych odstępów: „Łukasz” znajdzie też „luk”.
 fn plain(s: &str) -> String {
-    let c = |c| match c {
-        'ą' => 'a',
-        'ć' => 'c',
-        'ę' => 'e',
-        'ł' => 'l',
-        'ń' => 'n',
-        'ó' => 'o',
-        'ś' => 's',
-        'ź' | 'ż' => 'z',
-        c => c,
-    };
-    s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ").chars().map(c).collect()
+    util::fold(s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Ziarno, z którego panel rysuje awatar: stałe dla konta i nic o nim niemówiące.
