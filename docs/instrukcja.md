@@ -136,7 +136,7 @@ dostaje czytelny komunikat. Przed zmianą układu bazy serwer zapisuje jej kopi�
 nie uruchomi się na nowszej bazie, więc po takiej aktualizacji nie wystarczy wrócić do poprzedniego obrazu. Przywrócenie
 kopii bazy cofa też wszystkie późniejsze zmiany plików, więc to ostateczność.
 
-**Z wersji 0.4.3 na 0.4.4:** nic nie trzeba zmieniać.
+**Z wersji 0.4.3 na 0.5.0:** nic nie trzeba zmieniać.
 
 **Z wersji 0.4.2 na 0.4.3:** nic nie trzeba zmieniać. Synchronizacja działa z każdym serwerem 0.4, ale okna programu dla Windows
 (udostępnianie, wersje, kosz) i dane konta w menu ikony wymagają serwera 0.4.3.
