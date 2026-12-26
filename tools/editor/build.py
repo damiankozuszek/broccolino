@@ -1,4 +1,4 @@
-"""Buduje src/server/panel/editor.js.gz. Potrzebuje tylko Pythona: python tools/editor/build.py
+"""Buduje src/server/panel/editor.js.gz i pakuje biblioteki do podglądu dokumentów (panel/lib). Potrzebuje tylko Pythona: python tools/editor/build.py
 
 Pobiera do katalogu tymczasowego dokładnie te paczki npm, które wymienia packages.txt, i sprawdza ich
 sumy. Z argumentem --update sam wybiera najnowsze wersje i zapisuje nową listę."""
@@ -8,6 +8,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PANEL = HERE.parents[1] / "src/server/panel"
 WANT = ["@codemirror/" + x for x in "autocomplete commands lang-markdown language language-data search state view".split()] + ["@lezer/highlight", "markdown-it"]
+# Te trafiają do panelu bez zmian, tylko spakowane; ich zależności są już w środku.
+READY = {
+    "pdfjs-dist": ["legacy/build/pdf.min.mjs>pdf.mjs", "legacy/build/pdf.worker.min.mjs>pdf.worker.mjs", "wasm/openjpeg_nowasm_fallback.js", "wasm/jbig2_nowasm_fallback.js", "standard_fonts/*.pfb", "standard_fonts/*.ttf"],
+    "docx-preview": ["dist/docx-preview.min.js>docx-preview.js"],
+    "jszip": ["dist/jszip.min.js>jszip.js"],
+}
 TOOL = {"Windows": "win32", "Linux": "linux", "Darwin": "darwin"}[platform.system()] + ("-arm64" if platform.machine().lower() in ("arm64", "aarch64") else "-x64")
 
 
@@ -27,6 +33,9 @@ def newest():
             m = about(n, "latest")
             out[n] = (m["version"], m["dist"]["integrity"])
             todo += m.get("dependencies", {})
+    for n in READY:
+        m = about(n, "latest")
+        out[n] = (m["version"], m["dist"]["integrity"])
     e = about("esbuild", "latest")["version"]
     for t in ("win32-x64", "linux-x64", "linux-arm64", "darwin-arm64"):
         out["@esbuild/" + t] = (e, about("@esbuild/" + t, e)["dist"]["integrity"])
@@ -59,7 +68,19 @@ with tempfile.TemporaryDirectory() as d:
     exe.chmod(0o755)
     subprocess.run([exe, "entry.js", "--bundle", "--minify", "--format=iife", "--target=es2022", "--legal-comments=none", "--outfile=out.js", "--metafile=meta.json", "--log-level=warning"], cwd=d, check=True)
     (PANEL / "editor.js.gz").write_bytes(gzip.compress((d / "out.js").read_bytes(), 9, mtime=0))
-    used = set()
+    lib = PANEL / "lib"
+    lib.mkdir(exist_ok=True)
+    for old in lib.iterdir():
+        old.unlink()
+    for n, files in READY.items():
+        for f in files:
+            src, _, name = f.partition(">")
+            for p in sorted((d / "node_modules" / n).glob(src)):
+                data = p.read_bytes()
+                if p.suffix in (".js", ".mjs"):  # mapy źródeł nie trafiają do panelu
+                    data = b"\n".join(x for x in data.split(b"\n") if not x.startswith(b"//# sourceMappingURL="))
+                (lib / ((name or p.name) + ".gz")).write_bytes(gzip.compress(data, 9, mtime=0))
+    used = set(READY)
     for f in json.loads((d / "meta.json").read_text("utf-8"))["inputs"]:
         parts = f.split("/")
         if parts[0] == "node_modules":
@@ -69,6 +90,10 @@ with tempfile.TemporaryDirectory() as d:
         lic = [p for p in (d / "node_modules" / n).iterdir() if p.name.upper().startswith("LICEN")]
         if not lic:
             sys.exit(f"paczka {n} nie ma pliku z licencją")
+        # Przy pdf.js leżą też licencje dołączonych do niego czcionek i dekoderów.
+        lic += sorted(p for p in (d / "node_modules" / n).glob("*/LICENSE_*")) if n == "pdfjs-dist" else []
+        for extra in lic[1:]:
+            texts.setdefault(extra.read_text("utf-8").strip().replace("\r\n", "\n"), []).append(n + ": " + extra.name.removeprefix("LICENSE_"))
         texts.setdefault(lic[0].read_text("utf-8").strip().replace("\r\n", "\n"), []).append(n)
-    (PANEL / "LICENSES.txt").write_text("Edytor plików w panelu zawiera te biblioteki:\n" + "".join(f"\n\n==== {', '.join(n)} ====\n\n{t}\n" for t, n in texts.items()), "utf-8", newline="\n")
+    (PANEL / "LICENSES.txt").write_text("Edytor i podgląd dokumentów w panelu zawierają te biblioteki:\n" + "".join(f"\n\n==== {', '.join(n)} ====\n\n{t}\n" for t, n in texts.items()), "utf-8", newline="\n")
 print("gotowe:", (PANEL / "editor.js.gz").stat().st_size, "bajtów,", len(used), "bibliotek")

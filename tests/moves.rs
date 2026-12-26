@@ -143,10 +143,6 @@ fn program_windows() {
 
     let w = Remote::open(&root).unwrap().window().unwrap();
     assert_eq!(w.web, format!("http://{}", e.web));
-    let url = w.url("wersje", &["ż b.txt".into()], true);
-    assert_eq!(url, format!("{}/#/okno/{}/wersje/Dom%2F%C5%BC%20b.txt", w.web, w.code));
-    assert_eq!(w.url("kosz", &[], false), format!("{}/#/okno/-{}/kosz", w.web, w.code));
-
     // Tymi samymi poleceniami posługują się okna udostępniania i wersji.
     let api = Api::open(&root).unwrap();
     let path = api.path("ż b.txt");

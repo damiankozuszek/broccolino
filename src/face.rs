@@ -15,22 +15,48 @@ const TEXT: &str = "\x1b[38;2;126;224;138m";
 const RED: &str = "\x1b[38;2;255;123;107m";
 const END: &str = "\x1b[0m";
 
-fn rows(mood: Mood) -> [String; 7] {
-    let (eyes, mouth, l, r) = match mood {
-        Mood::Happy => ("^ ^", "u", '\\', '/'),
-        Mood::Asleep => ("- -", "_", '|', '|'),
-        Mood::Conflict => ("O O", "~", '/', '\\'),
-        Mood::Trouble => ("x x", "^", '/', '\\'),
+/// Korona pomniejszona z dużego brokuła ze strony logowania. Kolor zależy od znaku: im gęstszy, tym ciemniejszy.
+const CROWN: [&str; 6] = [
+    "       ocOoc8       ",
+    "    coO°oO0cO008c   ",
+    "  coO°oO08co°O0O8%8 ",
+    " cO°oO08%cO°oO08%@8%",
+    " 8OO088%8O0O08%@8@%8",
+    "   8%@8%%888%%@8%%  ",
+];
+
+fn stem(mood: Mood) -> [String; 4] {
+    let (eye, mouth, l, r) = match mood {
+        Mood::Happy => ('^', "\\/", " \\__", "__/ "),
+        Mood::Asleep => ('-', "__", "  __", "__  "),
+        Mood::Conflict => ('O', "~~", "  __", "__  "),
+        Mood::Trouble => ('x', "/\\", "  __", "__  "),
     };
     [
-        "   .oOOOo.   ".into(),
-        " .oO0OOO0Oo. ".into(),
-        "(O0OOO0OOO0O)".into(),
-        " `~|     |~` ".into(),
-        format!("  {l}| {eyes} |{r}  "),
-        format!("   |  {mouth}  |   "),
-        "   '-----'   ".into(),
+        format!("     | {eye}    {eye} |     "),
+        format!(" {l}|   {mouth}   |{r} "),
+        "     '--.  .--'     ".into(),
+        "      (_|  |_)      ".into(),
     ]
+}
+
+/// Wiersz korony w odcieniach zieleni.
+fn shaded(row: &str) -> String {
+    let (mut out, mut last) = (String::new(), "");
+    for c in row.chars() {
+        let color = match c {
+            '@' | '%' => "\x1b[38;2;35;122;59m",
+            '8' | 'c' => "\x1b[38;2;63;174;85m",
+            '°' | 'o' => "\x1b[38;2;169;240;164m",
+            _ => LEAF,
+        };
+        if c != ' ' && color != last {
+            out += color;
+            last = color;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Brokuł z tekstem obok. Długie wiersze trafiają pod niego, bo zawinięte rozbiłyby rysunek.
@@ -39,10 +65,10 @@ fn picture(mood: Mood, text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let beside = lines.len() <= 4 && lines.iter().all(|l| l.chars().count() <= 60);
     let mut out = String::from("\n");
-    for (i, row) in rows(mood).iter().enumerate() {
-        let color = if i < 3 { LEAF } else { low };
-        let side = i.checked_sub(2).and_then(|i| lines.get(i)).filter(|_| beside);
-        out += &format!(" {color}{row}{END}{}\n", side.map_or(String::new(), |t| format!("   {ink}{t}{END}")));
+    let crown = CROWN.iter().map(|r| shaded(r));
+    for (i, row) in crown.chain(stem(mood).map(|r| format!("{low}{r}"))).enumerate() {
+        let side = i.checked_sub(5).and_then(|i| lines.get(i)).filter(|_| beside);
+        out += &format!(" {row}{END}{}\n", side.map_or(String::new(), |t| format!("  {ink}{t}{END}")));
     }
     out.push('\n');
     if !beside {
@@ -86,10 +112,11 @@ mod tests {
     #[test]
     fn picture_keeps_its_shape() {
         for m in [Mood::Happy, Mood::Asleep, Mood::Conflict, Mood::Trouble] {
-            assert!(rows(m).iter().all(|r| r.len() == 13), "{m:?}");
+            assert!(stem(m).iter().all(|r| r.chars().count() == 20), "{m:?}");
         }
         let plain = |t: &str| anstream::adapter::strip_str(&picture(Mood::Happy, t)).to_string();
-        assert!(plain("a\nb").contains("(O0OOO0OOO0O)   a\n  `~|     |~`    b\n"));
-        assert!(plain(&"x".repeat(70)).ends_with(&format!("'-----'   \n\n{}\n", "x".repeat(70))));
+        assert!(CROWN.iter().all(|r| r.chars().count() == 20));
+        assert!(plain("a\nb").contains("   8%@8%%888%%@8%%    a\n      | ^    ^ |       b\n"));
+        assert!(plain(&"x".repeat(70)).ends_with(&format!("(_|  |_)      \n\n{}\n", "x".repeat(70))));
     }
 }

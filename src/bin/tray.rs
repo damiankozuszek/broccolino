@@ -17,7 +17,7 @@ fn main() {
 mod tray {
     use broccolino::client::autostart::{folders, last_login, remember, save, stop, wide, window, WINDOW};
     use broccolino::client::{browser, connection, explorer, is_virtual, leave_virtual, setup, Client};
-    use broccolino::client::dialogs;
+    use broccolino::client::dialogs::{self, What};
     use broccolino::client::remote::{Account, Remote};
     use broccolino::client::traymenu::{self, Mood, Row};
     use broccolino::proto::META_DIR;
@@ -49,10 +49,10 @@ mod tray {
     const PAGES: usize = 10;
     const FOLDER: usize = 1_000;
     const CONFIG: usize = 2_000;
-    /// Okna z panelu: nazwa w menu, nazwa w adresie.
+    /// Okna z menu ikony i ich nazwy w poleceniach.
     const WINDOWS: [(&str, &str); 3] = [("Ostatnie zmiany", "zmiany"), ("Udostępnienia", "udostepnione"), ("Kosz", "kosz")];
-    /// Polecenia z menu Eksploratora.
-    const VERBS: [&str; 2] = ["udostepnij", "wersje"];
+    /// Polecenia z menu Eksploratora, a po nich okna całego konta, które zamiast pliku dostają folder.
+    const VERBS: [&str; 5] = ["udostepnij", "wersje", "zmiany", "udostepnione", "kosz"];
 
     #[derive(Clone, PartialEq)]
     enum State {
@@ -137,17 +137,13 @@ mod tray {
         });
     }
 
-    /// Otwiera stronę panelu.
-    fn panel(what: &str) -> anyhow::Result<()> {
-        let f = all().first().copied().ok_or_else(|| anyhow::anyhow!("ten komputer nie jest połączony z serwerem"))?;
-        let w = Remote::open(&f.root)?.window()?;
-        browser::app_window(&w.url(what, &[], true), "940,760").unwrap_or_else(|| browser::open(&w.url(what, &[], false)))
-    }
-
     /// Okno polecenia z menu Eksploratora; wraca po jego zamknięciu.
     fn window_for(verb: usize, files: Vec<PathBuf>) {
         match VERBS[verb] {
             "wersje" => files.into_iter().for_each(dialogs::versions),
+            "zmiany" => files.into_iter().for_each(|f| dialogs::page(What::Recent, f)),
+            "udostepnione" => files.into_iter().for_each(|f| dialogs::page(What::Shares, f)),
+            "kosz" => files.into_iter().for_each(|f| dialogs::page(What::Trash, f)),
             _ => dialogs::share(files),
         }
     }
@@ -301,55 +297,27 @@ mod tray {
         }
     }
 
-    /// Ten sam brokuł ze znaków co w karcie przeglądarki (panel/icon.svg): „oOo”, a pod nim „^ ^” i „u”.
-    /// Kropka w rogu oznacza kłopot albo trwające sprawdzanie.
+    /// Brokuł z panelu; kropka w rogu oznacza kłopot albo trwające sprawdzanie.
     pub fn picture(size: usize, dot: Option<[u8; 3]>) -> Vec<u8> {
         const SUB: usize = 4;
-        const TILE: [u8; 3] = [11, 18, 13];
-        let shape = |x: f32, y: f32| -> Option<[u8; 3]> {
-            let far = |cx: f32, cy: f32| (x - cx).hypot(y - cy);
-            // Kreska z zaokrąglonymi końcami od punktu a do b.
-            let line = |a: (f32, f32), b: (f32, f32), w: f32| {
-                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-                let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                far(a.0 + t * dx, a.1 + t * dy) <= w / 2.0
-            };
-            let o = |cx: f32, cy: f32, rx: f32, ry: f32| {
-                let inside = |d: f32| ((x - cx) / (rx + d)).hypot((y - cy) / (ry + d)) <= 1.0;
-                inside(1.3) && !inside(-1.3)
-            };
-            let eye = |l: f32| line((l, 22.0), (l + 3.0, 17.4), 2.6) || line((l + 3.0, 17.4), (l + 6.0, 22.0), 2.6);
-            // Kafelek z zaokrąglonymi rogami.
-            if far(x.clamp(7.0, 25.0), y.clamp(7.0, 25.0)) > 7.0 {
-                return None;
+        let mut out = broccolino::broccoli::icon(size).bgra(size);
+        let Some(dot) = dot else { return out };
+        for (i, p) in out.chunks_mut(4).enumerate() {
+            let (mut inner, mut outer) = (0, 0);
+            for s in 0..SUB * SUB {
+                let at = |p: usize, s: usize| (p as f32 + (s as f32 + 0.5) / SUB as f32) * 32.0 / size as f32;
+                let d = (at(i % size, s % SUB) - 24.5).hypot(at(i / size, s / SUB) - 24.5);
+                inner += (d <= 7.0) as usize;
+                outer += (d <= 9.0) as usize;
             }
-            if let Some(c) = dot {
-                let d = far(24.5, 24.5);
-                if d <= 8.5 {
-                    return Some(if d <= 6.5 { c } else { TILE });
-                }
+            // Pod kropką i tuż obok niej rysunek ustępuje, żeby się z nią nie zlewał.
+            let (a, n) = (p[3] as usize * (SUB * SUB - outer) / (SUB * SUB), SUB * SUB);
+            let alpha = a + 255 * inner / n;
+            for k in 0..3 {
+                let c = p[k] as usize * a + dot[2 - k] as usize * (255 * inner / n);
+                p[k] = c.checked_div(alpha).unwrap_or(0) as u8;
             }
-            if o(6.6, 9.6, 3.0, 3.5) || o(16.0, 8.2, 3.6, 5.0) || o(25.4, 9.6, 3.0, 3.5) {
-                return Some([95, 203, 112]);
-            }
-            let mouth = y >= 25.5 && (far(16.0, 25.5) - 2.8).abs() <= 1.2;
-            let ends = line((13.2, 24.3), (13.2, 25.5), 2.4) || line((18.8, 24.3), (18.8, 25.5), 2.4);
-            Some(if eye(6.0) || eye(20.0) || mouth || ends { [197, 232, 165] } else { TILE })
-        };
-        let mut out = Vec::with_capacity(size * size * 4);
-        for y in 0..size {
-            for x in 0..size {
-                let (mut sum, mut n) = ([0u32; 3], 0u32);
-                for i in 0..SUB * SUB {
-                    let at = |p: usize, s: usize| (p as f32 + (s as f32 + 0.5) / SUB as f32) * 32.0 / size as f32;
-                    if let Some(c) = shape(at(x, i % SUB), at(y, i / SUB)) {
-                        n += 1;
-                        (0..3).for_each(|k| sum[k] += c[k] as u32);
-                    }
-                }
-                let c = |k: usize| sum[k].checked_div(n).unwrap_or(0) as u8;
-                out.extend([c(2), c(1), c(0), (n * 255 / (SUB * SUB) as u32) as u8]);
-            }
+            p[3] = alpha.min(255) as u8;
         }
         out
     }
@@ -446,8 +414,9 @@ mod tray {
                 }
             }
             id => {
-                if let Some(x) = WINDOWS.get(id - PAGES) {
-                    in_background(|| panel(x.1));
+                if let Some(verb) = WINDOWS.get(id - PAGES).and_then(|x| VERBS.iter().position(|v| *v == x.1)) {
+                    let root = list[0].root.clone();
+                    std::thread::spawn(move || window_for(verb, vec![root]));
                 }
             }
         }
@@ -473,7 +442,7 @@ mod tray {
                 for (i, verb) in VERBS.into_iter().enumerate() {
                     let files: Vec<PathBuf> = all.iter().filter(|a| a.0 == i).map(|a| a.1.clone()).collect();
                     // Wersje dotyczą jednego pliku, więc każdy dostaje swoje okno.
-                    let each = if verb == "wersje" { 1 } else { files.len().max(1) };
+                    let each = if verb != "udostepnij" { 1 } else { files.len().max(1) };
                     for part in files.chunks(each).take(5) {
                         let part = part.to_vec();
                         std::thread::spawn(move || window_for(i, part));
@@ -607,10 +576,10 @@ mod tray {
         fn picture_has_shape_and_dot() {
             let at = |p: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&p[(y * 32 + x) * 4..][..4]).unwrap();
             let p = super::picture(32, None);
-            // Przezroczysty róg, brzeg środkowego „O”, jego środek i lewe oko.
-            assert_eq!((p.len(), at(&p, 0, 0)[3], at(&p, 16, 3)), (4096, 0, [112, 203, 95, 255]));
-            assert_eq!((at(&p, 16, 8), at(&p, 8, 18)), ([13, 18, 11, 255], [165, 232, 197, 255]));
-            assert_eq!(at(&super::picture(32, Some([1, 2, 3])), 24, 24), [3, 2, 1, 255]);
+            // Przezroczysty róg, cień korony i jasny fragment u góry.
+            assert_eq!((p.len(), at(&p, 0, 0)[3], at(&p, 25, 18), at(&p, 15, 1)), (4096, 0, [59, 122, 35, 255], [164, 240, 169, 255]));
+            let p = super::picture(32, Some([1, 2, 3]));
+            assert_eq!((at(&p, 24, 24), at(&p, 15, 1)), ([3, 2, 1, 255], [164, 240, 169, 255]));
         }
     }
 }

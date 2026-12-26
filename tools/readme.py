@@ -6,7 +6,7 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs/img"
 W = 1000
-COLORS = dict(c1="#237a3b", c2="#3fae55", c3="#5fcb70", c4="#a9f0a4", c5="#c5e8a5", c7="#ff9d8f")
+COLORS = dict(c1="#237a3b", c2="#3fae55", c3="#5fcb70", c4="#a9f0a4", c5="#c5e8a5", c7="#d9ffd0")
 BG, CARD, LINE, INK, STEM, SOFT, GREEN = "#0b120d", "#121c15", "#26382b", "#7ee08a", "#c5e8a5", "#8fb296", "#5fcb70"
 FONT = "'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace"
 

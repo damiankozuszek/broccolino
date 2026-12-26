@@ -44,41 +44,16 @@ struct View {
 
 thread_local!(static VIEW: RefCell<Option<View>> = const { RefCell::new(None) });
 
-/// Kolory pikseli awatara: ten sam rysunek co `avatar()` w panelu.
-pub fn avatar(seed: &str) -> Vec<(i32, i32, u32)> {
-    let mut b: Vec<u8> = (0..12).map(|i| seed.get(i * 2..i * 2 + 2).and_then(|s| u8::from_str_radix(s, 16).ok()).unwrap_or(0)).collect();
-    b.resize(12, 0);
-    let bit = |i: usize| (b[i >> 3] >> (i & 7) & 1) as usize;
-    const LOOKS: [[u32; 3]; 6] = [
-        [rgb(0x8b, 0xe2, 0x8f), rgb(0x3f, 0xae, 0x55), rgb(0x23, 0x7a, 0x3b)],
-        [rgb(0xd3, 0xe8, 0x6b), rgb(0x9d, 0xbf, 0x2f), rgb(0x6a, 0x8a, 0x1c)],
-        [rgb(0x7f, 0xe0, 0xcf), rgb(0x2f, 0xa7, 0x93), rgb(0x1b, 0x74, 0x66)],
-        [rgb(0xc9, 0xa2, 0xf2), rgb(0x8f, 0x5f, 0xc9), rgb(0x64, 0x3a, 0x99)],
-        [rgb(0xf6, 0xd8, 0x73), rgb(0xd9, 0xa9, 0x2c), rgb(0xa3, 0x79, 0x12)],
-        [rgb(0xf7, 0xa5, 0x8c), rgb(0xdd, 0x6a, 0x4c), rgb(0xa9, 0x45, 0x2c)],
-    ];
-    let [a, m, c] = LOOKS[b[11] as usize % 6];
-    let (stem, eye) = (rgb(0xc5, 0xdb, 0xa0), rgb(0x14, 0x25, 0x1a));
-    let (mut out, mut n) = (Vec::new(), 0);
-    for (y, from) in [3, 2, 1, 1, 1, 2].into_iter().enumerate() {
-        for x in from..=4 {
-            let shade = bit(n) + 2 * bit(n + 1);
-            n += 2;
-            if x == from && y != 5 && shade == 0 {
-                continue;
-            }
-            let k = [m, a, m, c][shade];
-            out.extend([(x, y as i32 + 1, k), (9 - x, y as i32 + 1, k)]);
+/// Rysuje brokuła w kwadracie o boku `side`.
+pub unsafe fn picture(dc: HDC, p: &crate::broccoli::Picture, x: i32, y: i32, side: i32) {
+    let n = p.side as i32;
+    let at = |i: i32| i * side / n;
+    for (i, c) in p.cells.iter().enumerate() {
+        if let Some([r, g, b]) = *c {
+            let (cx, cy) = (i as i32 % n, i as i32 / n);
+            fill(dc, RECT { left: x + at(cx), top: y + at(cy), right: x + at(cx + 1), bottom: y + at(cy + 1) }, rgb(r as u32, g as u32, b as u32));
         }
     }
-    out.extend((7..=9).flat_map(|y| (2..=7).map(move |x| (x, y, stem))));
-    out.extend([(3, 8, eye), (6, 8, eye)]);
-    match b[10] % 3 {
-        1 => out.extend([(3, 7, eye), (6, 7, eye)]),
-        2 => out.extend([(4, 9, eye), (5, 9, eye)]),
-        _ => {}
-    }
-    out
 }
 
 /// Pokazuje menu przy kursorze i zwraca wybraną pozycję albo 0.
@@ -183,11 +158,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
             Some(Row::Account(a)) => {
                 let tile = RECT { left: r.left + px(12), top: r.top + px(12), right: r.left + px(56), bottom: r.top + px(56) };
                 fill(dc, tile, CARD);
-                let cell = ((tile.right - tile.left - px(6)) / 11).max(1);
-                let (x0, y0) = ((tile.left + tile.right - cell * 10) / 2, (tile.top + tile.bottom - cell * 11) / 2);
-                for (x, y, c) in avatar(&a.avatar) {
-                    fill(dc, RECT { left: x0 + x * cell, top: y0 + y * cell, right: x0 + (x + 1) * cell, bottom: y0 + (y + 1) * cell }, c);
-                }
+                picture(dc, &crate::broccoli::avatar(&a.avatar), tile.left + px(6), tile.top + px(6), px(32));
                 put(dc, v.bold, STEM, &a.name, &mut bar(12, 22), one);
                 put(dc, v.small, SOFT, &a.email, &mut bar(34, 20), one);
                 put(dc, v.small, INK, &used(a), &mut bar(58, 20), one);
@@ -226,16 +197,4 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
         ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
     });
 
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn avatar_matches_the_panel() {
-        let v = super::avatar("ffffffffffffffffffff0100");
-        // Pełna korona (40 pikseli), łodyga (18), oczy zwykłe i uniesione.
-        assert_eq!(v.len(), 40 + 18 + 4);
-        assert!(v.iter().all(|(x, y, _)| (0..10).contains(x) && (0..11).contains(y)));
-        assert!(!super::avatar("zły").is_empty());
-    }
 }

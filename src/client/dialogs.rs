@@ -1,4 +1,5 @@
-//! Okna otwierane z menu Eksploratora: udostępnianie i poprzednie wersje. Każde działa we własnym
+//! Okna z menu Eksploratora (udostępnianie, poprzednie wersje) i z menu ikony przy zegarze
+//! (ostatnie zmiany, udostępnienia, kosz). Każde działa we własnym
 //! wątku, a z serwerem rozmawia w tle, więc nic się nie zacina.
 use super::api::{encode, Api};
 use super::autostart::wide;
@@ -58,6 +59,13 @@ const RIGHT: i32 = 60;
 const BITS: [(i64, &str); 5] = [(VIEW, "Może wyświetlać"), (DOWNLOAD, "Może pobierać"), (EDIT, "Może edytować"), (UPLOAD, "Może wysyłać"), (SHARE, "Może udostępniać")];
 // Wersje.
 const SAVE_AS: i32 = 70;
+// Ostatnie zmiany, udostępnienia i kosz.
+const SHOW: i32 = 80;
+const OLDER: i32 = 81;
+const BACK_DIR: i32 = 82;
+const EMPTY: i32 = 83;
+const TAB: i32 = 90;
+const TABS: [&str; 3] = ["Innym osobom", "Linki publiczne", "Udostępnione mnie"];
 
 const WIDTH: i32 = 500;
 const DAY: i64 = 86400;
@@ -77,11 +85,16 @@ struct Win {
 enum Kind_ {
     Share(Share),
     Versions(Versions),
+    Page(Page),
 }
 
 #[derive(Default)]
 struct Share {
     files: Vec<PathBuf>,
+    /// Połączony folder, gdy `paths` są już znane i nie trzeba ich ustalać z `files`.
+    root: Option<PathBuf>,
+    /// Udostępnienie, które od razu ma się otworzyć do zmiany.
+    edit: RefCell<Option<Value>>,
     /// Ścieżki na serwerze.
     paths: RefCell<Vec<String>>,
     dirs: bool,
@@ -104,6 +117,36 @@ struct Share {
 struct Versions {
     file: PathBuf,
     items: RefCell<Vec<Value>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum What {
+    Recent,
+    Shares,
+    Trash,
+}
+
+struct Page {
+    what: What,
+    root: PathBuf,
+    items: RefCell<Vec<Entry>>,
+    /// Numery pozycji widocznych na liście.
+    shown: RefCell<Vec<usize>>,
+    tab: Cell<usize>,
+}
+
+/// Wiersz listy: `path` to miejsce na serwerze, `undo` polecenie, które cofa udostępnienie.
+#[derive(Clone, Default)]
+struct Entry {
+    text: String,
+    path: String,
+    tab: usize,
+    token: Option<String>,
+    size: u64,
+    gone: bool,
+    undo: Option<(&'static str, Value)>,
+    /// Pozycje i osoba albo link do zmiany w oknie udostępniania.
+    edit: Option<(Vec<(String, bool)>, Value)>,
 }
 
 type Job = Box<dyn FnOnce(&Win) + Send>;
@@ -202,6 +245,26 @@ pub fn versions(file: PathBuf) {
     run(&format!("Wersje: {}", name(&file)), Kind_::Versions(Versions { file, ..Default::default() }));
 }
 
+/// Zmienia udostępnienie wybrane z listy; `items` to ścieżki na serwerze i czy są folderami.
+fn share_again(root: PathBuf, items: Vec<(String, bool)>, who: Value) {
+    let title = match &items[..] {
+        [one] => format!("Udostępnij: {}", one.0.rsplit('/').next().unwrap_or("")),
+        _ => format!("Udostępnij: {}", plural(items.len() as u64, "pozycja", "pozycje", "pozycji")),
+    };
+    let (dirs, paths): (bool, Vec<String>) = (items.iter().any(|i| i.1), items.into_iter().map(|i| i.0).collect());
+    run(&title, Kind_::Share(Share { files: paths.iter().map(PathBuf::from).collect(), paths: RefCell::new(paths), root: Some(root), edit: RefCell::new(Some(who)), dirs, limit: Cell::new(ALL), perms: Cell::new(VIEW | DOWNLOAD), ..Default::default() }));
+}
+
+/// Ostatnie zmiany, udostępnienia albo kosz konta, z którym połączony jest `root`.
+pub fn page(what: What, root: PathBuf) {
+    let title = match what {
+        What::Recent => "Ostatnie zmiany",
+        What::Shares => "Udostępnienia",
+        What::Trash => "Kosz",
+    };
+    run(title, Kind_::Page(Page { what, root, items: RefCell::default(), shown: RefCell::default(), tab: Cell::new(0) }));
+}
+
 fn run(title: &str, kind: Kind_) {
     unsafe {
         let class = wide(CLASS);
@@ -212,7 +275,7 @@ fn run(title: &str, kind: Kind_) {
         c.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
         c.hIcon = LoadIconW(c.hInstance, 1 as _);
         RegisterClassW(&c);
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | if matches!(kind, Kind_::Page(_)) { WS_THICKFRAME | WS_MAXIMIZEBOX } else { 0 };
         let w = CreateWindowExW(WS_EX_CONTROLPARENT, class.as_ptr(), wide(title).as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, 10, 10, null_mut(), null_mut(), c.hInstance, null());
         if w.is_null() {
             return;
@@ -224,6 +287,9 @@ fn run(title: &str, kind: Kind_) {
         let win = &*Box::into_raw(win);
         SetWindowLongPtrW(w, GWLP_USERDATA, win as *const Win as isize);
         win.build(title);
+        if let Kind_::Page(_) = win.kind {
+            SetWindowPos(w, null_mut(), 0, 0, px(680), px(620), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         win.layout();
         win.center();
         ShowWindow(w, SW_SHOW);
@@ -283,7 +349,8 @@ impl Win {
     }
 
     fn list(&self, id: i32) {
-        self.add("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT) as u32, id);
+        let many = if matches!(&self.kind, Kind_::Page(p) if p.what == What::Trash) { LBS_EXTENDEDSEL } else { 0 };
+        self.add("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | many) as u32, id);
     }
 
     fn text(&self, id: i32) -> String {
@@ -372,9 +439,14 @@ impl Win {
         self.enable(MAIN, false);
         match &self.kind {
             Kind_::Share(s) => {
-                let files = s.files.clone();
+                let (files, given) = (s.files.clone(), s.root.clone().map(|r| (r, s.paths.borrow().clone())));
                 self.background(
                     move || {
+                        if let Some((root, paths)) = given {
+                            let api = Api::open(&root)?;
+                            let (have, limit) = who_has(&api, &paths)?;
+                            return Ok((api, paths, have, limit));
+                        }
                         let (root, _) = Remote::place(&files[0])?;
                         let api = Api::open(&root)?;
                         let mut paths = Vec::new();
@@ -398,7 +470,13 @@ impl Win {
                             s.perms.set(s.perms.get() & limit);
                             win.status("", false);
                             win.enable(MAIN, true);
+                            let edit = s.edit.take().and_then(|e| have.iter().position(|h| h["id"] == e["id"] && h["token"] == e["token"]));
                             win.show_access(have);
+                            if let Some(i) = edit {
+                                win.choose(HAVE, i);
+                                let h = s.have.borrow()[i].clone();
+                                win.edit_access(s, h);
+                            }
                             unsafe { SetFocus(win.item(FIND)) };
                         }
                     },
@@ -419,6 +497,25 @@ impl Win {
                         Ok((api, v)) => {
                             *win.api.borrow_mut() = Some(Arc::new(api));
                             win.show_versions(v, "");
+                            unsafe { SetFocus(win.item(LIST)) };
+                        }
+                    },
+                );
+            }
+            Kind_::Page(p) => {
+                let (what, root) = (p.what, p.root.clone());
+                self.background(
+                    move || {
+                        let api = Api::open(&root)?;
+                        let v = load(&api, what)?;
+                        Ok((api, v))
+                    },
+                    |win, r| match r {
+                        Err(e) => win.fail(&e),
+                        Ok((api, v)) => {
+                            *win.api.borrow_mut() = Some(Arc::new(api));
+                            win.status("", false);
+                            win.show_page(v, "");
                             unsafe { SetFocus(win.item(LIST)) };
                         }
                     },
@@ -459,6 +556,14 @@ impl Win {
                 self.label(NOTE, "");
                 self.list(LIST);
             }
+            Kind_::Page(p) => {
+                self.label(NOTE, "");
+                self.edit(FIND, "Szukaj na liście", 0);
+                for (i, t) in TABS.iter().enumerate().filter(|_| p.what == What::Shares) {
+                    self.button(TAB + i as i32, t);
+                }
+                self.list(LIST);
+            }
         }
         self.label(STATUS, "");
         self.button(CLOSE, "Zamknij");
@@ -473,11 +578,31 @@ impl Win {
                 self.button(MAIN, "Przywróć");
                 self.enable(SAVE_AS, false);
             }
+            Kind_::Page(p) => match p.what {
+                What::Recent => {
+                    self.button(OLDER, "Poprzednie wersje");
+                    self.button(MAIN, "Pokaż w folderze");
+                }
+                What::Shares => {
+                    self.button(SHOW, "Pokaż w folderze");
+                    self.button(REVOKE, "Odbierz dostęp");
+                    self.button(COPY_ONE, "Kopiuj link");
+                    self.button(MAIN, "Zmień");
+                }
+                What::Trash => {
+                    self.button(EMPTY, "Opróżnij kosz");
+                    self.button(BACK_DIR, "Przywróć folder");
+                    self.button(MAIN, "Przywróć");
+                }
+            },
         }
     }
 
     /// Rozkłada kontrolki od góry; tych, które nie są teraz potrzebne, nie widać i nie zajmują miejsca.
     fn layout(&self) {
+        if let Kind_::Page(p) = &self.kind {
+            return self.page_layout(p);
+        }
         let y = Cell::new(16);
         let put = |id: i32, on: bool, x: i32, at: i32, cx: i32, cy: i32| unsafe {
             let h = self.item(id);
@@ -541,6 +666,7 @@ impl Win {
                 row(NOTE, true, 18, 8);
                 row(LIST, true, 7 * ROW, 8);
             }
+            Kind_::Page(_) => {}
         }
         row(STATUS, true, 36, 6);
         let at = y.get();
@@ -556,6 +682,7 @@ impl Win {
                 put(SAVE_AS, true, 206, at, 140, 32);
                 put(MAIN, true, 356, at, 120, 32);
             }
+            Kind_::Page(_) => {}
         }
         unsafe {
             let mut r = RECT { left: 0, top: 0, right: self.px(WIDTH), bottom: self.px(at + 48) };
@@ -580,6 +707,9 @@ impl Win {
     }
 
     fn checked(&self, id: i32) -> Option<bool> {
+        if let Kind_::Page(p) = &self.kind {
+            return (TAB..TAB + TABS.len() as i32).contains(&id).then(|| p.tab.get() as i32 == id - TAB);
+        }
         let Kind_::Share(s) = &self.kind else { return None };
         match id {
             PERSON => Some(!s.link.get()),
@@ -637,7 +767,7 @@ impl Win {
             let (side, mid) = (self.px(16), (r.top + r.bottom) / 2);
             let mut b = RECT { left: r.left + 1, top: mid - side / 2, right: r.left + 1 + side, bottom: mid - side / 2 + side };
             let ink = if off { SOFT } else { LEAF };
-            if id == PERSON || id == LINK {
+            if id == PERSON || id == LINK || id >= TAB {
                 let (pen, brush) = (CreatePen(PS_SOLID, 1, ink), CreateSolidBrush(if on { ink } else { BG }));
                 let old = (SelectObject(dc, pen), SelectObject(dc, GetStockObject(NULL_BRUSH)));
                 Ellipse(dc, b.left, b.top, b.right, b.bottom);
@@ -664,7 +794,7 @@ impl Win {
             return;
         }
         let main = id == MAIN || id == MORE;
-        let red = id == REVOKE;
+        let red = id == REVOKE || id == EMPTY;
         fill(&r, if main && !off { LEAF } else { CARD });
         frame(&r, if off { CARD } else if red { RED } else { LEAF });
         write(&t, &mut r, self.font, if off { SOFT } else if main { BG } else if red { RED } else { INK }, DT_CENTER | DT_VCENTER);
@@ -684,6 +814,7 @@ impl Win {
         match &self.kind {
             Kind_::Share(s) => self.share_command(s, id, code),
             Kind_::Versions(v) => self.versions_command(v, id, code),
+            Kind_::Page(p) => self.page_command(p, id, code),
         }
     }
 
@@ -850,7 +981,7 @@ impl Win {
             }
             3 => {
                 let n = match &s.files[..] {
-                    [one] if one.is_dir() => name(one) + ".zip",
+                    [one] if s.dirs => name(one) + ".zip",
                     [one] => name(one),
                     _ => "Broccolino.zip".into(),
                 };
@@ -1021,6 +1152,255 @@ impl Win {
         }
     }
 
+    // ---- ostatnie zmiany, udostępnienia, kosz ----
+
+    /// Lista wypełnia okno, którego rozmiar można zmieniać.
+    fn page_layout(&self, p: &Page) {
+        unsafe {
+            let mut c = zeroed();
+            GetClientRect(self.w, &mut c);
+            let (w, h) = (c.right * 96 / self.px(96), c.bottom * 96 / self.px(96));
+            let put = |id: i32, on: bool, x: i32, y: i32, cx: i32, cy: i32| {
+                let i = self.item(id);
+                if on {
+                    SetWindowPos(i, null_mut(), self.px(x), self.px(y), self.px(cx), self.px(cy), SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                ShowWindow(i, if on { SW_SHOWNA } else { SW_HIDE });
+            };
+            put(TITLE, true, 24, 16, w - 48, 24);
+            put(NOTE, true, 24, 46, w - 48, 18);
+            put(FIND, true, 24, 72, w - 48, 26);
+            let mut y = 108;
+            if p.what == What::Shares {
+                [(24, 168), (194, 198), (394, 224)].iter().zip(TAB..).for_each(|(&(x, cx), id)| put(id, true, x, y, cx, 26));
+                y += 34;
+            }
+            put(LIST, true, 24, y, w - 48, h - y - 88);
+            put(STATUS, true, 24, h - 80, w - 48, 20);
+            let y = h - 48;
+            put(CLOSE, true, 24, y, 100, 32);
+            let mut x = w - 24;
+            let mut right = |id: i32, on: bool, cx: i32| {
+                x -= if on { cx } else { 0 };
+                put(id, on, x, y, cx, 32);
+                x -= if on { 10 } else { 0 };
+            };
+            match p.what {
+                What::Recent => {
+                    right(MAIN, true, 170);
+                    right(OLDER, true, 180);
+                }
+                What::Shares => {
+                    let e = self.entries(p).into_iter().next();
+                    right(MAIN, e.as_ref().is_some_and(|e| e.edit.is_some() || e.token.is_some() && e.tab == 2), if p.tab.get() == 2 { 160 } else { 80 });
+                    right(COPY_ONE, e.as_ref().is_some_and(|e| e.tab == 1), 120);
+                    right(REVOKE, e.is_some(), if p.tab.get() == 0 { 144 } else { 110 });
+                    right(SHOW, e.as_ref().is_some_and(|e| e.tab < 2 || e.token.is_none()), 160);
+                }
+                What::Trash => {
+                    right(MAIN, true, 120);
+                    right(BACK_DIR, true, 160);
+                    right(EMPTY, true, 150);
+                }
+            }
+            InvalidateRect(self.w, null(), 1);
+        }
+    }
+
+    /// Zaznaczone pozycje; w koszu może ich być wiele.
+    fn entries(&self, p: &Page) -> Vec<Entry> {
+        let (items, shown) = (p.items.borrow(), p.shown.borrow());
+        let rows: Vec<usize> = if p.what == What::Trash {
+            let mut v = vec![0i32; shown.len()];
+            let n = unsafe { SendMessageW(self.item(LIST), LB_GETSELITEMS, v.len(), v.as_mut_ptr() as isize) }.max(0) as usize;
+            v[..n].iter().map(|i| *i as usize).collect()
+        } else {
+            self.chosen(LIST).into_iter().collect()
+        };
+        rows.into_iter().filter_map(|i| items.get(*shown.get(i)?).cloned()).collect()
+    }
+
+    fn reload(&self, done: &str) {
+        let Kind_::Page(p) = &self.kind else { return };
+        let (what, done) = (p.what, done.to_string());
+        self.call(move |a| load(a, what), move |win, v| win.show_page(v, &done));
+    }
+
+    fn show_page(&self, v: (Vec<Entry>, i64), done: &str) {
+        let Kind_::Page(p) = &self.kind else { return };
+        let (items, keep) = v;
+        let n = items.len();
+        let note = match p.what {
+            What::Recent if n == 0 => "Nie było jeszcze żadnych zmian.".into(),
+            What::Recent => "Zmiany ze wszystkich urządzeń, od najnowszej.".into(),
+            What::Shares => String::from("Komu i co udostępniasz oraz co udostępniono Tobie."),
+            What::Trash if n == 0 => "Kosz jest pusty.".into(),
+            What::Trash => format!("{}, {}. Usunięte pliki znikają po {}.", plural(n as u64, "plik", "pliki", "plików"), util::size(items.iter().map(|e| e.size).sum()), plural((keep / DAY) as u64, "dniu", "dniach", "dniach")),
+        };
+        self.put(NOTE, &note);
+        for (i, t) in TABS.iter().enumerate().filter(|_| p.what == What::Shares) {
+            self.put(TAB + i as i32, &format!("{t} ({})", items.iter().filter(|e| e.tab == i).count()));
+        }
+        let kept: Vec<String> = self.entries(p).into_iter().map(|e| e.text).collect();
+        *p.items.borrow_mut() = items;
+        if !done.is_empty() {
+            self.status(done, false);
+        }
+        self.show_rows(p, &kept);
+    }
+
+    /// Wypełnia listę tym, co pasuje do wpisanego tekstu; `kept` ma pozostać zaznaczone.
+    fn show_rows(&self, p: &Page, kept: &[String]) {
+        let q = self.text(FIND).trim().to_lowercase();
+        let shown: Vec<usize> = p.items.borrow().iter().enumerate().filter(|(_, e)| e.tab == p.tab.get() && (q.is_empty() || e.text.to_lowercase().contains(&q))).map(|x| x.0).collect();
+        unsafe {
+            let h = self.item(LIST);
+            let top = SendMessageW(h, LB_GETTOPINDEX, 0, 0);
+            SendMessageW(h, WM_SETREDRAW, 0, 0);
+            self.fill(LIST, shown.iter().map(|i| p.items.borrow()[*i].text.clone()));
+            for (row, i) in shown.iter().enumerate().filter(|(_, i)| kept.contains(&p.items.borrow()[**i].text)) {
+                let _ = i;
+                if p.what == What::Trash {
+                    SendMessageW(h, LB_SETSEL, 1, row as isize);
+                } else {
+                    SendMessageW(h, LB_SETCURSEL, row, 0);
+                }
+            }
+            SendMessageW(h, LB_SETTOPINDEX, top.max(0) as usize, 0);
+            SendMessageW(h, WM_SETREDRAW, 1, 0);
+            InvalidateRect(h, null(), 1);
+        }
+        *p.shown.borrow_mut() = shown;
+        self.picked_entry(p);
+    }
+
+    /// Dopasowuje przyciski do zaznaczenia.
+    fn picked_entry(&self, p: &Page) {
+        let v = self.entries(p);
+        match p.what {
+            What::Recent => {
+                let on = v.first().is_some_and(|e| !e.gone);
+                self.enable(MAIN, on);
+                self.enable(OLDER, on);
+            }
+            What::Shares => {
+                self.enable(MAIN, !v.is_empty());
+                self.put(MAIN, if p.tab.get() == 2 { "Otwórz w panelu" } else { "Zmień" });
+                self.put(REVOKE, ["Odbierz dostęp", "Usuń link", "Zrezygnuj"][p.tab.get()]);
+                self.layout();
+            }
+            What::Trash => {
+                self.enable(MAIN, !v.is_empty());
+                self.enable(BACK_DIR, v.first().is_some_and(|e| e.path.contains('/')));
+                self.enable(EMPTY, !p.items.borrow().is_empty());
+            }
+        }
+    }
+
+    fn ask(&self, text: &str) -> bool {
+        unsafe { MessageBoxW(self.w, wide(text).as_ptr(), wide("Broccolino").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
+    }
+
+    fn page_command(&self, p: &Page, id: i32, code: u32) {
+        match (id, code) {
+            (FIND, EN_CHANGE) => return self.show_rows(p, &[]),
+            (LIST, LBN_SELCHANGE) => return self.picked_entry(p),
+            (LIST, LBN_DBLCLK) if p.what == What::Trash => return,
+            (LIST, LBN_DBLCLK) => {}
+            (LIST | FIND, _) => return,
+            (_, BN_CLICKED | BN_DBLCLK) => {}
+            _ => return,
+        }
+        let Some(api) = self.api.borrow().clone() else { return };
+        if (TAB..TAB + 3).contains(&id) {
+            p.tab.set((id - TAB) as usize);
+            self.status("", false);
+            return self.show_rows(p, &[]);
+        }
+        if id == EMPTY {
+            let (n, size) = (p.items.borrow().len() as u64, p.items.borrow().iter().map(|e| e.size).sum());
+            if self.ask(&format!("Opróżnić cały kosz?\n\nZ serwera znikną na zawsze: {} ({}). Tego nie da się cofnąć.", plural(n, "plik", "pliki", "plików"), util::size(size))) {
+                self.act(|a| Ok(format!("Usunięto z kosza: {}.", counted(&a.post("empty_trash", &json!({ "path": "" }))?))));
+            }
+            return;
+        }
+        let v = self.entries(p);
+        let Some(e) = v.first().cloned() else { return };
+        // Dwa kliknięcia robią to samo co główny przycisk, a w cudzych folderach pokazują folder.
+        let id = if id == LIST { if p.what == What::Shares && e.edit.is_none() && e.token.is_none() { SHOW } else { MAIN } } else { id };
+        match (p.what, id) {
+            (What::Recent, MAIN) | (_, SHOW) => {
+                let at = api.local(&e.path).map(|r| p.root.join(r)).filter(|f| f.exists());
+                match at {
+                    None => self.status("Tego pliku nie ma na tym komputerze.", true),
+                    Some(f) => {
+                        use std::os::windows::process::CommandExt;
+                        let f = f.to_string_lossy().replace('/', "\\");
+                        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{f}\"")).spawn();
+                    }
+                }
+            }
+            (_, OLDER) => match api.local(&e.path) {
+                None => self.status("Ten plik leży poza folderem połączonym z tym komputerem.", true),
+                Some(r) => {
+                    let f = p.root.join(r);
+                    std::thread::spawn(|| versions(f));
+                }
+            },
+            (_, COPY_ONE) => self.copy(&api.link(e.token.as_deref().unwrap_or("")), "Skopiowano link."),
+            (What::Shares, MAIN) => {
+                if let Some((items, who)) = e.edit {
+                    let root = p.root.clone();
+                    std::thread::spawn(|| share_again(root, items, who));
+                } else if let Some(t) = &e.token {
+                    if let Err(e) = super::browser::open(&api.given(t)) {
+                        self.fail(&e);
+                    }
+                }
+            }
+            (_, REVOKE) => {
+                let Some((what, body)) = e.undo else { return };
+                if e.tab == 2 && !self.ask(&format!("Zrezygnować z „{}”?\n\nZniknie z Twoich plików i urządzeń, a przywrócić dostęp może tylko osoba, która to udostępniła.", e.path)) {
+                    return;
+                }
+                let done = ["Ta osoba nie ma już dostępu.", "Link już nie działa.", "To udostępnienie zniknie z Twoich urządzeń."][e.tab];
+                self.act(move |a| a.post(what, &body).map(|_| done.into()));
+            }
+            (_, BACK_DIR) => {
+                let dir = e.path.rsplit_once('/').map_or("", |x| x.0).to_string();
+                self.act(move |a| Ok(format!("Przywrócono folder „{dir}”: {}.", counted(&a.post("restore", &json!({ "path": dir }))?))));
+            }
+            (What::Trash, MAIN) => self.act(move |a| {
+                let mut n = 0;
+                for e in &v {
+                    n += a.post("restore", &json!({ "path": e.path }))?["count"].as_u64().unwrap_or(0);
+                }
+                Ok(format!("Przywrócono: {}. Trafią na wszystkie urządzenia.", counted(&json!({ "count": n }))))
+            }),
+            _ => {}
+        }
+    }
+
+    /// Wykonuje polecenie i odświeża listę. Także po błędzie, bo część mogła się udać.
+    fn act(&self, f: impl FnOnce(&Api) -> Result<String> + Send + 'static) {
+        let Kind_::Page(p) = &self.kind else { return };
+        let what = p.what;
+        self.status("Chwileczkę…", false);
+        self.call(
+            move |a| {
+                let done = f(a);
+                Ok((done, load(a, what)?))
+            },
+            |win, (done, v)| match done {
+                Ok(t) => win.show_page(v, &t),
+                Err(e) => {
+                    win.fail(&e);
+                    win.show_page(v, "");
+                }
+            },
+        );
+    }
+
     /// Pyta, gdzie zapisać wersję; podpowiada nazwę z datą, żeby nie zastąpić obecnego pliku.
     fn ask_place(&self, file: &Path, time: &str) -> Option<PathBuf> {
         let stem = file.file_stem()?.to_string_lossy().into_owned();
@@ -1045,6 +1425,76 @@ impl Win {
 const ROW: i32 = 46;
 const SS_NOPREFIX: u32 = 0x80;
 const SS_ENDELLIPSIS: u32 = 0x4000;
+
+fn counted(v: &Value) -> String {
+    plural(v["count"].as_u64().unwrap_or(0), "plik", "pliki", "plików")
+}
+
+/// Pozycje strony i czas przechowywania w koszu.
+fn load(a: &Api, what: What) -> Result<(Vec<Entry>, i64)> {
+    Ok(match what {
+        What::Recent => (a.get("recent")?.as_array().map_or(vec![], |v| v.iter().map(recent_entry).collect()), 0),
+        What::Trash => {
+            let v = a.get("trash")?;
+            let keep = v["keep"].as_i64().unwrap_or(0);
+            (v["items"].as_array().map_or(vec![], |i| i.iter().map(|x| trash_entry(x, keep, chrono::Utc::now().timestamp())).collect()), keep)
+        }
+        What::Shares => (share_entries(&a.get("shares")?, &a.get("links")?), 0),
+    })
+}
+
+fn str_of(v: &Value) -> String {
+    v.as_str().unwrap_or("").into()
+}
+
+fn recent_entry(r: &Value) -> Entry {
+    let (path, gone) = (str_of(&r["path"]), r["size"].is_null());
+    let what = match (r["size"].as_u64(), r["from"].as_str()) {
+        (None, _) => "usunięto".into(),
+        (_, Some(f)) => format!("przeniesiono z: {f}"),
+        (Some(n), _) => format!("zapisano, {}", util::size(n)),
+    };
+    Entry { text: format!("{path}\n{} · {what} · {}", date(r["time"].as_i64().unwrap_or(0)), str_of(&r["device"])), path, gone, ..Default::default() }
+}
+
+fn trash_entry(v: &Value, keep: i64, now: i64) -> Entry {
+    let (path, size, at) = (str_of(&v["path"]), v["size"].as_u64().unwrap_or(0), v["until"].as_i64().unwrap_or(0));
+    let left = ((at + keep - now).max(0) as u64).div_ceil(DAY as u64);
+    Entry { text: format!("{path}\nusunięto {} · zniknie za {} · {}", date(at), plural(left, "dzień", "dni", "dni"), util::size(size)), path, size, ..Default::default() }
+}
+
+fn share_entries(shares: &Value, links: &Value) -> Vec<Entry> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let may = |v: &Value| rights(v["perms"].as_i64().unwrap_or(0));
+    let mut out = Vec::new();
+    for s in list(shares) {
+        let path = str_of(&s["path"]);
+        for g in list(&s["guests"]) {
+            out.push(Entry { text: format!("{path}\n{} · {}", str_of(&g["name"]), may(&g)), path: path.clone(), undo: Some(("unshare", json!({ "id": s["id"], "user": g["id"] }))), edit: Some((vec![(path.clone(), true)], g)), ..Default::default() });
+        }
+        if s["mine"] != true {
+            out.push(Entry { text: format!("{path}\n{} · {}", str_of(&s["from"]["name"]), may(&s)), path, tab: 2, undo: Some(("unshare", json!({ "id": s["id"] }))), ..Default::default() });
+        }
+    }
+    for l in list(links) {
+        let items = list(&l["items"]);
+        let of = |i: &Value| str_of(if i["path"].is_string() { &i["path"] } else { &i["name"] });
+        let mut names = items.iter().take(3).map(|i| str_of(&i["name"])).collect::<Vec<_>>().join(", ");
+        if items.len() > 3 {
+            names += &format!(" i {} więcej", items.len() - 3);
+        }
+        if items.iter().all(|i| i["gone"] == true) {
+            names += " (już nie ma tych plików)";
+        }
+        let (incoming, undo) = (l["incoming"] == true, Some(("unlink", json!({ "id": l["id"] }))));
+        let path = items.first().map_or(String::new(), of);
+        let token = l["token"].as_str().map(String::from);
+        let text = if incoming { format!("{names}\n{} · {} · tylko w panelu", str_of(&l["from"]["name"]), may(&l)) } else { let a = access(&l); let (who, more) = a.split_once('\n').unwrap_or((&a, "")); if l["guest"].is_null() { format!("{names}\n{more}") } else { format!("{names}\n{who} · {more}") } };
+        let edit = (!incoming).then(|| (items.iter().map(|i| (of(i), i["dir"] == true)).collect(), l.clone()));
+        out.push(Entry { text, path, tab: if incoming { 2 } else { l["guest"].is_null() as usize }, token, undo, edit, ..Default::default() });
+    }
+    out
+}
 
 fn is_image(p: &Path) -> bool {
     p.extension().is_some_and(|e| ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "ico"].iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -1129,7 +1579,7 @@ unsafe extern "system" fn on_message(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Enter na przycisku ma nacisnąć ten przycisk, a nie główny.
             if id == MAIN && lp == 0 {
                 let f = GetDlgCtrlID(GetFocus());
-                if win.checked(f).is_some() || [CLOSE, COPY_ONE, CHANGE, REVOKE, SAVE, MORE, SAVE_AS].contains(&f) {
+                if win.checked(f).is_some() || [CLOSE, COPY_ONE, CHANGE, REVOKE, SAVE, MORE, SAVE_AS, SHOW, OLDER, BACK_DIR, EMPTY].contains(&f) {
                     id = f;
                 }
                 if IsWindowEnabled(win.item(id)) == 0 {
@@ -1138,6 +1588,21 @@ unsafe extern "system" fn on_message(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             win.command(id, code);
             0
+        }
+        WM_SIZE if matches!(win.kind, Kind_::Page(_)) => {
+            win.layout();
+            0
+        }
+        WM_GETMINMAXINFO if matches!(win.kind, Kind_::Page(_)) => {
+            (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: win.px(620), y: win.px(400) };
+            0
+        }
+        // Po powrocie z innego okna lista może być już nieaktualna.
+        WM_ACTIVATE => {
+            if wp & 0xffff != 0 {
+                win.reload("");
+            }
+            DefWindowProcW(w, msg, wp, lp)
         }
         JOB => {
             let job = Box::from_raw(lp as *mut Job);
@@ -1166,6 +1631,21 @@ mod tests {
         assert_eq!(toggle(VIEW | DOWNLOAD | EDIT | UPLOAD, VIEW), UPLOAD);
         assert_eq!(toggle(VIEW | EDIT | UPLOAD, UPLOAD), VIEW);
         assert_eq!(rights(VIEW | DOWNLOAD | SHARE), "może wyświetlać, pobierać i udostępniać");
+    }
+
+    #[test]
+    fn page_rows() {
+        let e = trash_entry(&json!({ "path": "a/b.txt", "size": 5, "until": 1000 }), 3 * DAY, 1000 + DAY);
+        assert!(e.text.starts_with("a/b.txt\nusunięto") && e.text.contains("zniknie za 2 dni"), "{}", e.text);
+        assert!(recent_entry(&json!({ "path": "x", "size": null, "time": 1, "device": "d" })).gone);
+        let ala = json!({ "id": 7, "name": "Ala", "perms": 3 });
+        let shares = json!([{ "id": 1, "path": "Dom", "mine": true, "guests": [ala] }, { "id": 2, "path": "Cudze", "mine": false, "perms": 1, "guests": [], "from": { "name": "Ola" } }]);
+        let links = json!([{ "id": 3, "token": "t", "perms": 3, "guest": null, "until": null, "items": [{ "path": "a.txt", "name": "a.txt", "dir": false }] }, { "id": 4, "token": "u", "perms": 1, "guest": ala, "incoming": true, "from": { "name": "Ola" }, "items": [{ "name": "z.txt" }] }]);
+        let v = share_entries(&shares, &links);
+        let rows: Vec<(usize, &str, bool)> = v.iter().map(|e| (e.tab, e.text.as_str(), e.edit.is_some())).collect();
+        assert_eq!(rows, [(0, "Dom\nAla · może wyświetlać i pobierać", true), (2, "Cudze\nOla · może wyświetlać", false), (1, "a.txt\nmoże wyświetlać i pobierać · bez terminu", true), (2, "z.txt\nOla · może wyświetlać · tylko w panelu", false)]);
+        assert_eq!(v[0].undo.as_ref().unwrap().1, json!({ "id": 1, "user": 7 }));
+        assert_eq!(v[1].undo.as_ref().unwrap().1, json!({ "id": 2 }));
     }
 
     #[test]

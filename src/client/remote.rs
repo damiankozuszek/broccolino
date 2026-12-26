@@ -19,15 +19,9 @@ pub struct Window {
 }
 
 impl Window {
-    /// Adres okna pokazującego `what`: `zmiany`, `udostepnione`, `kosz`, a dla plików `udostepnij` albo `wersje`.
-    /// `own`: osobne okno programu; w zwykłej przeglądarce panel zachowa zalogowane tam konto.
-    pub fn url(&self, what: &str, paths: &[String], own: bool) -> String {
-        let mut u = format!("{}/#/okno/{}{}/{what}", self.web, if own { "" } else { "-" }, self.code);
-        for p in paths {
-            u += "/";
-            u += &super::api::encode(&self.full(p));
-        }
-        u
+    /// Odwrotnie: ścieżka względem połączonego folderu, o ile coś w nim leży.
+    pub fn local<'a>(&self, full: &'a str) -> Option<&'a str> {
+        if self.path.is_empty() { Some(full) } else { full.strip_prefix(&self.path)?.strip_prefix('/') }
     }
 
     /// Ścieżka w całym drzewie dla ścieżki względem połączonego folderu.

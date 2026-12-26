@@ -36,7 +36,11 @@ Panel działa pod adresem `http://ADRES_SERWERA:7421`. Loguje się do niego e-ma
 - **Edytor:** otwiera każdy plik tekstowy, także bez rozszerzenia. Rozpoznaje ponad sto rodzajów po nazwie albo treści i koloruje
   składnię, m.in. PowerShell, bash, Python, Rust, Lisp i AutoLISP. Na pasku pod tekstem można zmienić rodzaj pliku, kodowanie i końce
   wierszy. Pliki w starszych polskich kodowaniach (Windows-1250, ISO-8859-2, CP852) i w UTF-16 zapisują się w tym samym kodowaniu.
-- **Nietypowe pliki:** z dokumentów `.docx` i `.odt` widać sam tekst, z archiwów ZIP spis zawartości, a `.gz` rozpakowuje się do podglądu.
+- **PDF, Word, Excel i PowerPoint** otwierają się na stronie, tylko do odczytu, i nie są wysyłane do żadnej zewnętrznej usługi.
+  PDF ma wyszukiwanie, odnośniki i skok do strony, a duży plik pobiera się tylko w tych częściach, które oglądasz. Arkusze pokazują
+  zapisane wyniki, także z plików `.ods`. Wykresów w arkuszach i prezentacjach nie widać, a układ może się nieco różnić od programu
+  Office. Pliki sprzed 2007 roku (`.doc`, `.xls`, `.ppt`) oraz dokumenty Office z hasłem trzeba pobrać.
+- **Nietypowe pliki:** z dokumentów `.odt` widać sam tekst, z archiwów ZIP spis zawartości, a `.gz` rozpakowuje się do podglądu.
   Teksty większe niż 16 MB otwierają się we fragmentach, a pozostałe pliki jako bajty.
 - **Wysyłanie i pobieranie:** panel w rogu pokazuje postęp każdego pliku i całości. Anulować można jeden plik albo wszystkie.
   Duże pliki idą w częściach, więc zerwane połączenie nie cofa ich do zera, dopóki karta przeglądarki jest otwarta.
@@ -172,8 +176,7 @@ poprzednią wersję pliku. W Windows 11 jest pod „Pokaż więcej opcji” (alb
 
 Oba polecenia otwierają zwykłe okna Windows. W oknie wersji można też zapisać starszą wersję obok, bez przywracania.
 
-Ostatnie zmiany, udostępnienia i kosz z menu ikony pokazuje przeglądarka: Edge, Chrome, Brave i Vivaldi w osobnym oknie, inne w karcie.
-Nie trzeba się w nich logować, ale dają dostęp tylko do plików: ustawienia konta i administracja wymagają hasła w panelu.
+Ostatnie zmiany, udostępnienia i kosz z menu ikony też są zwykłymi oknami Windows, z wyszukiwaniem po nazwie.
 
 **Konfiguracja** pokazuje połączenie. Program nie przechowuje hasła, tylko klucz tego komputera, więc kropki w polu hasła są
 symboliczne. „Odłącz” i odinstalowanie zostawiają pliki pobrane na dysk i nie zmieniają niczego na serwerze.

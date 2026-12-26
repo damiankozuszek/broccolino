@@ -32,6 +32,15 @@ fn panel_guards_and_serves_files() {
     assert_eq!(h.raw("GET", "/theme.js", "", "").0, 200);
     let (code, head, font) = h.raw("GET", "/mono.woff2", "", "");
     assert!(code == 200 && font.starts_with(b"wOF2") && head.contains("max-age") && !head.contains("no-store"));
+    // Podgląd dokumentów korzysta tylko z bibliotek podawanych przez ten serwer.
+    for (p, kind) in [("pdf/pdf.mjs", "text/javascript"), ("pdf/pdf.worker.mjs", "text/javascript"), ("docx/docx-preview.js", "text/javascript"), ("docx/jszip.js", "text/javascript"), ("pdf/FoxitSans.pfb", ""), ("pdf/LiberationSans-Regular.ttf", "application/octet-stream")] {
+        let (code, head, body) = h.raw("GET", &format!("/{p}"), "", "");
+        if kind.is_empty() {
+            assert_eq!(code, 401, "{p}");
+            continue;
+        }
+        assert!(code == 200 && head.contains(kind) && head.to_lowercase().contains("content-encoding: gzip") && body.starts_with(&[0x1f, 0x8b]), "{p}: {head}");
+    }
     for p in ["overview", "list", "trash", "recent", "versions?path=Dom%2Ft", "download?path=Dom%2Ft"] {
         assert_eq!(h.get(&format!("/api/{p}")).0, 401, "{p}");
     }

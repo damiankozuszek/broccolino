@@ -31,6 +31,16 @@ impl Api {
         self.window.full(rel)
     }
 
+    /// Miejsce pliku z serwera na tym komputerze, względem połączonego folderu.
+    pub fn local<'a>(&self, path: &'a str) -> Option<&'a str> {
+        self.window.local(path)
+    }
+
+    /// Adres udostępnienia od innej osoby, które widać tylko w panelu.
+    pub fn given(&self, token: &str) -> String {
+        format!("{}/#/od/{token}", self.window.web)
+    }
+
     /// Adres linku publicznego.
     pub fn link(&self, token: &str) -> String {
         format!("{}/s/{token}", self.window.web)

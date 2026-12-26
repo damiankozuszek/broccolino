@@ -53,10 +53,34 @@ pub(super) fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k, v).unwrap()
 }
 
+/// Biblioteki do podglądu dokumentów, spakowane gzipem; składa je tools/editor/build.py.
+const LIBRARY: &[(&str, &[u8])] = &[
+    ("/pdf/FoxitDingbats.pfb", include_bytes!("panel/lib/FoxitDingbats.pfb.gz")),
+    ("/pdf/FoxitFixed.pfb", include_bytes!("panel/lib/FoxitFixed.pfb.gz")),
+    ("/pdf/FoxitFixedBold.pfb", include_bytes!("panel/lib/FoxitFixedBold.pfb.gz")),
+    ("/pdf/FoxitFixedBoldItalic.pfb", include_bytes!("panel/lib/FoxitFixedBoldItalic.pfb.gz")),
+    ("/pdf/FoxitFixedItalic.pfb", include_bytes!("panel/lib/FoxitFixedItalic.pfb.gz")),
+    ("/pdf/FoxitSerif.pfb", include_bytes!("panel/lib/FoxitSerif.pfb.gz")),
+    ("/pdf/FoxitSerifBold.pfb", include_bytes!("panel/lib/FoxitSerifBold.pfb.gz")),
+    ("/pdf/FoxitSerifBoldItalic.pfb", include_bytes!("panel/lib/FoxitSerifBoldItalic.pfb.gz")),
+    ("/pdf/FoxitSerifItalic.pfb", include_bytes!("panel/lib/FoxitSerifItalic.pfb.gz")),
+    ("/pdf/FoxitSymbol.pfb", include_bytes!("panel/lib/FoxitSymbol.pfb.gz")),
+    ("/pdf/LiberationSans-Bold.ttf", include_bytes!("panel/lib/LiberationSans-Bold.ttf.gz")),
+    ("/pdf/LiberationSans-BoldItalic.ttf", include_bytes!("panel/lib/LiberationSans-BoldItalic.ttf.gz")),
+    ("/pdf/LiberationSans-Italic.ttf", include_bytes!("panel/lib/LiberationSans-Italic.ttf.gz")),
+    ("/pdf/LiberationSans-Regular.ttf", include_bytes!("panel/lib/LiberationSans-Regular.ttf.gz")),
+    ("/docx/docx-preview.js", include_bytes!("panel/lib/docx-preview.js.gz")),
+    ("/pdf/jbig2_nowasm_fallback.js", include_bytes!("panel/lib/jbig2_nowasm_fallback.js.gz")),
+    ("/docx/jszip.js", include_bytes!("panel/lib/jszip.js.gz")),
+    ("/pdf/openjpeg_nowasm_fallback.js", include_bytes!("panel/lib/openjpeg_nowasm_fallback.js.gz")),
+    ("/pdf/pdf.mjs", include_bytes!("panel/lib/pdf.mjs.gz")),
+    ("/pdf/pdf.worker.mjs", include_bytes!("panel/lib/pdf.worker.mjs.gz")),
+];
+
 /// Nagłówki każdej odpowiedzi: przeglądarka nie uruchomi niczego spoza panelu.
 pub(super) fn common() -> Vec<Header> {
     vec![
-        header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
+        header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
         header("X-Content-Type-Options", "nosniff"),
         header("Referrer-Policy", "no-referrer"),
         header("Cache-Control", "no-store"),
@@ -177,6 +201,7 @@ impl Panel {
         let asset: Option<(&str, &[u8])> = match path {
             "/" => Some(("text/html; charset=utf-8", include_bytes!("panel/index.html"))),
             "/app.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/app.js"))),
+            "/broccoli.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/broccoli.js"))),
             "/share.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/share.js"))),
             "/search.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/search.js"))),
             "/move.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/move.js"))),
@@ -187,21 +212,23 @@ impl Panel {
             "/view.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/view.js"))),
             "/theme.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/theme.js"))),
             "/app.css" => Some(("text/css; charset=utf-8", include_bytes!("panel/app.css"))),
+            "/office.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/office.js"))),
             "/editor.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/editor.js.gz"))),
             "/LICENSES.txt" => Some(("text/plain; charset=utf-8", include_bytes!("panel/LICENSES.txt"))),
             "/icon.svg" => Some(("image/svg+xml", include_bytes!("panel/icon.svg"))),
             "/mono.woff2" => Some(("font/woff2", include_bytes!("panel/mono.woff2"))),
             "/mono-ext.woff2" => Some(("font/woff2", include_bytes!("panel/mono-ext.woff2"))),
             "/OFL.txt" => Some(("text/plain; charset=utf-8", include_bytes!("panel/OFL.txt"))),
-            _ => None,
+            _ => LIBRARY.iter().find(|x| x.0 == path).map(|x| (if path.ends_with("js") { "text/javascript; charset=utf-8" } else { "application/octet-stream" }, x.1)),
         };
+        let library = asset.is_some_and(|a| LIBRARY.iter().any(|x| std::ptr::eq(x.1, a.1)));
         if let (Some((kind, body)), Method::Get) = (asset, rq.method()) {
             let mut h = common();
-            if kind == "font/woff2" || path == "/editor.js" {
+            if kind == "font/woff2" || path == "/editor.js" || library {
                 h.retain(|x| !x.field.equiv("Cache-Control"));
                 h.push(header("Cache-Control", if query.is_empty() { "max-age=604800" } else { "max-age=31536000, immutable" }));
             }
-            if path == "/editor.js" {
+            if path == "/editor.js" || library {
                 h.push(header("Content-Encoding", "gzip")); // umie to każda przeglądarka, w której działa panel
             }
             h.push(header("Content-Type", kind));

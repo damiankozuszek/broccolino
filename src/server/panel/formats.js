@@ -135,13 +135,13 @@ async function zipList(file) {
   }
   return out;
 }
-async function zipRead(file, x) {
+async function zipRead(file, x, max = WHOLE) {
   if (x.secret) throw new Error("Ten plik jest zaszyfrowany hasłem.");
   if (![0, 8].includes(x.method)) throw new Error("Tego sposobu kompresji przeglądarka nie zna.");
-  if (Math.max(x.size, x.packed) > WHOLE) throw new Error("Ten plik jest za duży, żeby go tu otworzyć.");
+  if (Math.max(x.size, x.packed) > max) throw new Error("Ten plik jest za duży, żeby go tu otworzyć.");
   const h = new DataView((await file.all(x.at, 30)).buffer);
   const data = await file.all(x.at + 30 + h.getUint16(26, true) + h.getUint16(28, true), x.packed);
-  return x.method ? inflate(data, "deflate-raw", WHOLE) : data;
+  return x.method ? inflate(data, "deflate-raw", max) : data;
 }
 
 /** Sam tekst z dokumentu Worda albo LibreOffice. */

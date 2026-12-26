@@ -6,18 +6,6 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::Shell::*;
 
-/// Te potrafią pokazać stronę w osobnym oknie, bez kart i paska adresu.
-const APPS: [&str; 5] = ["msedge", "chrome", "brave", "vivaldi", "chromium"];
-
-/// Osobne okno z panelem. `None`, gdy żadna przeglądarka tego nie potrafi.
-pub fn app_window(url: &str, size: &str) -> Option<Result<()>> {
-    let exe = installed().into_iter().find(|p| p.file_stem().is_some_and(|n| APPS.iter().any(|a| n.eq_ignore_ascii_case(a))))?;
-    let data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Broccolino").join("okna");
-    let mut c = Command::new(exe);
-    c.arg(format!("--app={url}")).arg(format!("--user-data-dir={}", data.display())).arg(format!("--window-size={size}"));
-    Some(c.args(["--no-first-run", "--no-default-browser-check", "--disable-sync"]).spawn().map(drop).context("przeglądarka się nie uruchomiła"))
-}
-
 /// Zwykła karta w domyślnej przeglądarce, a gdy jej wpis jest zepsuty, w pierwszej działającej.
 pub fn open(url: &str) -> Result<()> {
     let exe = installed().into_iter().next().context("na tym komputerze nie ma przeglądarki")?;

@@ -182,7 +182,7 @@ async function downloadAll(items) {
 const viewUrl = path => "/api/view?" + query({ path, link: scope.token });
 const isMd = n => /\.(md|markdown|mdown|mkd)$/i.test(n);
 /** Tych nie otwieramy jako tekst, choć z bajtów dałoby się coś odczytać. */
-const media = n => /\.(pdf|mp[34]|m4[av]|mkv|avi|mov|webm|ogg|flac|wav|heic|tiff?|psd)$/i.test(n);
+const media = n => /\.(mp[34]|m4[av]|mkv|avi|mov|webm|ogg|flac|wav|heic|tiff?|psd)$/i.test(n);
 /** Największy plik otwierany w całości; dłuższy tekst pokazujemy we fragmentach tylko do odczytu. */
 const WHOLE = 16 << 20;
 
@@ -204,6 +204,9 @@ async function fileView(path) {
     return editorView({ path, name: title, bytes: b, charset: cs, readOnly: true, why, line: (...x) => line(back, ...x) });
   };
   try {
+    if (new TextDecoder("latin1").decode(head.subarray(0, 1024)).includes("%PDF-")) return await pdfView(file, head, line);
+    if (starts(head, 0xd0, 0xcf, 0x11, 0xe0)) return cannot(officeName(name) ? "Ten dokument jest zabezpieczony hasłem, więc nie da się go tu pokazać." : "To dokument w formacie sprzed 2007 roku. Zapisany w nowym formacie (.docx, .xlsx, .pptx) otworzy się tutaj.");
+    if (starts(head, 0x50, 0x4b) && officeName(name)) return await officeView(file, name, line, () => zipView(file, name, line, swap, extracted, bytes).then(swap).catch(failed));
     if (starts(head, 0x50, 0x4b, 3, 4) || starts(head, 0x50, 0x4b, 5, 6)) return await zipView(file, name, line, swap, extracted, bytes);
     if (starts(head, 0x1f, 0x8b) && file.size <= WHOLE) return await extracted(await inflate(await file.all(0, file.size), "gzip", WHOLE), name.replace(/\.t?gz$/i, ""), "Rozpakowano do podglądu.");
   } catch (e) { return cannot(e.message); }
@@ -272,6 +275,7 @@ const loadEditor = () => editorFile ??= new Promise((ok, no) => {
 /** Otwarty edytor; `dirty` mówi, że są w nim niezapisane zmiany. */
 let editing = null;
 function dropEditor() {
+  leaveDoc();
   editing?.close();
   editing = null;
 }

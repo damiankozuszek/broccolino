@@ -14,17 +14,9 @@ function el(tag, props = {}, ...kids) {
   return e;
 }
 
-/** Mały brokuł ze znaków; mina mówi, co się dzieje. */
-const moods = { ok: ["^ ^", "u", "\\/"], sleep: ["- -", "_", "||"], warn: ["O O", "~", "/\\"], bad: ["x x", "^", "/\\"] };
-function face(mood) {
-  const [eyes, mouth, [l, r]] = moods[mood];
-  return el("pre", { class: "face " + mood, "aria-hidden": "true" },
-    el("span", { class: "crown" }, "   .oOOOo.   \n .oO0OOO0Oo. \n(O0OOO0OOO0O)\n"),
-    el("span", { class: "stem" }, " `~|     |~` \n  " + l + "| " + eyes + " |" + r + "  \n   |  " + mouth + "  |   \n   '-----'   "));
-}
 const empty = (...kids) => el("div", { class: "empty" }, ...kids);
 /** Jedyny brokuł na stronie jest na górze, więc to on robi miny. */
-const feel = mood => $("mark").replaceChildren(face(mood));
+const feel = mood => $("mark").replaceChildren(broccoli(mood, mood));
 
 const SVG = "http://www.w3.org/2000/svg";
 function svg(tag, props, ...kids) {
@@ -35,28 +27,10 @@ function svg(tag, props, ...kids) {
 }
 const icon = name => svg("svg", { class: "icon i-" + name, "aria-hidden": "true" }, svg("use", { href: "#" + name }));
 
-/** Awatar: brokuł z pikseli, którego koronę, kolor i minę wyznacza ziarno konta. */
+/** Awatar: ten sam brokuł, a kolory, minę i stronę światła wyznacza ziarno konta. */
 function avatar(seed) {
-  const bytes = (seed || "000000000000000000000000").match(/../g).map(x => parseInt(x, 16));
-  const bit = i => bytes[i >> 3] >> (i & 7) & 1;
-  const px = (x, y, c) => svg("rect", { x, y, width: 1.02, height: 1.02, class: c });
-  const out = [];
-  let n = 0;
-  // Lewa połowa korony losowo, prawa jest jej odbiciem.
-  [[3, 4], [2, 4], [1, 4], [1, 4], [1, 4], [2, 4]].forEach(([from, to], y) => {
-    for (let x = from; x <= to; x++) {
-      const shade = bit(n++) + 2 * bit(n++), edge = x === from && y !== 5;
-      if (edge && shade === 0) continue;
-      const c = ["b", "a", "b", "c"][shade];
-      out.push(px(x, y + 1, c), px(9 - x, y + 1, c));
-    }
-  });
-  for (let y = 7; y <= 9; y++) for (let x = 2; x <= 7; x++) out.push(px(x, y, "s"));
-  const eyes = bytes[10] % 3;
-  out.push(px(3, 8, "e"), px(6, 8, "e"));
-  if (eyes === 1) out.push(px(3, 7, "e"), px(6, 7, "e"));
-  if (eyes === 2) out.push(px(4, 9, "e"), px(5, 9, "e"));
-  return svg("svg", { class: "avatar p" + bytes[11] % 6, viewBox: "0 0 10 11", "aria-hidden": "true" }, ...out);
+  const b = i => parseInt((seed || "").slice(i * 2, i * 2 + 2), 16) || 0;
+  return broccoli("avatar p" + b(11) % 8, ["ok", "happy", "wink", "laugh", "wow", "smirk"][b(10) % 6], b(9) % 2 === 1);
 }
 
 class ApiError extends Error {

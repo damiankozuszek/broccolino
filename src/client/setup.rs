@@ -31,7 +31,7 @@ const KEEP: i32 = 15;
 const BROWSE: i32 = 20;
 const CONNECT: i32 = IDOK;
 const STATUS: i32 = 21;
-const CROWN: i32 = 22;
+/// Rysowany samodzielnie: SS_OWNERDRAW.
 const FACE: i32 = 23;
 const INTRO: i32 = 24;
 const OPEN: i32 = 25;
@@ -197,8 +197,7 @@ unsafe fn build(w: HWND, hooks: Hooks) {
         SendMessageW(h, WM_SETFONT, font as usize, 0);
         h
     };
-    add("STATIC", "   .oOOOo.\n .oO0OOO0Oo.\n(O0OOO0OOO0O)", 0, CROWN, 24, 16, 120, 54);
-    add("STATIC", " `~|     |~`\n  \\| ^ ^ |/\n   |  u  |\n   '-----'", 0, FACE, 24, 70, 120, 72);
+    add("STATIC", "", 13, FACE, 32, 20, 112, 112);
     add("STATIC", "Wszystkie pliki z serwera pojawią się w Eksploratorze. Na dysk trafią dopiero te, które otworzysz albo wybierzesz jako dostępne zawsze.", 0, INTRO, 170, 34, 306, 100);
     let device = device_name(&std::env::var("COMPUTERNAME").unwrap_or_default());
     let home = std::env::var("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Broccolino");
@@ -322,8 +321,6 @@ unsafe extern "system" fn on_message(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CTLCOLORSTATIC => {
             let ink = match GetDlgCtrlID(lp as HWND) {
-                CROWN => LEAF,
-                FACE => STEM,
                 STATUS if l.failed => RED,
                 _ => INK,
             };
@@ -337,7 +334,13 @@ unsafe extern "system" fn on_message(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             l.card as LRESULT
         }
         WM_DRAWITEM => {
-            draw_button(l, &*(lp as *const DRAWITEMSTRUCT));
+            let d = &*(lp as *const DRAWITEMSTRUCT);
+            if d.CtlID as i32 == FACE {
+                FillRect(d.hDC, &d.rcItem, l.bg);
+                super::traymenu::picture(d.hDC, &crate::broccoli::icon(96), d.rcItem.left, d.rcItem.top, d.rcItem.right - d.rcItem.left);
+            } else {
+                draw_button(l, d);
+            }
             1
         }
         WM_COMMAND => {

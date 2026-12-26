@@ -38,7 +38,7 @@ bez internetu. Prawym przyciskiem udostępnisz plik albo przywrócisz jego poprz
 
 | Temat | |
 |---|---|
-| [Panel WWW](docs/instrukcja.md#panel-www) | pliki, przenoszenie, edytor, wyszukiwanie |
+| [Panel WWW](docs/instrukcja.md#panel-www) | pliki, przenoszenie, edytor, podgląd PDF i Office, wyszukiwanie |
 | [Konta](docs/instrukcja.md#konta) | użytkownicy, limity miejsca, hasła |
 | [Udostępnianie](docs/instrukcja.md#udostępnianie) | osobom i linkiem publicznym |
 | [Dysk sieciowy](docs/instrukcja.md#dysk-sieciowy-webdav) | WebDAV bez instalowania programu |
