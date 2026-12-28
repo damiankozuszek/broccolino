@@ -22,7 +22,8 @@ Section: net
 Priority: optional
 Installed-Size: $(du -ks "$root/usr" | cut -f1)
 Depends: libc6 (>= 2.35), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0
-Recommends: xdg-utils, libnotify-bin, xdg-desktop-portal
+Recommends: xdg-utils, libnotify-bin, xdg-desktop-portal, fontconfig
+Suggests: fonts-noto-cjk
 Description: File synchronization with a server of your own
  The Broccolino client keeps a folder on this computer the same as on the server,
  with an icon in the tray, sharing, previous versions and a trash.

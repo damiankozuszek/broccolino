@@ -399,14 +399,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open_sized(d.path(), 60_000).unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
-        // Longer than the protection of fresh chunks (50 ms), otherwise there would be nothing to delete.
-        let end = Instant::now() + std::time::Duration::from_millis(300);
+        // Fresh chunks are protected for 50 ms, so writing goes on until the cleanup has deleted something. On a busy
+        // computer that can take a while.
+        let (start, freed) = (Instant::now(), std::sync::atomic::AtomicU64::new(0));
+        let enough = || start.elapsed().as_millis() > 300 && freed.load(std::sync::atomic::Ordering::Relaxed) > 0 || start.elapsed().as_secs() > 30;
         std::thread::scope(|t| {
             let w: Vec<_> = (0..3u8)
                 .map(|w| {
-                    let s = &s;
+                    let (s, enough) = (&s, &enough);
                     t.spawn(move || {
-                        for i in (0..u32::MAX).take_while(|i| *i < 400 || Instant::now() < end) {
+                        for i in (0..u32::MAX).take_while(|i| *i < 400 || !enough()) {
                             let r: Vec<u8> = chunk::hash(&[&[w][..], &i.to_le_bytes()].concat()).repeat(60);
                             s.put(&chunk::pack(chunk::hash(&r), &r)).unwrap();
                             check(s, &[r]);
@@ -415,16 +417,15 @@ mod tests {
                 })
                 .collect();
             let sweeper = t.spawn(|| {
-                let mut freed = 0;
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
                     let cutoff = Instant::now() - std::time::Duration::from_millis(50);
-                    freed += s.sweep(&HashSet::new(), cutoff).unwrap();
+                    freed.fetch_add(s.sweep(&HashSet::new(), cutoff).unwrap(), std::sync::atomic::Ordering::Relaxed);
                 }
-                freed
             });
             w.into_iter().for_each(|h| h.join().unwrap());
             done.store(true, std::sync::atomic::Ordering::Relaxed);
-            assert!(sweeper.join().unwrap() > 0);
+            sweeper.join().unwrap();
+            assert!(freed.load(std::sync::atomic::Ordering::Relaxed) > 0);
         });
         let left: Vec<Hash> = s.index.read().unwrap().keys().copied().collect();
         for h in left {

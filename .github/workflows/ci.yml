@@ -33,6 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+      - name: Fonts for the tests of the windows in Chinese and Japanese
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy fontconfig fonts-noto-cjk
       - run: cargo test --release --locked
       - name: A wider random run
         if: runner.os == 'Linux'
