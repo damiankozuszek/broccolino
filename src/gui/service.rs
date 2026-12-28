@@ -4,6 +4,7 @@ use super::setup::Linked;
 use super::*;
 use crate::client::autostart::{save, Order, VERBS};
 use crate::client::remote::{Account, Remote};
+use crate::client::update::News;
 use crate::client::{connection, is_virtual, open, settings, Client};
 use crate::i18n::{self, fill, tr, Lang};
 use crate::proto::META_DIR;
@@ -143,8 +144,13 @@ pub(super) fn next_note() -> Option<String> {
     NOTES.lock().unwrap().pop()
 }
 
+/// The folder whose server decides about the look and the version of the program.
+pub(super) fn first() -> Option<PathBuf> {
+    all().first().map(|f| f.root.clone())
+}
+
 /// Asks the server about the account, at most every half a minute. The menu shows what is already known.
-fn ask_account(now: bool) {
+pub(super) fn ask_account(now: bool) {
     let Some(f) = all().first().copied() else { return };
     {
         let mut a = ACCOUNT.lock().unwrap();
@@ -309,8 +315,11 @@ pub(super) fn rows() -> Vec<Row> {
         }
     }
     rows.push(Row::Line);
-    if let Some(v) = update::offered() {
-        rows.push(Row::Item(Command::Update, fill("Update to version {}", &[&v])));
+    if let Some(n) = update::offered() {
+        rows.push(Row::Item(Command::Update, match n {
+            News::Program(r) => fill("Update to version {}", &[&r.version]),
+            News::Server(v) => fill("New version of the server: {}", &[&v]),
+        }));
     }
     rows.push(Row::Item(Command::Quit, tr("Quit")));
     ask_account(false);

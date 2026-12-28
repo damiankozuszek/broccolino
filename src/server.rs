@@ -621,7 +621,7 @@ impl Shared {
                 }
                 Req::Look => {
                     let (b, [logo, _, icon]) = (self.look.brand()?, self.look.pictures()?);
-                    c.msg(&Resp::Look { name: b.name.clone(), colors: b.colors(), icon: icon.or(logo) })?
+                    c.msg(&Resp::Look { name: b.name.clone(), colors: b.colors(), icon: icon.or(logo), version: crate::VERSION.into(), admin: s.who.user.as_ref().is_some_and(|u| u.admin) })?
                 }
                 Req::Picture(name) => match self.look.find(&name)? {
                     Some((data, _)) => c.msg(&Resp::Picture(data))?,

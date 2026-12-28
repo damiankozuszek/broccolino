@@ -77,6 +77,11 @@ pub fn recall(root: &Path) {
     }
 }
 
+/// The server may have been updated, so it is worth asking again.
+pub fn ask_again() -> bool {
+    OLD.swap(false, Relaxed)
+}
+
 /// Asks the server how it looks now, and for the picture of the user.
 pub fn ask(r: &mut Remote, id: &str) {
     if is_picture(id) && now().avatar.as_ref().is_none_or(|a| a.0 != id) {

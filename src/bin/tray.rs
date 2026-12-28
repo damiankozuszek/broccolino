@@ -39,7 +39,7 @@ fn main() {
         // The same as the button in the window, for scripts.
         Some("--update") => match update::all_at_once() {
             Ok(true) => return,
-            Ok(false) => return println!("{}", fill("This is the newest version, {}.", &[broccolino::VERSION])),
+            Ok(false) => return println!("{}", fill("This is version {}. A newer one will be offered when the server has it.", &[broccolino::VERSION])),
             Err(e) => {
                 eprintln!("{}", error(&e));
                 std::process::exit(1);

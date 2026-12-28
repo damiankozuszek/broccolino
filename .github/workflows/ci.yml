@@ -214,6 +214,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --title "Broccolino $GITHUB_REF_NAME" --generate-notes \
+          # The programs show this page to administrators, so it has to say what is new.
+          { awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md
+            echo "**How to update:** [the server](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/6-updates.md) first; the programs on computers offer it afterwards."; } > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "Broccolino $GITHUB_REF_NAME" --notes-file notes.md \
             out/installer-Windows/*.exe out/installer-Linux/*.deb out/installer-macOS/*.dmg \
             broccolino-linux-x86_64.tar.gz broccolino-macos-universal.tar.gz broccolino-windows-x86_64.zip compose.yaml compose.backup.yaml

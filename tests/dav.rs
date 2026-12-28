@@ -87,7 +87,14 @@ fn network_drive() {
     let (code, head, body) = d.ask("GET", "Home/ż & b.txt", "", "");
     assert!(code == 200 && body == "0123456789" && head.contains("octet-stream") && head.contains("attachment"));
     let tag = head.split("ETag: ").nth(1).unwrap().split("\r\n").next().unwrap().to_string();
-    assert_eq!(d.ask("GET", "home/Ż & B.TXT", "Range: bytes=3-5\r\n", ""), (206, d.ask("GET", "Home/ż & b.txt", "Range: bytes=3-5\r\n", "").1, "345".into()));
+    // Everything but the time of the answer, as a second may pass between them.
+    let part = |path: &str| {
+        let (code, head, body) = d.ask("GET", path, "Range: bytes=3-5\r\n", "");
+        (code, head.lines().filter(|l| !l.starts_with("Date: ")).collect::<Vec<_>>().join("\n"), body)
+    };
+    let (code, _, body) = part("Home/ż & b.txt");
+    assert_eq!((code, body.as_str()), (206, "345"));
+    assert_eq!(part("home/Ż & B.TXT"), part("Home/ż & b.txt"));
     assert_eq!(d.ask("GET", "Home/ż & b.txt", "Range: bytes=10-\r\n", "").0, 416);
     assert_eq!(d.ask("GET", "Home/ż & b.txt", &format!("If-None-Match: {tag}\r\n"), "").0, 304);
     let (code, head, body) = d.ask("HEAD", "Home/ż & b.txt", "", "");

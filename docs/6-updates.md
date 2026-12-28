@@ -1,6 +1,12 @@
 # 6. Keep it up to date
 
-Update in this order: the main server, the backup server, then the computers. A newer server works with older programs.
+The order is: the main server, the backup server, then the computers. You do not have to watch over it: the program on a computer takes
+only the version that its server already has. A newer server works with older programs.
+
+### How you find out
+
+When there is a new version of the server, the program on an **administrator's** computer tells about it. Click its icon, choose “New version of the server” and then “What is new”:
+the page says what is new. The list of all changes is [here](../CHANGELOG.md).
 
 ### The servers
 
@@ -22,7 +28,7 @@ The line `image` in `compose.yaml` decides which versions you get:
 
 ### The computers
 
-The program looks for a new version by itself and tells about it. Choose “Update to version …” in the menu of its icon and click **Update**. It downloads, checks
+Within about an hour after the server is updated, the programs offer the same version to everyone. Choose “Update to version …” in the menu of its icon and click **Update**. It downloads, checks
 and installs the new version and starts again.
 
 Anything special about a particular version is in [Administration](administration.md#notes-on-versions).

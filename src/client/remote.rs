@@ -104,7 +104,15 @@ impl Remote {
     /// The name, colours and the name of the icon of the installation. Older servers do not know the question.
     pub fn look(&mut self) -> Result<(String, Option<([u8; 3], [u8; 3])>, Option<String>)> {
         match self.extra(&Req::Look)? {
-            Resp::Look { name, colors, icon } => Ok((name, colors, icon)),
+            Resp::Look { name, colors, icon, .. } => Ok((name, colors, icon)),
+            _ => bail!("unexpected answer"),
+        }
+    }
+
+    /// The version of the server and whether the user is an administrator there.
+    pub fn version(&mut self) -> Result<(String, bool)> {
+        match self.extra(&Req::Look)? {
+            Resp::Look { version, admin, .. } => Ok((version, admin)),
             _ => bail!("unexpected answer"),
         }
     }

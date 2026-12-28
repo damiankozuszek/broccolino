@@ -1,4 +1,5 @@
-//! A new version of the desktop program: finding it, downloading it, and putting it in the place of this one.
+//! A new version of the desktop program: finding it, downloading it, and putting it in the place of this one. The server
+//! goes first: the program takes the version its server has, and only tells about newer ones.
 use super::*;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -7,6 +8,10 @@ use std::time::Duration;
 const LATEST: &str = "https://api.github.com/repos/damiankozuszek/broccolino/releases/latest";
 /// The page for those who have to update by hand.
 pub const PAGE: &str = "https://github.com/damiankozuszek/broccolino/releases/latest";
+/// What is new in a version.
+pub fn notes(version: &str) -> String {
+    format!("https://github.com/damiankozuszek/broccolino/releases/tag/v{version}")
+}
 const PREFIX: &str = "broccolino-update-";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +19,34 @@ pub struct Release {
     pub version: String,
     /// The installer for this system: its name, address, size and SHA-256.
     file: Option<(String, String, u64, String)>,
+}
+
+/// The server the program is connected with. Servers up to 0.5.2 do not tell their version, and here it is empty.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Host {
+    pub version: String,
+    pub admin: bool,
+}
+
+impl Host {
+    pub fn ask(root: &Path) -> Result<Host> {
+        let mut r = remote::Remote::open(root)?;
+        // Only administrators have no limit, or those they trust.
+        let free = r.account()?.limit.is_none();
+        match r.version() {
+            Ok((version, admin)) => Ok(Host { version, admin }),
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some() => Err(e),
+            Err(_) => Ok(Host { version: String::new(), admin: free }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum News {
+    /// The program can be updated.
+    Program(Release),
+    /// The server has to be updated first.
+    Server(String),
 }
 
 fn numbers(v: &str) -> Option<[u32; 3]> {
@@ -91,12 +124,27 @@ fn parse(json: &[u8]) -> Result<Release> {
     Ok(Release { version, file })
 }
 
-/// The newest version, if it is newer than this one.
-pub fn check() -> Result<Option<Release>> {
+fn release(version: Option<&str>) -> Result<Release> {
+    let mut url = other_place().unwrap_or(LATEST.into());
+    if let Some(v) = version {
+        url = format!("{}tags/v{v}", url.strip_suffix("latest").unwrap_or(&url));
+    }
     let mut b = Vec::new();
-    get(&other_place().unwrap_or(LATEST.into()), 4 << 20, &mut b, |_| true)?;
-    let r = parse(&b)?;
-    Ok((numbers(&r.version) > numbers(crate::VERSION)).then_some(r))
+    get(&url, 4 << 20, &mut b, |_| true)?;
+    parse(&b)
+}
+
+/// What there is to do. Without a server the newest version is right.
+pub fn check(host: Option<&Host>) -> Result<Option<News>> {
+    let own = numbers(crate::VERSION);
+    if let Some(h) = host.filter(|h| numbers(&h.version) > own) {
+        return Ok(Some(News::Program(release(Some(&h.version))?)));
+    }
+    let r = release(None)?;
+    Ok(match host {
+        Some(h) => (numbers(&r.version) > numbers(&h.version)).then_some(News::Server(r.version)),
+        None => (numbers(&r.version) > own).then_some(News::Program(r)),
+    })
 }
 
 impl Release {
@@ -155,7 +203,8 @@ fn new_folder(p: &Path) -> std::io::Result<()> {
 
 /// Everything without a window, for `--update`. `false`: there is no newer version.
 pub fn all_at_once() -> Result<bool> {
-    let Some(r) = check()? else { return Ok(false) };
+    let host = settings::folders()?.first().map(|f| Host::ask(f)).transpose()?;
+    let Some(News::Program(r)) = check(host.as_ref())? else { return Ok(false) };
     if !r.installable() {
         bail!("this copy of the program was not installed; download the new version from {PAGE}");
     }

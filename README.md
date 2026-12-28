@@ -42,6 +42,7 @@ In a hurry, with Docker already there? Copy [`compose.yaml`](compose.yaml) to an
 | [**Using Broccolino**](docs/using.md) | web panel, sharing, the program on the computer, network drive |
 | [**Administration**](docs/administration.md) | accounts, appearance, settings of the server, notes on versions |
 | [**Command line**](docs/command-line.md) | for scripts and computers without a desktop |
+| [**What is new**](CHANGELOG.md) | changes in each version |
 | [**How it works**](docs/technical.md) | design, guarantees, building from source |
 
 The panel and the program speak 16 languages, chosen by the settings of the system: English, 简体中文, Čeština, Nederlands, Français, Deutsch,

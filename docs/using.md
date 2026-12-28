@@ -88,7 +88,8 @@ Broccolino again, and a window with the same content appears.
 
 **The language** follows the system. It can be changed in the configuration window, to any of the languages of the panel.
 
-**Updates.** The program looks for a new version a minute after its start and every six hours, and tells about it. “Update to version …” in the
+**Updates.** The program takes the version that its server has. It asks the server a minute after its start and every hour, and tells when there is something to
+install. Administrators are also told about a new version of the server. “Update to version …” in the
 menu of the icon, and “Check for updates” in the configuration window, open the window of the update. After a click on “Update” the
 program downloads the installer from GitHub to a temporary folder, checks it, installs it, starts again and removes what it downloaded.
 Linux asks for the password of the administrator. “Skip this version” ends the reminders until the next one. A copy unpacked from an

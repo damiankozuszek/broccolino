@@ -2,6 +2,7 @@
 //! variable BROCCOLINO_PICTURES set to a folder, their pictures are saved there.
 use super::service::{Mood, Row};
 use super::*;
+use crate::client::update::{check, Host, News};
 use crate::client::{init, login, Client, Config};
 use crate::i18n::Lang;
 use crate::server::{Keep, Server};
@@ -362,6 +363,7 @@ fn another_look() {
     let branded = || service::summary().1.starts_with("Blue Lake: ") && service::picture(32, None)[32 * 4 * 8 + 10 * 4..][..4] == [47, 111, 222, 255];
     assert!(branded());
     assert_eq!(look::avatar(&a.avatar).side, 128);
+    assert_eq!(Host::ask(&root).unwrap(), Host { version: crate::VERSION.into(), admin: true });
     // After the next start it looks the same before the server answers.
     look::wear("", None, None);
     assert!(!branded());
@@ -401,14 +403,15 @@ fn releases() -> std::net::SocketAddr {
         for mut s in l.incoming().flatten() {
             std::thread::spawn(move || {
                 let head = crate::net::read_head(&mut s).unwrap();
-                if !head.starts_with("GET /latest ") {
+                let version = head.strip_prefix("GET /tags/v").and_then(|h| h.split(' ').next()).unwrap_or("99.1.0").to_string();
+                if head.starts_with("GET /file ") {
                     write!(s, "HTTP/1.0 200 OK\r\nContent-Length: 10000000\r\n\r\n").unwrap();
                     s.write_all(&[0; 4_200_000]).unwrap();
                     return std::thread::sleep(Duration::from_secs(5));
                 }
-                let names = ["Broccolino-client-99.1.0.exe", "Broccolino-client-99.1.0.dmg", "broccolino-client_99.1.0_amd64.deb", "broccolino-client_99.1.0_arm64.deb"];
-                let files: Vec<Value> = names.iter().map(|n| json!({ "name": n, "size": 10_000_000, "digest": "sha256:00", "browser_download_url": format!("http://{at}/file") })).collect();
-                write!(s, "HTTP/1.0 200 OK\r\n\r\n{}", json!({ "tag_name": "v99.1.0", "assets": files })).unwrap();
+                let names = ["Broccolino-client-V.exe", "Broccolino-client-V.dmg", "broccolino-client_V_amd64.deb", "broccolino-client_V_arm64.deb"];
+                let files: Vec<Value> = names.iter().map(|n| json!({ "name": n.replace('V', &version), "size": 10_000_000, "digest": "sha256:00", "browser_download_url": format!("http://{at}/file") })).collect();
+                write!(s, "HTTP/1.0 200 OK\r\n\r\n{}", json!({ "tag_name": format!("v{version}"), "assets": files })).unwrap();
             });
         }
     });
@@ -434,6 +437,28 @@ fn updating() {
         s.wait(&fill("Downloading: {} of {}", &[&crate::util::size(4_200_000), &crate::util::size(10_000_000)]));
         assert!(s.h.state().stays());
         s.picture("update-progress");
+
+        // The server goes first, and the program takes the version of the server.
+        let on = |version: &str, admin| Some(Host { version: version.into(), admin });
+        let (same, old) = (on(crate::VERSION, true), on("", true));
+        for h in [&same, &old] {
+            assert_eq!(check(h.as_ref()).unwrap(), Some(News::Server("99.1.0".into())));
+        }
+        assert!(matches!(check(on("98.0.0", false).as_ref()).unwrap(), Some(News::Program(r)) if r.version == "98.0.0"));
+        assert_eq!(check(on("99.1.0", false).as_ref()).unwrap().map(|n| matches!(n, News::Program(_))), Some(true));
+        let with = |host| {
+            let mut u = Update::new();
+            u.host = host;
+            Shown_::new(u)
+        };
+        let mut s = with(|| Ok(Some(Host { version: crate::VERSION.into(), admin: true })));
+        s.wait(&fill("Version {} of the server is available.", &["99.1.0"]));
+        assert!(s.h.query_by_label(&tr("Update")).is_none() && s.h.query_by_label(&tr("What is new")).is_some());
+        assert!(matches!(update::offered(), Some(News::Server(_))));
+        s.picture("update-server");
+        let mut s = with(|| Ok(Some(Host { version: crate::VERSION.into(), admin: false })));
+        s.wait(&fill("This is version {}. A newer one will be offered when the server has it.", &[crate::VERSION]));
+        assert!(update::offered().is_none());
     });
 }
 

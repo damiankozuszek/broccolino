@@ -105,7 +105,7 @@ pub enum Req {
     Fetch { chunks: Vec<Hash>, left: u64 },
     /// Everything up to this number is safely in the copy.
     Copied(u64),
-    /// The name, the colours and the icon of this installation.
+    /// The name, the colours and the icon of this installation, and the version of the server.
     Look,
     /// A picture named in `Look` or `Me`, as PNG.
     Picture(String),
@@ -160,7 +160,8 @@ pub enum Resp {
     Window { code: String, path: String, port: u16, address: Option<String> },
     Mirror(MirrorPart),
     /// `colors`: the main one and that of the background. `icon`: the name of a picture. Empty ones mean the ordinary look.
-    Look { name: String, colors: Option<([u8; 3], [u8; 3])>, icon: Option<String> },
+    /// `admin`: whether the user of this device is an administrator.
+    Look { name: String, colors: Option<([u8; 3], [u8; 3])>, icon: Option<String>, version: String, admin: bool },
     Picture(Vec<u8>),
 }
 
