@@ -57,7 +57,9 @@ impl Client {
     /// Keeps synchronizing. `report` gets the result of every cycle; false ends the work.
     pub fn watch(&mut self, mut report: impl FnMut(Result<Stats>, &[&str]) -> bool) -> Result<()> {
         let (tx, rx) = channel();
-        let (root, ltx) = (self.root.clone(), tx.clone());
+        // macOS reports real paths, e.g. in /private/var for a folder opened as /var, so we watch the real one.
+        let real = if cfg!(windows) { self.root.clone() } else { std::fs::canonicalize(&self.root)? };
+        let (root, ltx) = (real.clone(), tx.clone());
         let mut w = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
             let Ok(e) = e else {
                 let _ = ltx.send(Event::Rescan);
@@ -85,7 +87,7 @@ impl Client {
                 let _ = ltx.send(Event::Local(parts.join("/")));
             }
         })?;
-        w.watch(&self.root, RecursiveMode::Recursive)?;
+        w.watch(&real, RecursiveMode::Recursive)?;
         let cfg = self.cfg.clone();
         std::thread::spawn(move || listen(cfg, tx));
 
