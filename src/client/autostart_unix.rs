@@ -86,9 +86,11 @@ pub fn ask(order: &Order) -> Result<bool> {
         Order::Stop => serde_json::json!(["stop"]),
         Order::Window(verb, file) => serde_json::json!(["window", VERBS[*verb], file]),
     };
-    writeln!(s, "{line}")?;
+    // Before the order, because macOS refuses it when the other side has already answered and closed.
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
-    s.read_to_end(&mut Vec::new())?;
+    writeln!(s, "{line}")?;
+    // The order has been passed, so a slow answer is not a reason to carry it out here as well.
+    let _ = s.read_to_end(&mut Vec::new());
     Ok(true)
 }
 
