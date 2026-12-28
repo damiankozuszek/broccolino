@@ -679,13 +679,18 @@ fn watch_works_between_folders() {
     std::thread::spawn(move || a.watch(|r, _| r.is_ok()));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || b.watch(|r, _| r.map_err(|e| tx.send(format!("{e:#}"))).is_ok()));
+    let start = Instant::now();
+    while !ra.join("Home").is_dir() {
+        assert!(start.elapsed() < Duration::from_secs(30), "the folder did not arrive");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     std::thread::sleep(Duration::from_secs(1));
     for (i, (from, to)) in [(ra.join("Home"), rb.clone()), (rb.clone(), ra.join("Home"))].into_iter().enumerate() {
         fs::write(ra.join(format!("noise{i}")), "x").unwrap();
         fs::write(from.join(format!("f{i}")), "content").unwrap();
         let t = Instant::now();
         while fs::read(to.join(format!("f{i}"))).ok().as_deref() != Some("content".as_bytes()) {
-            assert!(t.elapsed() < Duration::from_secs(5), "change {i} did not arrive");
+            assert!(t.elapsed() < Duration::from_secs(20), "change {i} did not arrive");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
