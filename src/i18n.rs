@@ -10,7 +10,23 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::LazyLock;
 
-const FILES: &[(&str, &str)] = &[("pl", include_str!("lang/pl.json"))];
+const FILES: &[(&str, &str)] = &[
+    ("cs", include_str!("lang/cs.json")),
+    ("de", include_str!("lang/de.json")),
+    ("es", include_str!("lang/es.json")),
+    ("fr", include_str!("lang/fr.json")),
+    ("it", include_str!("lang/it.json")),
+    ("nl", include_str!("lang/nl.json")),
+    ("pl", include_str!("lang/pl.json")),
+    ("pt", include_str!("lang/pt.json")),
+    ("ro", include_str!("lang/ro.json")),
+    ("sk", include_str!("lang/sk.json")),
+    ("sv", include_str!("lang/sv.json")),
+    ("tr", include_str!("lang/tr.json")),
+    ("uk", include_str!("lang/uk.json")),
+    ("ja", include_str!("lang/ja.json")),
+    ("zh", include_str!("lang/zh.json")),
+];
 
 #[derive(Deserialize)]
 struct Catalog {
@@ -122,14 +138,27 @@ impl Lang {
         e.chain().map(|e| self.tr(&e.to_string())).collect::<Vec<_>>().join(": ")
     }
 
-    /// The form for a number: `"{} file|{} files"`.
+    /// The sign before the fraction of a number.
+    pub fn comma(self) -> &'static str {
+        if matches!(self.code(), "en" | "zh" | "ja") { "." } else { "," }
+    }
+
+    /// The form for a number: `"{} file|{} files"`. Languages with three forms have them in the order of `Intl.PluralRules`
+    /// in the browser: one, few, the rest.
     pub fn count(self, text: &str, n: u64) -> String {
         let own = self.table().and_then(|t| t.exact(text)).unwrap_or(text);
         let forms: Vec<&str> = own.split('|').collect();
-        let i = match (n, n % 10, n % 100) {
-            (1, ..) => 0,
-            (_, 2..=4, h) if !(12..=14).contains(&h) => 1,
-            _ => 2,
+        let (ten, hundred) = (n % 10, n % 100);
+        let few = (2..=4).contains(&ten) && !(12..=14).contains(&hundred);
+        let i = match self.code() {
+            "fr" | "pt" if n == 0 => 0,
+            "uk" if ten == 1 && hundred != 11 => 0,
+            "pl" if n != 1 && few => 1,
+            "uk" if few => 1,
+            "cs" | "sk" if (2..=4).contains(&n) => 1,
+            "ro" if n == 0 || (n != 1 && (1..20).contains(&hundred)) => 1,
+            _ if n == 1 => 0,
+            _ => usize::MAX,
         };
         forms[i.min(forms.len() - 1)].replacen("{}", &n.to_string(), 1)
     }
@@ -244,7 +273,7 @@ mod tests {
 
     #[test]
     fn finds_the_language() {
-        assert_eq!(Lang::from_header("de-DE,de;q=0.9,pl;q=0.8,en;q=0.7"), pl());
+        assert_eq!(Lang::from_header("eo-XX,eo;q=0.9,pl;q=0.8,en;q=0.7"), pl());
         assert_eq!(Lang::from_header("en-US,en;q=0.9,pl;q=0.8"), Lang::ENGLISH);
         assert_eq!(Lang::from_header("pl;q=0, xx"), Lang::ENGLISH);
         assert_eq!(Lang::from_header(""), Lang::ENGLISH);
@@ -269,6 +298,12 @@ mod tests {
         let n = |n| pl().count("{} file|{} files", n);
         assert_eq!([n(1), n(3), n(12), n(22), n(25)], ["1 plik", "3 pliki", "12 plików", "22 pliki", "25 plików"]);
         assert_eq!(Lang::ENGLISH.count("{} file|{} files", 2), "2 files");
+        let all = |code: &str| [0, 1, 2, 21, 25, 101].map(|n| Lang::from_code(code).unwrap().count("{} day|{} days", n)).join(", ");
+        assert_eq!(all("fr"), "0 jour, 1 jour, 2 jours, 21 jours, 25 jours, 101 jours");
+        assert_eq!(all("cs"), "0 dní, 1 den, 2 dny, 21 dní, 25 dní, 101 dní");
+        assert_eq!(all("uk"), "0 днів, 1 день, 2 дні, 21 день, 25 днів, 101 день");
+        assert_eq!(all("ro"), "0 zile, 1 zi, 2 zile, 21 de zile, 25 de zile, 101 zile");
+        assert_eq!(all("ja"), "0 日, 1 日, 2 日, 21 日, 25 日, 101 日");
     }
 
     /// Literals right after one of `calls`, with `{name}` replaced by `{}`.

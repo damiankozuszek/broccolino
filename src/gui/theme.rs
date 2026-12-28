@@ -51,6 +51,7 @@ pub fn apply(ctx: &egui::Context) {
         f.families.insert(family, names);
     }
     ctx.set_fonts(f);
+    ctx.add_font_provider(std::sync::Arc::new(super::sysfont::System));
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|s| {
         s.override_font_id = Some(font(TEXT));

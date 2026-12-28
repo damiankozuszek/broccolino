@@ -25,7 +25,7 @@ administrator account. Keep a copy of it in a safe place: it can recover this ac
 The panel works at `http://SERVER_ADDRESS:7421`. You sign in with your e-mail and password. It shows one tree of folders and
 files: the arrow expands a folder in place, and its name opens it.
 
-- **Language:** chosen from the settings of the browser. The avatar menu changes it, now to English or Polish.
+- **Language:** chosen from the settings of the browser. The avatar menu changes it. There are 16: English, Chinese (simplified), Czech, Dutch, French, German, Italian, Japanese, Polish, Portuguese (Brazil), Romanian, Slovak, Spanish, Swedish, Turkish and Ukrainian.
 - **Selecting** works like in a file manager: a click selects, Ctrl and Shift select more, and a double click opens. On a phone
   a tap opens, holding selects, and dragging without lifting the finger takes in more items. The selected items can be shared,
   downloaded (as a ZIP), cut, copied or moved to the trash together.
@@ -190,7 +190,7 @@ Broccolino again, and a window with the same content appears.
 - **macOS:** Quick Actions in Finder. If they are missing, turn them on in System Settings → General → Login Items & Extensions.
 - **Linux:** Scripts in GNOME Files (Nautilus), and the menu of Nemo and Dolphin.
 
-**The language** follows the system. It can be changed in the configuration window, now to English or Polish.
+**The language** follows the system. It can be changed in the configuration window, to any of the languages of the panel.
 
 “Disconnect” in the configuration and uninstalling leave the downloaded files on the disk and change nothing on the server. To update, install
 the newer version over the old one.

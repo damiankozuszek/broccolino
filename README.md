@@ -40,8 +40,9 @@ Download the installer from the [releases](https://github.com/damiankozuszek/bro
 | Other Linux | `broccolino-linux-x86_64.tar.gz` |
 
 A folder with your files from the server appears on the computer. The right mouse button shares a file or restores its previous
-version. On Windows, files take up space only once you open them. The panel and the programs speak English and Polish,
-following the system.
+version. On Windows, files take up space only once you open them. The panel and the programs speak 16 languages,
+chosen by the settings of the system: English, 简体中文, Čeština, Nederlands, Français, Deutsch, Italiano, 日本語, Polski,
+Português (Brasil), Română, Slovenčina, Español, Svenska, Türkçe and Українська.
 
 <p><img src="docs/img/manual.svg" width="100%" alt="Manual"></p>
 

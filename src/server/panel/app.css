@@ -17,7 +17,10 @@
 * { box-sizing: border-box; }
 html { scrollbar-gutter: stable; }
 [hidden] { display: none !important; }
-body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--ink); font: 15px/1.55 "JetBrains Mono", Consolas, "DejaVu Sans Mono", monospace; font-variant-ligatures: none; }
+/* Fonts for Chinese and Japanese: the same character looks different in the two languages. */
+:root { --asia: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Yu Gothic UI", "Hiragino Sans"; }
+:root:lang(ja) { --asia: "Yu Gothic UI", "Hiragino Sans", "Noto Sans CJK JP", "Microsoft YaHei UI"; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--ink); font: 15px/1.55 "JetBrains Mono", Consolas, "DejaVu Sans Mono", var(--asia), monospace; font-variant-ligatures: none; }
 header, main { width: 100%; max-width: 900px; margin: 0 auto; padding-inline: 24px; }
 header { display: flex; align-items: center; justify-content: space-between; padding-top: 26px; }
 .brand { display: flex; align-items: center; gap: 16px; color: var(--stem); font-size: 1.35rem; font-weight: 700; text-decoration: none; }
@@ -103,6 +106,8 @@ label input, label select { margin-top: 4px; font-weight: 400; }
 .login form { margin-bottom: 8px; }
 .found { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 14px; }
 .found p { margin: 0; }
+/* German nouns need their capital letters. */
+:root:lang(de) :is(button, .button) { text-transform: none; }
 .found button { text-transform: none; display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 0 12px; text-align: left; }
 .found .name { flex: 1; }
 :is(.found, .person) .avatar { width: 34px; height: 34px; padding: 0; }

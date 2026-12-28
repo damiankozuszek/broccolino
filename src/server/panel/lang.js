@@ -9,10 +9,10 @@ const T = (text, ...args) => {
   let n = 0;
   return args.length ? (TEXTS[text] ?? text).replace(/\{(\d*)\}/g, (_, i) => args[i || n++]) : TEXTS[text] ?? text;
 };
-/** The form for a number: `"{} file|{} files"`; Polish has three. */
+/** The form for a number: `"{} file|{} files"`; some languages have one or three: one, few, the rest. */
 const Tn = (text, n) => {
-  const forms = (TEXTS[text] ?? text).split("|"), h = n % 100, few = h % 10 > 1 && h % 10 < 5 && (h < 12 || h > 14);
-  return forms[n === 1 ? 0 : forms.length < 3 || few ? 1 : 2].replace("{}", n.toLocaleString(LOCALE));
+  const forms = (TEXTS[text] ?? text).split("|"), last = forms.length - 1;
+  return forms[Math.min({ one: 0, few: 1 }[new Intl.PluralRules(LANG).select(n)] ?? last, last)].replace("{}", n.toLocaleString(LOCALE));
 };
 /** The choice is kept in a cookie, because the server translates its answers too. */
 function setLang(code) {

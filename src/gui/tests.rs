@@ -147,7 +147,20 @@ impl Shown_ {
         self.h.run_steps(3);
     }
 
+    /// Long texts of some languages must not push the buttons onto each other or out of the window.
+    fn check_buttons(&self, name: &str) {
+        let all: Vec<_> = self.h.query_all_by_role(egui::accesskit::Role::Button).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect();
+        let width = self.h.ctx.content_rect().right() - EDGE;
+        for (i, (text, r)) in all.iter().enumerate() {
+            assert!(r.left() >= EDGE - 1.0 && r.right() <= width + 1.0, "{name}, {}: {text:?} does not fit", Lang::own().code());
+            for (other, o) in &all[..i] {
+                assert!(!r.shrink(1.0).intersects(o.shrink(1.0)), "{name}, {}: {text:?} covers {other:?}", Lang::own().code());
+            }
+        }
+    }
+
     fn picture(&mut self, name: &str) {
+        self.check_buttons(name);
         let Ok(to) = std::env::var("BROCCOLINO_PICTURES") else { return };
         self.fit();
         let (size, scale) = (self.h.ctx.content_rect().size(), 1.5);
@@ -173,11 +186,32 @@ fn in_all_languages(test: impl Fn()) {
     }
 }
 
+/// Gives every language a world of its own. Making one takes longer than the test, so a few are made at a time.
+fn in_all_worlds(test: impl Fn(World)) {
+    let (ready, worlds) = std::sync::mpsc::sync_channel(1);
+    let left = Arc::new(Mutex::new(Lang::all().count()));
+    for _ in 0..4 {
+        let (ready, left) = (ready.clone(), left.clone());
+        std::thread::spawn(move || loop {
+            let more = {
+                let mut n = left.lock().unwrap();
+                let more = *n > 0;
+                *n -= more as usize;
+                more
+            };
+            if !more || ready.send(World::new()).is_err() {
+                return;
+            }
+        });
+    }
+    drop(ready);
+    in_all_languages(|| test(worlds.recv().unwrap()));
+}
+
 #[test]
 fn sharing() {
     use crate::i18n::tr;
-    in_all_languages(|| {
-        let w = World::new();
+    in_all_worlds(|w| {
         let mut s = Shown_::new(Share::new(vec![w.root.join("Photos")]));
         s.wait(&tr("With whom?"));
         s.type_in(0, "eve");
@@ -201,8 +235,7 @@ fn sharing() {
 #[test]
 fn restoring_a_version() {
     use crate::i18n::tr;
-    in_all_languages(|| {
-        let w = World::new();
+    in_all_worlds(|w| {
         let mut s = Shown_::new(Versions::new(w.root.join("notes.txt")));
         s.wait("laptop");
         s.picture("versions");
@@ -219,8 +252,7 @@ fn restoring_a_version() {
 #[test]
 fn pages() {
     use crate::i18n::tr;
-    in_all_languages(|| {
-        let w = World::new();
+    in_all_worlds(|w| {
         let mut s = Shown_::new(Page::new(What::Recent, w.root.clone()));
         s.wait("Work/report.docx");
         s.click("notes.txt");
@@ -257,8 +289,7 @@ fn pages() {
 #[test]
 fn connecting() {
     use crate::i18n::tr;
-    in_all_languages(|| {
-        let w = World::new();
+    in_all_worlds(|w| {
         let mut s = Shown_::new(Setup::new(None));
         s.wait(&tr("Server address"));
         s.picture("setup");

@@ -275,7 +275,7 @@ impl View for Page {
     }
 
     fn size(&self) -> Size {
-        Size { width: 720.0, height: Some(620.0) }
+        Size { width: 760.0, height: Some(620.0) }
     }
 
     fn name(&self) -> String {

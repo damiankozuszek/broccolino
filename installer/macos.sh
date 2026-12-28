@@ -24,7 +24,7 @@ cat > "$app/Info.plist" <<END
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleLocalizations</key><array><string>en</string><string>pl</string></array>
+  <key>CFBundleLocalizations</key><array><string>en</string><string>cs</string><string>de</string><string>es</string><string>fr</string><string>it</string><string>ja</string><string>nl</string><string>pl</string><string>pt-BR</string><string>ro</string><string>sk</string><string>sv</string><string>tr</string><string>uk</string><string>zh-Hans</string></array>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <!-- An icon in the menu bar, without one in the Dock. -->
   <key>LSUIElement</key><true/>

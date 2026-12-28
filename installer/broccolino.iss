@@ -1,4 +1,4 @@
-; The installer of the Windows client. To build it: ISCC /DVersion=1.2.3 /DBin=folder_with_programs installer\broccolino.iss
+﻿; The installer of the Windows client. To build it: ISCC /DVersion=1.2.3 /DBin=folder_with_programs installer\broccolino.iss
 #ifndef Version
   #define Version "0.0.0"
 #endif
@@ -32,13 +32,58 @@ CloseApplications=no
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "cs"; MessagesFile: "compiler:Languages\Czech.isl"
+Name: "de"; MessagesFile: "compiler:Languages\German.isl"
+Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
+Name: "it"; MessagesFile: "compiler:Languages\Italian.isl"
+Name: "nl"; MessagesFile: "compiler:Languages\Dutch.isl"
 Name: "pl"; MessagesFile: "compiler:Languages\Polish.isl"
+Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "sk"; MessagesFile: "compiler:Languages\Slovak.isl"
+Name: "sv"; MessagesFile: "compiler:Languages\Swedish.isl"
+Name: "tr"; MessagesFile: "compiler:Languages\Turkish.isl"
+Name: "uk"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
+; Only newer versions of Inno Setup have it. Romanian has no official translation.
+#ifexist AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl"
+  #define Chinese
+Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#endif
 
 [CustomMessages]
 en.Start=Start Broccolino
+cs.Start=Spustit Broccolino
+de.Start=Broccolino starten
+es.Start=Iniciar Broccolino
+fr.Start=Démarrer Broccolino
+it.Start=Avvia Broccolino
+nl.Start=Broccolino starten
 pl.Start=Uruchom Broccolino
+pt.Start=Iniciar o Broccolino
+sk.Start=Spustiť Broccolino
+sv.Start=Starta Broccolino
+tr.Start=Broccolino’yu başlat
+uk.Start=Запустити Broccolino
+ja.Start=Broccolino を起動
 en.Busy=The running program could not be stopped. Quit it from its icon in the notification area and try again.
+cs.Busy=Běžící program se nepodařilo zastavit. Ukončete ho přes ikonu v oznamovací oblasti a zkuste to znovu.
+de.Busy=Das laufende Programm konnte nicht beendet werden. Beenden Sie es über sein Symbol im Infobereich und versuchen Sie es erneut.
+es.Busy=No se pudo detener el programa en ejecución. Ciérrelo desde su icono en el área de notificación e inténtelo de nuevo.
+fr.Busy=Impossible d’arrêter le programme en cours. Quittez-le depuis son icône dans la zone de notification, puis réessayez.
+it.Busy=Impossibile arrestare il programma in esecuzione. Chiuderlo dalla sua icona nell’area di notifica e riprovare.
+nl.Busy=Het actieve programma kon niet worden gestopt. Sluit het af via het pictogram in het systeemvak en probeer het opnieuw.
 pl.Busy=Nie udało się zatrzymać działającego programu. Zakończ go z ikony przy zegarze i spróbuj ponownie.
+pt.Busy=Não foi possível parar o programa em execução. Encerre-o pelo ícone na área de notificação e tente novamente.
+sk.Busy=Bežiaci program sa nepodarilo zastaviť. Ukončite ho cez ikonu v oblasti oznámení a skúste to znova.
+sv.Busy=Programmet som körs kunde inte stoppas. Avsluta det via ikonen i meddelandefältet och försök igen.
+tr.Busy=Çalışan program durdurulamadı. Bildirim alanındaki simgesinden çıkın ve yeniden deneyin.
+uk.Busy=Не вдалося зупинити запущену програму. Завершіть її через піктограму в області сповіщень і спробуйте знову.
+ja.Busy=実行中のプログラムを停止できませんでした。通知領域のアイコンから終了して、もう一度お試しください。
+#ifdef Chinese
+zh.Start=启动 Broccolino
+zh.Busy=无法停止正在运行的程序。请通过通知区域中的图标退出，然后重试。
+#endif
 
 [Files]
 Source: "{#Bin}\broc-tray.exe"; DestDir: "{app}"; Flags: ignoreversion

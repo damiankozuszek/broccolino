@@ -7,6 +7,7 @@ mod raster;
 pub mod service;
 mod setup;
 mod share;
+mod sysfont;
 pub mod theme;
 #[cfg(not(windows))]
 #[path = "tray_unix.rs"]
@@ -202,7 +203,7 @@ impl App {
         let inner = LogicalSize::new(size.width, size.height.unwrap_or(400.0));
         let mut a = Window::default_attributes().with_title(&title).with_inner_size(inner).with_visible(false).with_resizable(size.height.is_some()).with_theme(Some(winit::window::Theme::Dark));
         if size.height.is_some() {
-            a = a.with_min_inner_size(LogicalSize::new(size.width.min(640.0), 400.0));
+            a = a.with_min_inner_size(LogicalSize::new(size.width, 400.0));
         }
         a = dress(a);
         let window = Arc::new(l.create_window(a)?);

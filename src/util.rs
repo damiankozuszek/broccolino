@@ -286,7 +286,7 @@ pub fn size(b: u64) -> String {
         (v, unit) = (v / 1e3, u);
     }
     let s = if v < 9.95 { format!("{v:.1}") } else { format!("{v:.0}") };
-    format!("{} {unit}", s.trim_end_matches(".0").replace('.', ","))
+    format!("{} {unit}", s.trim_end_matches(".0").replace('.', crate::i18n::Lang::own().comma()))
 }
 
 /// The name of this computer, without the domain.
