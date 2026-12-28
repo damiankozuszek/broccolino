@@ -7,8 +7,10 @@ pub mod face;
 #[cfg(feature = "desktop")]
 pub mod gui;
 pub mod i18n;
+pub mod look;
 pub mod meta;
 pub mod net;
+pub mod palette;
 pub mod proto;
 pub mod server;
 pub mod state;

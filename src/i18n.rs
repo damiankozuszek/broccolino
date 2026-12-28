@@ -250,7 +250,7 @@ fn fit<'a>(pieces: &[String], text: &'a str) -> Option<Vec<&'a str>> {
 }
 
 /// Puts the values into `{}` in order, or into `{0}`, `{1}` where the language needs another one.
-fn put(text: &str, values: &[String]) -> String {
+pub(crate) fn put(text: &str, values: &[String]) -> String {
     let (mut out, mut left, mut next) = (String::new(), text, 0);
     while let Some((before, rest)) = left.split_once('{') {
         out.push_str(before);

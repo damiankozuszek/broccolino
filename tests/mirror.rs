@@ -129,6 +129,9 @@ fn same_databases(a: &Path, b: &Path) {
         let q = format!("SELECT * FROM {t} ORDER BY 1, 2");
         assert!(rows(&a.join("accounts.db"), &q) == rows(&b.join("accounts.db"), &q), "{t}");
     }
+    for q in ["SELECT * FROM pictures", "SELECT * FROM settings"] {
+        assert!(rows(&a.join("look.db"), q) == rows(&b.join("look.db"), q), "{q}");
+    }
     assert_eq!(fs::read_dir(b.join("spaces")).map_or(0, |d| d.count()), names.len() - 1);
 }
 
@@ -166,6 +169,8 @@ fn copy_follows_every_change() {
     same_databases(&srv, &copy);
     fs::remove_file(ra.join("small")).unwrap();
     a.sync().unwrap();
+    assert_eq!(s.web.post("/api/avatar", json!({ "seed": "00112233445566778899aabb" })).0, 200);
+    assert_eq!(s.web.post("/api/admin/brand", json!({ "name": "Blue", "main": "#2f6fde", "tint": "#808080" })).0, 200);
     s.web.post("/api/empty_trash", json!({ "path": "" }));
     s.copied();
     same_databases(&srv, &copy);

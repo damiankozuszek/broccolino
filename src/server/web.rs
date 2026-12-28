@@ -2,7 +2,9 @@
 //! separate port.
 use super::*;
 use crate::accounts::{self, Mail, User};
-use crate::i18n::Lang;
+use crate::i18n::{self, Lang};
+use crate::look::{self, Brand, PLACES};
+use crate::palette;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tiny_http::{Header, Method, Request, Response};
@@ -173,6 +175,12 @@ pub(super) fn drain(rq: &mut Request) {
     let _ = std::io::copy(&mut rq.as_reader().take(64 << 20), &mut std::io::sink());
 }
 
+fn respond(rq: Request, kind: &str, body: &[u8]) -> std::io::Result<()> {
+    let mut h = common();
+    h.push(header("Content-Type", kind));
+    rq.respond(Response::new(200.into(), h, body, Some(body.len()), None).with_chunked_threshold(usize::MAX))
+}
+
 fn send(sh: &Shared, rq: Request, f: files::File) -> std::io::Result<()> {
     // By default large answers go without a size: without a progress bar and without detecting a break.
     let r = Response::new(200.into(), f.head, f.body, usize::try_from(f.size).ok(), None);
@@ -252,15 +260,21 @@ impl Panel {
             return self.dav_options(rq);
         }
         if (path, rq.method()) == ("/lang.js", &Method::Get) {
-            let body = (lang(&rq).script() + include_str!("panel/lang.js")).into_bytes();
+            let body = (lang(&rq).script() + &self.brand_script() + include_str!("panel/lang.js")).into_bytes();
             let mut h = common();
             h.push(header("Content-Type", "text/javascript; charset=utf-8"));
             return rq.respond(Response::new(200.into(), h, &body[..], Some(body.len()), None).with_chunked_threshold(usize::MAX));
         }
+        if (path, rq.method()) == ("/", &Method::Get) {
+            return self.page(rq);
+        }
+        if let (Some(name), Method::Get) = (path.strip_prefix("/pic/"), rq.method()) {
+            return self.picture(rq, name);
+        }
         let asset: Option<(&str, &[u8])> = match path {
-            "/" => Some(("text/html; charset=utf-8", include_bytes!("panel/index.html"))),
             "/app.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/app.js"))),
             "/broccoli.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/broccoli.js"))),
+            "/look.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/look.js"))),
             "/share.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/share.js"))),
             "/search.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/search.js"))),
             "/move.js" => Some(("text/javascript; charset=utf-8", include_bytes!("panel/move.js"))),
@@ -314,9 +328,13 @@ impl Panel {
                 h.push(header("Location", &format!("/s/{token}")));
                 return rq.respond(Response::new(303.into(), h, &b""[..], Some(0), None));
             }
-            h.push(header("Content-Type", "text/html; charset=utf-8"));
-            let body: &[u8] = include_bytes!("panel/index.html");
-            return rq.respond(Response::new(200.into(), h, body, Some(body.len()), None).with_chunked_threshold(usize::MAX));
+            return self.page(rq);
+        }
+        if (path, rq.method()) == ("/brand.css", &Method::Get) {
+            // With colours in the address it shows how they would look, before they are saved.
+            let given = args.get("main").and_then(|c| palette::parse(c)).zip(args.get("tint").and_then(|c| palette::parse(c)));
+            let colors = given.or_else(|| self.sh.look.brand().ok()?.colors()).filter(|_| !args.contains_key("none"));
+            return respond(rq, "text/css; charset=utf-8", colors.map_or(String::new(), |c| palette::css(c.0, c.1)).as_bytes());
         }
         let mut extra = common();
         let token = args.get("link").map_or("", String::as_str);
@@ -370,6 +388,40 @@ impl Panel {
         extra.push(header("Content-Type", "application/json; charset=utf-8"));
         let body = body.to_string().into_bytes();
         rq.respond(Response::new(code.into(), extra, &body[..], Some(body.len()), None))
+    }
+
+    /// The page of the panel with the name and the icon of this installation.
+    fn page(&self, rq: Request) -> std::io::Result<()> {
+        let (brand, pictures) = (self.sh.look.brand().unwrap_or_default(), self.sh.look.pictures().unwrap_or_default());
+        let name = brand.title().replace('&', "&amp;").replace('<', "&lt;");
+        let mut html = include_str!("panel/index.html").replacen("<title>Broccolino<", &format!("<title>{name}<"), 1);
+        let [logo, _, icon] = pictures;
+        if let Some(i) = icon.or(logo) {
+            html = html.replacen("/icon.svg", &format!("/pic/{i}"), 1);
+        }
+        respond(rq, "text/html; charset=utf-8", html.as_bytes())
+    }
+
+    /// What the scripts of the panel have to know about the look of this installation.
+    fn brand_script(&self) -> String {
+        let b = self.sh.look.brand().unwrap_or_default();
+        let [logo, logo_dark, icon] = self.sh.look.pictures().unwrap_or_default();
+        let v = json!({ "name": b.name, "main": b.main, "tint": b.tint, "theme": b.theme, "logo": logo, "logo_dark": logo_dark, "icon": icon });
+        format!("const BRAND = {v};\n")
+    }
+
+    fn picture(&self, rq: Request, name: &str) -> std::io::Result<()> {
+        let found = self.sh.look.find(name).ok().flatten().filter(|p| p.1 || self.user(&rq).is_ok_and(|u| u.is_some()));
+        let Some((data, _)) = found else { return rq.respond(Response::empty(404)) };
+        let mut h = common();
+        h.retain(|x| !x.field.equiv("Cache-Control"));
+        h.extend([header("Cache-Control", "private, max-age=31536000, immutable"), header("Content-Type", "image/png")]);
+        rq.respond(Response::new(200.into(), h, &data[..], Some(data.len()), None).with_chunked_threshold(usize::MAX))
+    }
+
+    /// A text for an e-mail, with the name of this installation in place of ours.
+    fn named(&self, text: String, values: &[&str]) -> Result<String> {
+        Ok(i18n::put(&text.replace(look::NAME, self.sh.look.brand()?.title()), &values.iter().map(|v| v.to_string()).collect::<Vec<_>>()))
     }
 
     fn token(rq: &Request) -> Option<blake3::Hash> {
@@ -504,9 +556,10 @@ impl Panel {
                     g.retain(|_, t| t.elapsed() < Duration::from_secs(120));
                     if g.insert(u.email.clone(), Instant::now()).is_none() {
                         let (link, lang) = (mail.link(&acc.new_code(u.id, RESET_SECS)?), lang(rq));
+                        let subject = self.named(lang.tr("A new password for Broccolino"), &[])?;
+                        let text = self.named(lang.tr("Hello {},\n\nset a new password for Broccolino by opening this link:\n{}\n\nIt works for an hour and only once. If you did not ask for it, ignore this message; your current password still works.\n"), &[&u.name, &link])?;
                         std::thread::spawn(move || {
-                            let text = lang.fill("Hello {},\n\nset a new password for Broccolino by opening this link:\n{}\n\nIt works for an hour and only once. If you did not ask for it, ignore this message; your current password still works.\n", &[&u.name, &link]);
-                            if let Err(e) = mail.send(&u.email, &lang.tr("A new password for Broccolino"), text) {
+                            if let Err(e) = mail.send(&u.email, &subject, text) {
                                 eprintln!("the link for setting a password could not be sent: {e:#}");
                             }
                         });
@@ -545,7 +598,7 @@ impl Panel {
         let text = |k: &str| body[k].as_str().unwrap_or("");
         let user = self.user(rq)?;
         if path == "/api/state" && !post {
-            let me = user.as_ref().map(|u| json!({ "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner(), "avatar": accounts::avatar(u) }));
+            let me = user.as_ref().map(|u| json!({ "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner(), "avatar": self.sh.look.avatar(u) }));
             return Ok(json!({
                 "setup": self.sh.accounts.owner()?.is_none(),
                 "setup_key": !self.open_setup(rq)?,
@@ -572,7 +625,7 @@ impl Panel {
             return Ok(v);
         }
         let Some(user) = user else { return refuse(401, "sign in") };
-        if self.is_window(rq) && (path.starts_with("/api/admin/") || matches!(path, "/api/password" | "/api/add_dav" | "/api/remove_dav" | "/api/remove_device")) {
+        if self.is_window(rq) && (path.starts_with("/api/admin/") || matches!(path, "/api/password" | "/api/avatar" | "/api/add_dav" | "/api/remove_dav" | "/api/remove_device")) {
             return refuse(403, "this can be changed only after signing in with a browser");
         }
         if let Some(p) = path.strip_prefix("/api/admin/") {
@@ -610,6 +663,16 @@ impl Panel {
                 self.open_session(rq, user.id, None, extra);
                 Ok(json!({}))
             }
+            // A picture, the seed of a drawing, or neither: back to the drawing the account got at the start.
+            (true, "/api/avatar") => {
+                let look = &self.sh.look;
+                match (body["picture"].as_str(), body["seed"].as_str()) {
+                    (Some(p), _) => look::picture(p).and_then(|p| look.set_avatar(user.id, Some(&p))),
+                    (_, Some(s)) => look.set_seed(user.id, s),
+                    _ => look.set_avatar(user.id, None),
+                }.map_err(|e| Refuse(400, format!("{e:#}")))?;
+                Ok(json!({ "avatar": look.avatar(&user) }))
+            }
             (true, "/api/remove_device") => {
                 let list = self.sh.accounts.devices(user.id)?;
                 let Some(d) = list.iter().find(|d| util::to_hex(&d.id) == text("id")) else { return refuse(404, "this device is no longer there") };
@@ -645,7 +708,7 @@ impl Panel {
             (true, "/api/unlink") => self.unlink(&user, body["id"].as_i64().unwrap_or(0)),
             (false, "/api/people") => {
                 let v = self.sh.accounts.find(args.get("q").map_or("", String::as_str), user.id)?;
-                Ok(v.iter().map(|u| json!({ "id": u.id, "name": u.name, "email": accounts::masked(&u.email), "avatar": accounts::avatar(u) })).collect())
+                Ok(v.iter().map(|u| json!({ "id": u.id, "name": u.name, "email": accounts::masked(&u.email), "avatar": self.sh.look.avatar(u) })).collect())
             }
             (true, "/api/unshare") => {
                 // Without `user`: giving up a folder somebody else shared.
@@ -674,8 +737,8 @@ impl Panel {
             let sent = match acc.mail()? {
                 None => Value::Null,
                 Some(m) => {
-                    let what = lang.fill("Hello {},\n\n{} invites you to Broccolino. Set your password by opening this link:\n{}\n\nIt works for 7 days and only once. Sign in with the address {}.\n", &[&u.name, &me.name, &m.link(&code), &u.email]);
-                    match m.send(&u.email, &lang.tr("Your Broccolino account"), what) {
+                    let what = self.named(lang.tr("Hello {},\n\n{} invites you to Broccolino. Set your password by opening this link:\n{}\n\nIt works for 7 days and only once. Sign in with the address {}.\n"), &[&u.name, &me.name, &m.link(&code), &u.email])?;
+                    match m.send(&u.email, &self.named(lang.tr("Your Broccolino account"), &[])?, what) {
                         Ok(()) => json!(true),
                         Err(e) => json!(lang.error(&e)),
                     }
@@ -689,7 +752,7 @@ impl Panel {
                     let used = self.sh.space(&u.space)?.meta.used()?;
                     let seen = acc.devices(u.id)?.iter().map(|d| d.seen).max();
                     Ok(json!({ "id": u.id, "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner(), "quota": u.quota, "blocked": u.blocked,
-                        "avatar": accounts::avatar(u), "used": used, "created": u.created, "active": u.has_password, "seen": seen }))
+                        "avatar": self.sh.look.avatar(u), "used": used, "created": u.created, "active": u.has_password, "seen": seen }))
                 }).collect::<Result<Vec<Value>>>()?;
                 Ok(json!({ "users": users, "me": me.id, "disk": self.sh.store.disk_bytes(), "backup": self.sh.copy_state(lang.code()) }))
             }
@@ -723,6 +786,20 @@ impl Panel {
                 Some(m) => json!({ "host": m.host, "port": m.port, "security": m.security, "user": m.user, "from": m.from, "address": m.address, "has_password": !m.password.is_empty() }),
                 None => Value::Null,
             }),
+            (true, "brand") => {
+                let brand: Brand = serde_json::from_value(body.clone()).map_err(|e| bad(e.into()))?;
+                let mut pictures = Vec::new();
+                for p in PLACES {
+                    match &body[p] {
+                        Value::String(s) => pictures.push((p, Some(look::picture(s).map_err(bad)?))),
+                        // Not mentioned: stays as it is.
+                        Value::Null if body.get(p).is_some() => pictures.push((p, None)),
+                        _ => {}
+                    }
+                }
+                self.sh.look.set_brand(brand, &pictures).map_err(bad)?;
+                Ok(json!({}))
+            }
             (true, "forget_backup") => {
                 self.sh.forget_copy().map_err(|e| Refuse(409, format!("{e:#}")))?;
                 Ok(json!({}))

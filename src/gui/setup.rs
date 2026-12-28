@@ -167,10 +167,10 @@ impl View for Setup {
         let first = !std::mem::replace(&mut self.started, true);
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(96.0), egui::Sense::hover());
-            theme::picture(ui, &crate::broccoli::icon(96), r);
+            theme::picture(ui, &look::icon(96), r);
             ui.add_space(8.0);
             ui.vertical(|ui| {
-                theme::title(ui, "Broccolino");
+                theme::title(ui, &look::name());
                 ui.label(self.intro());
             });
         });

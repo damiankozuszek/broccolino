@@ -105,6 +105,10 @@ pub enum Req {
     Fetch { chunks: Vec<Hash>, left: u64 },
     /// Everything up to this number is safely in the copy.
     Copied(u64),
+    /// The name, the colours and the icon of this installation.
+    Look,
+    /// A picture named in `Look` or `Me`, as PNG.
+    Picture(String),
 }
 
 /// A value from a database.
@@ -155,6 +159,9 @@ pub enum Resp {
     /// the mail settings.
     Window { code: String, path: String, port: u16, address: Option<String> },
     Mirror(MirrorPart),
+    /// `colors`: the main one and that of the background. `icon`: the name of a picture. Empty ones mean the ordinary look.
+    Look { name: String, colors: Option<([u8; 3], [u8; 3])>, icon: Option<String> },
+    Picture(Vec<u8>),
 }
 
 /// Signing a new device in with a password. The password itself never leaves the device: both sides only prove they
@@ -221,6 +228,7 @@ mod tests {
         assert_eq!(req(Req::Commit(vec![Op { path: "p".into(), base: 5, content: Some(content) }])), [4, 1, 1, b'p', 5, 1, 1, 1, 1, 0]);
         assert_eq!((req(Req::EmptyTrash), req(Req::Me), req(Req::Window)), (vec![10], vec![13], vec![14]));
         assert_eq!(req(Req::Common([7; 16]))[..2], [15, 7]);
+        assert_eq!(req(Req::Look), [19]);
         let resp = |r: Resp| postcard::to_stdvec(&r).unwrap()[0];
         assert_eq!([resp(Resp::Rev(1)), resp(Resp::Missing), resp(Resp::Count(1)), resp(Resp::Err("".into()))], RESP);
     }

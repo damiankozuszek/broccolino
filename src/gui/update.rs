@@ -150,7 +150,7 @@ impl View for Update {
         };
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(64.0), egui::Sense::hover());
-            theme::picture(ui, &crate::broccoli::icon(64), r);
+            theme::picture(ui, &look::icon(64), r);
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 theme::title(ui, "Broccolino");
@@ -161,8 +161,8 @@ impl View for Update {
             let (n, all) = (w.bytes.load(Relaxed), r.size().max(1));
             let installing = w.installing.load(Relaxed);
             let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
-            ui.painter().rect_filled(bar, 3.0, theme::LINE);
-            ui.painter().rect_filled(bar.with_max_x(bar.min.x + bar.width() * (n as f32 / all as f32).min(1.0)), 3.0, theme::LEAF);
+            ui.painter().rect_filled(bar, 3.0, theme::line());
+            ui.painter().rect_filled(bar.with_max_x(bar.min.x + bar.width() * (n as f32 / all as f32).min(1.0)), 3.0, theme::leaf());
             theme::small(ui, &if installing { tr("Installing… The program will start again by itself.") } else { fill("Downloading: {} of {}", &[&size(n), &size(all)]) });
             if !installing {
                 close_on_esc(ui);

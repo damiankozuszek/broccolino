@@ -6,7 +6,7 @@ pub struct Notice(pub String);
 
 impl View for Notice {
     fn title(&self) -> String {
-        "Broccolino".into()
+        look::name()
     }
 
     fn size(&self) -> Size {
@@ -16,7 +16,7 @@ impl View for Notice {
     fn ui(&mut self, ui: &mut Ui) {
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(64.0), egui::Sense::hover());
-            theme::picture(ui, &crate::broccoli::icon(64), r);
+            theme::picture(ui, &look::icon(64), r);
             ui.add_space(8.0);
             ui.vertical(|ui| ui.label(&self.0));
         });

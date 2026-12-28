@@ -71,7 +71,14 @@ fn all() -> Vec<&'static Folder> {
 /// Starts synchronizing the folder.
 pub fn add_folder(root: PathBuf) {
     let f: &'static Folder = Box::leak(Box::new(Folder { root, state: Mutex::new(State::Starting), filling: Mutex::new(Box::new(|| 0)) }));
-    FOLDERS.lock().unwrap().push(f);
+    let first = {
+        let mut all = FOLDERS.lock().unwrap();
+        all.push(f);
+        all.len() == 1
+    };
+    if first {
+        look::recall(&f.root);
+    }
     std::thread::spawn(|| f.run());
 }
 
@@ -147,9 +154,12 @@ fn ask_account(now: bool) {
         a.1 = Some(Instant::now());
     }
     std::thread::spawn(|| {
-        if let Ok(a) = Remote::open(&f.root).and_then(|mut r| r.account()) {
+        let Ok(mut r) = Remote::open(&f.root) else { return };
+        if let Ok(a) = r.account() {
+            let avatar = a.avatar.clone();
             ACCOUNT.lock().unwrap().0 = Some(a);
             send(Event::Tray);
+            look::ask(&mut r, &avatar);
         }
     });
 }
@@ -259,7 +269,7 @@ pub(super) fn summary() -> (Option<[u8; 3]>, String) {
         Some((Mood::Bad, _)) => (Some([255, 123, 107]), tr("a problem with synchronization, click here")),
         Some((_, t)) => (starting.then_some([255, 179, 0]), t.clone()),
     };
-    (dot, format!("Broccolino: {text}"))
+    (dot, format!("{}: {text}", look::name()))
 }
 
 pub(super) fn used(a: &Account) -> String {
@@ -428,10 +438,10 @@ pub fn refresh_menus(folders: Vec<PathBuf>) {
     std::thread::spawn(move || crate::client::explorer::register(&folders, &std::env::current_exe()?));
 }
 
-/// The broccoli from the panel as RGBA; a dot in the corner means trouble or a check in progress.
+/// The icon as RGBA; a dot in the corner means trouble or a check in progress.
 pub fn picture(size: usize, dot: Option<[u8; 3]>) -> Vec<u8> {
     const SUB: usize = 4;
-    let mut out = crate::broccoli::icon(size).bgra(size);
+    let mut out = look::icon(size).bgra(size);
     out.chunks_mut(4).for_each(|p| p.swap(0, 2));
     let Some(dot) = dot else { return out };
     for (i, p) in out.chunks_mut(4).enumerate() {
@@ -480,6 +490,7 @@ mod tests {
 
     #[test]
     fn picture_has_shape_and_dot() {
+        let _look = crate::gui::tests::LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
         let at = |p: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&p[(y * 32 + x) * 4..][..4]).unwrap();
         let p = super::picture(32, None);
         // A transparent corner, the shadow of the crown and the light part at the top.

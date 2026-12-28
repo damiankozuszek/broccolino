@@ -84,7 +84,7 @@ unsafe fn update(w: HWND, action: NOTIFY_ICON_MESSAGE) {
     if let Some(n) = next_note() {
         d.uFlags |= NIF_INFO;
         d.dwInfoFlags = NIIF_USER;
-        copy(&mut d.szInfoTitle, "Broccolino");
+        copy(&mut d.szInfoTitle, &super::look::name());
         copy(&mut d.szInfo, &n);
     }
     if Shell_NotifyIconW(action, &d) == 0 && action == NIM_MODIFY {

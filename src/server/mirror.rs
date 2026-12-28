@@ -5,13 +5,15 @@
 //! Databases travel as single rows. The server notes which rows changed in temporary tables; after its restart it sends
 //! the databases whole, which is little compared with the files.
 use super::*;
-use crate::net;
+use crate::{look, net};
 use crate::proto::MirrorPart as Part;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Raise it when the messages change, or the layout of the databases so that an older program could not go on with them.
-const FORMAT: u32 = 1;
+/// Copies with the previous number do not know `look.db` yet and do not get it.
+const FORMAT: u32 = 2;
+const OLDEST: u32 = 1;
 /// In the data directory of the copy: how far it got. Without it the directory belongs to an ordinary server.
 const MARK: &str = "copy.json";
 /// In the data directory of the server: when the copy was last complete.
@@ -49,13 +51,15 @@ pub(super) struct Copying {
     current: bool,
     /// The state of the accounts sent last, and with which number.
     accounts: (u64, u64),
+    /// The same for the look.
+    look: (u64, u64),
 }
 
 impl Copying {
     pub fn load(data: &Path) -> Copying {
         let file = data.join(SEEN);
         let seen = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        Copying { file, seen, online: None, connections: 0, boot: u64::from_le_bytes(util::random()), seq: 0, acked: 0, left: 0, current: false, accounts: (0, 0) }
+        Copying { file, seen, online: None, connections: 0, boot: u64::from_le_bytes(util::random()), seq: 0, acked: 0, left: 0, current: false, accounts: (0, 0), look: (0, 0) }
     }
 
     fn save(&self) {
@@ -109,7 +113,7 @@ fn send_db(c: &mut Conn, data: &Path, db: &str, pinned: rusqlite::Connection) ->
 impl Shared {
     /// Serves the copy until the connection ends.
     pub(super) fn serve_copy(&self, c: &mut Conn, format: u32, id: [u8; 16], at: Option<(u64, u64)>) -> Result<()> {
-        if format != FORMAT {
+        if !(OLDEST..=FORMAT).contains(&format) {
             bail!("the backup server has a different version than the main one; update both");
         }
         let mine = {
@@ -126,7 +130,7 @@ impl Shared {
             (g.acked, g.current, g.left) = (at.filter(|a| a.0 == g.boot).map_or(0, |a| a.1), false, 0);
             g.connections
         };
-        let r = self.mirror_loop(c, mine);
+        let r = self.mirror_loop(c, mine, format);
         let mut g = self.copying.lock().unwrap();
         if g.online == Some(mine) {
             (g.online, g.current) = (None, false);
@@ -135,7 +139,7 @@ impl Shared {
         r
     }
 
-    fn mirror_loop(&self, c: &mut Conn, mine: u64) -> Result<()> {
+    fn mirror_loop(&self, c: &mut Conn, mine: u64, format: u32) -> Result<()> {
         c.set_read_timeout(Duration::from_secs(900))?; // the copy may be writing a lot of data to a slow disk
         let (mut sent, mut saved) = (None::<Instant>, None::<Instant>);
         loop {
@@ -166,6 +170,11 @@ impl Shared {
                     let (n, p) = self.accounts.pin()?;
                     g.accounts = (n, seq);
                     whole.push(("accounts.db".into(), p));
+                }
+                if format >= 2 && (acked < g.look.1 || g.look.1 == 0 || self.look.changes() != g.look.0) {
+                    let (n, p) = self.look.pin()?;
+                    g.look = (n, seq);
+                    whole.push(("look.db".into(), p));
                 }
                 names
             };
@@ -271,7 +280,7 @@ impl Shared {
             eprintln!("WARNING: the backup server has had no complete copy for over a day");
             let r = (|| {
                 let (Some(mail), Some(u)) = (self.accounts.mail()?, self.accounts.owner()?) else { return Ok(()) };
-                mail.send(&u.email, &lang.tr("Broccolino: no connection with the backup server"), lang.tr("The backup server has had no complete copy of the files for over a day. Check whether it is running and connected with the network.\n"))
+                mail.send(&u.email, &lang.tr("Broccolino: no connection with the backup server").replace(look::NAME, self.look.brand()?.title()), lang.tr("The backup server has had no complete copy of the files for over a day. Check whether it is running and connected with the network.\n"))
             })();
             if let Err(e) = r {
                 eprintln!("the message about the backup server could not be sent: {e:#}");
@@ -496,7 +505,7 @@ impl Copy {
 
 fn check_name(db: &str) -> Result<()> {
     let space = db.strip_prefix("spaces/").and_then(|d| d.strip_suffix("/meta.db"));
-    if db != "meta.db" && db != "accounts.db" && !space.is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit())) {
+    if !["meta.db", "accounts.db", "look.db"].contains(&db) && !space.is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit())) {
         bail!("unexpected answer");
     }
     Ok(())

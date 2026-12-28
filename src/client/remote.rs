@@ -101,6 +101,22 @@ impl Remote {
         }
     }
 
+    /// The name, colours and the name of the icon of the installation. Older servers do not know the question.
+    pub fn look(&mut self) -> Result<(String, Option<([u8; 3], [u8; 3])>, Option<String>)> {
+        match self.extra(&Req::Look)? {
+            Resp::Look { name, colors, icon } => Ok((name, colors, icon)),
+            _ => bail!("unexpected answer"),
+        }
+    }
+
+    /// The content of a PNG file.
+    pub fn picture(&mut self, name: &str) -> Result<Vec<u8>> {
+        match self.extra(&Req::Picture(name.into()))? {
+            Resp::Picture(b) => Ok(b),
+            _ => bail!("unexpected answer"),
+        }
+    }
+
     /// The panel address and a one-time code with which a program window enters it without a password.
     pub fn window(&mut self) -> Result<Window> {
         let Resp::Window { code, path, port, address } = self.extra(&Req::Window)? else { bail!("unexpected answer") };

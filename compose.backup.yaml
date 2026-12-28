@@ -1,5 +1,5 @@
 # The backup server: a second computer with an always current copy of the main one. It needs no desktop, and nothing
-# connects to it. How to start it and how to use the copy: docs/manual.md#backup-server
+# connects to it. How to start it and how to use the copy: docs/5-backup.md
 services:
   broccolino:
     image: ghcr.io/damiankozuszek/broccolino:0.5

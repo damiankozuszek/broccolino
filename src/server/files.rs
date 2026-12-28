@@ -212,7 +212,7 @@ impl Panel {
     }
 
     fn person(&self, id: i64) -> Result<Value> {
-        Ok(self.sh.accounts.get(id)?.map_or(json!({}), |u| json!({ "id": id, "name": u.name, "email": accounts::masked(&u.email), "avatar": accounts::avatar(&u) })))
+        Ok(self.sh.accounts.get(id)?.map_or(json!({}), |u| json!({ "id": id, "name": u.name, "email": accounts::masked(&u.email), "avatar": self.sh.look.avatar(&u) })))
     }
 
     fn link_json(&self, l: &Link, me: &User) -> Result<Value> {

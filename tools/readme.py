@@ -59,7 +59,7 @@ FEATURES = [
     ("on every system", "Windows, macOS and Linux:", "the same look everywhere."),
     ("web panel", "Editor, PDF and Office files,", "trash, versions and search."),
     ("sharing", "With people or by a link: with", "a password, expiry and rights."),
-    ("webdav", "A network drive with nothing", "to install, also read-only."),
+    ("your own look", "The name, logo and colours", "of your company or school."),
     ("security", "Encrypted connections, separate", "accounts and device keys."),
 ]
 
@@ -86,7 +86,7 @@ def button(name, title):
 OUT.mkdir(parents=True, exist_ok=True)
 hero()
 features()
-for n, t in [("server", "installing the server"), ("programs", "programs for the computer"), ("manual", "manual"), ("to-do", "to do")]:
+for n, t in [("start", "get started"), ("manual", "documentation"), ("to-do", "to do")]:
     head(n, t)
-for n, t in [("server", "server"), ("programs", "programs"), ("manual", "manual"), ("to-do", "to do")]:
+for n, t in [("start", "get started"), ("download", "download"), ("manual", "documentation"), ("to-do", "to do")]:
     button("b-" + n, t)

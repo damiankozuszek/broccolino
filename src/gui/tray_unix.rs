@@ -100,7 +100,7 @@ pub struct Panel;
 
 impl View for Panel {
     fn title(&self) -> String {
-        "Broccolino".into()
+        look::name()
     }
 
     fn size(&self) -> Size {
@@ -124,8 +124,8 @@ fn draw(ui: &mut Ui, rows: Vec<Row>) {
             Row::Account(a) => {
                 ui.horizontal_top(|ui| {
                     let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(64.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 8.0, theme::CARD);
-                    theme::picture(ui, &crate::broccoli::avatar(&a.avatar), r.shrink(8.0));
+                    ui.painter().rect_filled(r, 8.0, theme::card());
+                    theme::picture(ui, &look::avatar(&a.avatar), r.shrink(8.0));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         theme::title(ui, &a.name);
@@ -136,14 +136,14 @@ fn draw(ui: &mut Ui, rows: Vec<Row>) {
                 if let Some(l) = a.limit {
                     let part = if l == 0 { 1.0 } else { (a.used as f32 / l as f32).min(1.0) };
                     let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 3.0, theme::LINE);
-                    ui.painter().rect_filled(r.with_max_x(r.min.x + r.width() * part), 3.0, if part >= 0.95 { theme::RED } else { theme::LEAF });
+                    ui.painter().rect_filled(r, 3.0, theme::line());
+                    ui.painter().rect_filled(r.with_max_x(r.min.x + r.width() * part), 3.0, if part >= 0.95 { theme::RED } else { theme::leaf() });
                 }
             }
             Row::Status(mood, t) => drop(ui.horizontal_top(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.0, [theme::LEAF, theme::AMBER, theme::RED][mood as usize]);
-                let color = if mood == Mood::Bad { theme::RED } else { theme::SOFT };
+                ui.painter().circle_filled(r.center(), 4.0, [theme::leaf(), theme::AMBER, theme::RED][mood as usize]);
+                let color = if mood == Mood::Bad { theme::RED } else { theme::soft() };
                 ui.add(egui::Label::new(egui::RichText::new(t).font(theme::font(theme::SMALL)).color(color)).wrap());
             })),
             Row::Item(c, t) => {

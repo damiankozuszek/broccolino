@@ -1,5 +1,6 @@
 //! The windows of the desktop program and its icon in the notification area. The same code draws the windows on
 //! Windows, Linux and macOS, so they look alike everywhere.
+mod look;
 mod model;
 mod notice;
 mod pages;
@@ -68,7 +69,7 @@ const MARGIN: i8 = 24;
 /// Draws a view with what is common to all of them. Gives the height the content needs.
 fn frame(view: &mut dyn View, ui: &mut Ui) -> f32 {
     let fits = view.size().height.is_none();
-    let panel = egui::Frame::new().fill(theme::BG).inner_margin(if fits { egui::Margin::ZERO } else { MARGIN.into() });
+    let panel = egui::Frame::new().fill(theme::bg()).inner_margin(if fits { egui::Margin::ZERO } else { MARGIN.into() });
     let used = egui::CentralPanel::default().frame(panel).show(ui, |ui| {
         if !fits {
             view.ui(ui);
@@ -135,6 +136,8 @@ pub(crate) enum Event {
     Access(egui_winit::accesskit_winit::Event),
     /// The state of the synchronization has changed.
     Tray,
+    /// The colours or the icon have changed.
+    Look,
     #[cfg_attr(windows, allow(dead_code))]
     Order(crate::client::autostart::Order),
     Quit,
@@ -273,13 +276,20 @@ fn under_cursor(_: &ActiveEventLoop) -> Option<winit::monitor::MonitorHandle> {
 /// The icon, and the name by which a Linux desktop connects the window with the program.
 fn dress(a: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     #[cfg(windows)]
-    let a = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(a, winit::platform::windows::IconExtWindows::from_resource(1, None).ok());
+    let a = {
+        let own = look::has_icon().then(|| winit::window::Icon::from_rgba(service::picture(64, None), 64, 64).ok());
+        winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(a, own.unwrap_or_else(|| winit::platform::windows::IconExtWindows::from_resource(1, None).ok()))
+    };
     #[cfg(target_os = "linux")]
     let a = {
         let a = winit::platform::wayland::WindowAttributesExtWayland::with_name(a, "broccolino", "broccolino");
         winit::platform::x11::WindowAttributesExtX11::with_name(a, "broccolino", "broccolino")
     };
-    a.with_window_icon(winit::window::Icon::from_rgba(service::picture(32, None), 32, 32).ok())
+    a.with_window_icon(window_icon())
+}
+
+fn window_icon() -> Option<winit::window::Icon> {
+    winit::window::Icon::from_rgba(service::picture(32, None), 32, 32).ok()
 }
 
 impl Shown {
@@ -307,7 +317,7 @@ impl Shown {
         if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
             if self.surface.resize(w, h).is_ok() {
                 if let Ok(mut b) = self.surface.buffer_mut() {
-                    raster::draw(&mut b, size.width as usize, size.height as usize, out.pixels_per_point, theme::BG, &all, &self.textures);
+                    raster::draw(&mut b, size.width as usize, size.height as usize, out.pixels_per_point, theme::bg(), &all, &self.textures);
                     self.window.pre_present_notify();
                     let _ = b.present();
                 }
@@ -371,6 +381,16 @@ impl ApplicationHandler<Event> for App {
                 }
                 // The window with the state of the synchronization is among them.
                 self.windows.iter().for_each(|w| w.window.request_redraw());
+            }
+            Event::Look => {
+                if let Some(i) = &mut self.icon {
+                    i.refresh();
+                }
+                for w in &self.windows {
+                    theme::dress(&w.ctx);
+                    w.window.set_window_icon(window_icon());
+                    w.window.request_redraw();
+                }
             }
             Event::Order(o) => service::obey(o),
             Event::Quit => {

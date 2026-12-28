@@ -1,9 +1,12 @@
 "use strict";
 // A separate file in the page header: the theme is known before anything is drawn, so nothing flashes.
 const lightSystem = matchMedia("(prefers-color-scheme: light)");
-/** The user's choice: `dark`, `light` or `system`, i.e. the same as in the browser. */
+/** The user's choice, or else the administrator's: `dark`, `light` or `system`, i.e. the same as in the browser. */
 function themeChoice() {
-  try { const t = localStorage.getItem("theme"); return t === "light" || t === "system" ? t : "dark"; } catch { return "dark"; }
+  const known = t => ["dark", "light", "system"].includes(t);
+  let own;
+  try { own = localStorage.getItem("theme"); } catch { /* the browser keeps nothing */ }
+  return known(own) ? own : known(BRAND.theme) ? BRAND.theme : "dark";
 }
 function showTheme(t = themeChoice()) {
   document.documentElement.dataset.theme = t === "system" ? lightSystem.matches ? "light" : "dark" : t;

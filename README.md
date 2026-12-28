@@ -1,62 +1,51 @@
 <p align="center"><img src="docs/img/hero.svg" width="100%" alt="Broccolino: your files on your server"></p>
 
 <p align="center">
-<a href="#server"><img src="docs/img/b-server.svg" alt="Server"></a>
-<a href="#programs"><img src="docs/img/b-programs.svg" alt="Programs"></a>
-<a href="docs/manual.md"><img src="docs/img/b-manual.svg" alt="Manual"></a>
+<a href="#get-started"><img src="docs/img/b-start.svg" alt="Get started"></a>
+<a href="https://github.com/damiankozuszek/broccolino/releases/latest"><img src="docs/img/b-download.svg" alt="Download"></a>
+<a href="docs/manual.md"><img src="docs/img/b-manual.svg" alt="Documentation"></a>
 <a href="#to-do"><img src="docs/img/b-to-do.svg" alt="To do"></a>
 </p>
 
-<p align="center"><img src="docs/img/features.svg" width="100%" alt="Speed: a change in a big file sends only the changed piece. Programs for Windows, macOS and Linux with the same look. A web panel with an editor, documents, trash and search. Sharing with people and by links. A WebDAV network drive. Encrypted connections and separate accounts."></p>
+Broccolino keeps the files of a family, a team or a company on **your own server** instead of somebody else's cloud. You open them in the
+browser or in an ordinary folder on the computer, and share them with people or by a link.
+
+<p align="center"><img src="docs/img/files.png" width="49%" alt="Files in the web panel"> <img src="docs/img/own-look.png" width="49%" alt="The same panel with the logo and colours of a company"></p>
+
+<p align="center"><img src="docs/img/features.svg" width="100%" alt="Speed: a change in a big file sends only the changed piece. Programs for Windows, macOS and Linux with the same look. A web panel with an editor, documents, trash and search. Sharing with people and by links. Your own look: the name, logo and colours of your company. Encrypted connections and separate accounts."></p>
 
 > [!TIP]
 > This is an early version. Do not keep the only copy of important files in it yet.
 
-<a id="server"></a>
-<p><img src="docs/img/server.svg" width="100%" alt="Installing the server"></p>
+<a id="get-started"></a>
+<p><img src="docs/img/start.svg" width="100%" alt="Get started"></p>
 
-You need Docker with Compose. Copy [`compose.yaml`](compose.yaml) to an empty directory on the server and run there:
+No experience is needed: every step says what to type, what to click and what you should see.
 
-```bash
-docker compose up -d
-```
+| Step | | |
+|---|---|---|
+| **1** | [**Install the server**](docs/1-server.md) | one file and one command, then your first account |
+| **2** | [Reach it from anywhere](docs/2-internet.md) | a domain and HTTPS; skip it if you only need the files at home |
+| **3** | [**Set it up and add people**](docs/3-setup.md) | mail, users, your own logo and colours |
+| **4** | [**Install the program on computers**](docs/4-computers.md) | Windows, macOS and Linux |
+| **5** | [Add a backup server](docs/5-backup.md) | a second computer with an always current copy |
+| **6** | [Keep it up to date](docs/6-updates.md) | one command on the server, one click on a computer |
 
-Then open `http://SERVER_ADDRESS:7421` in the browser and create the administrator account: an e-mail and a password. To update: `docker compose pull && docker compose up -d`.
+In a hurry, with Docker already there? Copy [`compose.yaml`](compose.yaml) to an empty directory, run `docker compose up -d` and open
+`http://SERVER_ADDRESS:7421`.
 
-A second computer, also one without a desktop, can keep [an always current copy](docs/manual.md#backup-server) of the whole server.
+<a id="documentation"></a>
+<p><img src="docs/img/manual.svg" width="100%" alt="Documentation"></p>
 
-Expose the panel to the internet only [through a proxy with HTTPS](docs/manual.md#access-from-the-internet).
-
-<a id="programs"></a>
-<p><img src="docs/img/programs.svg" width="100%" alt="Programs for the computer"></p>
-
-Download the installer from the [releases](https://github.com/damiankozuszek/broccolino/releases), run it and sign in with your e-mail.
-
-| System | File |
+| | |
 |---|---|
-| Windows 10 and 11 | `Broccolino-client-….exe` |
-| macOS 11 and newer | `Broccolino-client-….dmg` |
-| Debian and Ubuntu | `broccolino-client_…_amd64.deb` |
-| Other Linux | `broccolino-linux-x86_64.tar.gz` |
+| [**Using Broccolino**](docs/using.md) | web panel, sharing, the program on the computer, network drive |
+| [**Administration**](docs/administration.md) | accounts, appearance, settings of the server, notes on versions |
+| [**Command line**](docs/command-line.md) | for scripts and computers without a desktop |
+| [**How it works**](docs/technical.md) | design, guarantees, building from source |
 
-A folder with your files from the server appears on the computer. The right mouse button shares a file or restores its previous
-version. When a new version of the program comes out, one click installs it. On Windows, files take up space only once you open them. The panel and the programs speak 16 languages,
-chosen by the settings of the system: English, 简体中文, Čeština, Nederlands, Français, Deutsch, Italiano, 日本語, Polski,
-Português (Brasil), Română, Slovenčina, Español, Svenska, Türkçe and Українська.
-
-<p><img src="docs/img/manual.svg" width="100%" alt="Manual"></p>
-
-| Topic | |
-|---|---|
-| [Web panel](docs/manual.md#web-panel) | files, moving, editor, PDF and Office, search |
-| [Backup server](docs/manual.md#backup-server) | an always current copy, and what to do after a failure |
-| [Accounts](docs/manual.md#accounts) | users, space limits, passwords |
-| [Sharing](docs/manual.md#sharing) | with people and by public links |
-| [Desktop program](docs/manual.md#desktop-program) | Windows, macOS and Linux |
-| [Network drive](docs/manual.md#network-drive-webdav) | WebDAV without installing the program |
-| [Command line](docs/manual.md#command-line) | for scripts and servers |
-| [Versions and trash](docs/manual.md#versions-and-trash) | getting files back |
-| [How it works](docs/manual.md#how-it-works) | design and guarantees |
+The panel and the program speak 16 languages, chosen by the settings of the system: English, 简体中文, Čeština, Nederlands, Français, Deutsch,
+Italiano, 日本語, Polski, Português (Brasil), Română, Slovenčina, Español, Svenska, Türkçe and Українська.
 
 <a id="to-do"></a>
 <p><img src="docs/img/to-do.svg" width="100%" alt="To do"></p>

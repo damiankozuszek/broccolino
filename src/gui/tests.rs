@@ -167,7 +167,7 @@ impl Shown_ {
         let (w, h) = ((size.x * scale) as usize, (size.y * scale) as usize);
         let all = self.h.ctx.tessellate(self.h.output().shapes.clone(), scale);
         let mut px = vec![0u32; w * h];
-        raster::draw(&mut px, w, h, scale, theme::BG, &all, &self.paint.0.lock().unwrap());
+        raster::draw(&mut px, w, h, scale, theme::bg(), &all, &self.paint.0.lock().unwrap());
         let cut = (EDGE * scale) as usize;
         let file = std::fs::File::create(PathBuf::from(to).join(format!("{name}-{}.png", Lang::own().code()))).unwrap();
         let mut e = png::Encoder::new(file, (w - 2 * cut) as u32, (h - 2 * cut) as u32);
@@ -313,6 +313,84 @@ fn connecting() {
         s.wait(&tr("Close"));
         s.picture("notice");
     });
+}
+
+/// A PNG file 128 × 128, with a sign when `sign`, otherwise like a photograph.
+fn drawing(sign: bool) -> Vec<u8> {
+    let px: Vec<u8> = (0..128 * 128).flat_map(|i| {
+        let (x, y) = ((i % 128) as f32 - 63.5, (i / 128) as f32 - 63.5);
+        if sign {
+            [47, 111, 222, if x.hypot(y) < 62.0 && (x + y).abs() > 14.0 { 255 } else { 0 }]
+        } else {
+            [(120.0 + y) as u8, 90, (120.0 - x) as u8, 255]
+        }
+    }).collect();
+    let mut file = Vec::new();
+    let mut e = png::Encoder::new(&mut file, 128, 128);
+    e.set_color(png::ColorType::Rgba);
+    e.write_header().unwrap().write_image_data(&px).unwrap();
+    file
+}
+
+/// The program takes the colours, the name and the icon of a company from the server, and the photograph of the user.
+#[test]
+fn another_look() {
+    use crate::i18n::tr;
+    let _turn = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+    Lang::ENGLISH.make_own();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("server");
+    let s = Server::bind(&data, "127.0.0.1:0", Keep::default()).unwrap();
+    let (server, key, web) = (s.addr().to_string(), s.key(), s.web("127.0.0.1:0").unwrap());
+    std::thread::spawn(move || s.run());
+    let (_, ada) = ask(web, "", "/api/setup", json!({ "key": to_hex(&key), "email": "ada@example.com", "name": "Ada", "password": PASS }));
+    let root = dir.path().join("files");
+    std::fs::create_dir_all(&root).unwrap();
+    init(&root, &Config { server: server.clone(), remote: "/".into(), device: "a".into(), key: login(&server, "ada@example.com", PASS, "a").unwrap() }).unwrap();
+    let mut r = crate::client::remote::Remote::open(&root).unwrap();
+    let base = |b: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b);
+
+    let first = r.account().unwrap().avatar;
+    look::ask(&mut r, &first);
+    assert!(service::summary().1.starts_with("Broccolino: ") && !root.join(".broccolino/look.bin").exists());
+    assert_eq!(*look::avatar(&first), crate::broccoli::avatar(&first));
+
+    ask(web, &ada, "/api/avatar", json!({ "picture": base(&drawing(false)) }));
+    ask(web, &ada, "/api/admin/brand", json!({ "name": "Blue Lake", "main": "#2f6fde", "tint": "#5b6b84", "icon": base(&drawing(true)) }));
+    let a = r.account().unwrap();
+    look::ask(&mut r, &a.avatar);
+    let branded = || service::summary().1.starts_with("Blue Lake: ") && service::picture(32, None)[32 * 4 * 8 + 10 * 4..][..4] == [47, 111, 222, 255];
+    assert!(branded());
+    assert_eq!(look::avatar(&a.avatar).side, 128);
+    // After the next start it looks the same before the server answers.
+    look::wear("", None, None);
+    assert!(!branded());
+    look::recall(&root);
+    assert!(branded());
+
+    #[cfg(windows)]
+    {
+        let item = |t: &str| Row::Item(service::Command::Quit, t.into());
+        let (w, px) = traymenu::sketch(vec![Row::Account(a), Row::Status(Mood::Fine, "Everything is up to date".into()), Row::Line, item("Recent changes"), item("Shares"), item("Trash"), Row::Line, item("Configuration")], 4);
+        // The photograph, on its place.
+        assert_eq!(px[40 * w + 50] & 0xff00, 90 << 8);
+        if let Ok(to) = std::env::var("BROCCOLINO_PICTURES") {
+            let mut e = png::Encoder::new(std::fs::File::create(PathBuf::from(to).join("look-menu-en.png")).unwrap(), w as u32, (px.len() / w) as u32);
+            e.set_color(png::ColorType::Rgb);
+            let rgb: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+            e.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+    }
+    let mut s = Shown_::new(Setup::new(None));
+    s.wait(&tr("Server address"));
+    s.picture("look-setup");
+    let mut s = Shown_::new(Notice("Everything is ready.".into()));
+    s.wait(&tr("Close"));
+    s.picture("look-notice");
+
+    ask(web, &ada, "/api/admin/brand", json!({ "logo": null, "logo_dark": null, "icon": null }));
+    look::ask(&mut r, &first);
+    assert!(service::summary().1.starts_with("Broccolino: ") && service::picture(32, None)[3] == 0);
 }
 
 /// A page that pretends to be the list of versions; the installer comes slowly.

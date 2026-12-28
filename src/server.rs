@@ -9,6 +9,7 @@ mod zip;
 
 use crate::accounts::{self, Accounts, User};
 use crate::accounts::Member;
+use crate::look::Look;
 use crate::meta::{Collected, Committed, Meta, Mount, Total};
 use crate::net::{read_head, Accepted, Conn, Frame, TUNNEL};
 use crate::proto::*;
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 struct Shared {
     key: [u8; 32],
     accounts: Accounts,
+    look: Look,
     /// Open account data, by `User::space`.
     spaces: Mutex<HashMap<String, Arc<Space>>>,
     data: PathBuf,
@@ -197,6 +199,7 @@ impl Server {
         let sh = Shared {
             key: load_key(&data.join("key.txt"))?,
             accounts: Accounts::open(&data.join("accounts.db"))?,
+            look: Look::open(&data.join("look.db"))?,
             spaces: Mutex::default(),
             data: data.into(),
             shares: RwLock::default(),
@@ -442,6 +445,7 @@ impl Shared {
         }
         self.drop_shares(u.id)?;
         self.accounts.delete(u.id)?;
+        self.look.set_avatar(u.id, None)?;
         self.hang_up(|o| o.space == u.space);
         let dir = self.data.join("spaces").join(&u.space);
         // Connections that are just ending may hold the database for a moment longer.
@@ -604,7 +608,7 @@ impl Shared {
                 }
                 Req::Me => {
                     let u = self.member(&s)?;
-                    c.msg(&Resp::Me { used: s.space.meta.used()?, limit: u.limit(), avatar: accounts::avatar(&u), name: u.name, email: u.email })?
+                    c.msg(&Resp::Me { used: s.space.meta.used()?, limit: u.limit(), avatar: self.look.avatar(&u), name: u.name, email: u.email })?
                 }
                 Req::Window => {
                     let code = util::to_hex(&util::random::<32>());
@@ -615,6 +619,14 @@ impl Shared {
                     let address = self.accounts.mail()?.map(|m| m.address);
                     c.msg(&Resp::Window { code, path: s.at.path.clone(), port: self.web_port.load(Relaxed), address })?
                 }
+                Req::Look => {
+                    let (b, [logo, _, icon]) = (self.look.brand()?, self.look.pictures()?);
+                    c.msg(&Resp::Look { name: b.name.clone(), colors: b.colors(), icon: icon.or(logo) })?
+                }
+                Req::Picture(name) => match self.look.find(&name)? {
+                    Some((data, _)) => c.msg(&Resp::Picture(data))?,
+                    None => bail!("there is no such file"),
+                },
                 Req::Common(id) => c.msg(&Resp::Rev(s.space.meta.common(s.at.id, id)?.saturating_sub(s.at.offset)))?,
                 Req::Mirror { format, id, at } => {
                     if s.who.device.is_some() {

@@ -313,3 +313,96 @@ fn first_account_without_the_key() {
     assert_eq!(ask("", "thief@example.com"), 403);
     assert_eq!(h.post("/api/login", json!({ "email": "ada@example.com", "password": "test password" })).0, 200);
 }
+
+/// Two pictures of one pixel.
+const DOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const DOT2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+#[test]
+fn own_look_and_pictures() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Server::bind(&d.path().join("srv"), "127.0.0.1:0", Keep::default()).unwrap();
+    let web = s.web("127.0.0.1:0").unwrap();
+    let (server, key) = (s.addr().to_string(), s.key());
+    std::thread::spawn(move || s.run());
+    let enter = |path: &str, body: Value| {
+        let (code, _, head) = Http(web, String::new()).post(path, body);
+        assert_eq!(code, 200, "{path} {head}");
+        Http(web, head.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string())
+    };
+    let anyone = Http(web, String::new());
+    let admin = enter("/api/setup", json!({ "key": to_hex(&key), "email": "boss@example.com", "password": "the boss's word" }));
+    let code = admin.post("/api/admin/add_user", json!({ "email": "eve@example.com", "name": "Eve" })).1["code"].take();
+    let eve = enter("/api/use_code", json!({ "code": code, "password": "eve's word!!" }));
+    let text = |path: &str| {
+        let (code, head, body) = anyone.raw("GET", path, "", "");
+        assert_eq!(code, 200, "{path}");
+        (head, String::from_utf8(body).unwrap())
+    };
+    let brand = || {
+        let js = text("/lang.js").1;
+        serde_json::from_str::<Value>(js.split("const BRAND = ").nth(1).unwrap().split(";\n").next().unwrap()).unwrap()
+    };
+
+    // At the start everything looks as usual.
+    assert!(text("/").1.contains("<title>Broccolino</title>") && text("/").1.contains("href=\"/icon.svg\"") && text("/brand.css").1.is_empty());
+    assert_eq!((&brand()["name"], &brand()["logo"]), (&json!(""), &Value::Null));
+    // A trial of colours changes nothing yet.
+    assert!(text("/brand.css?main=%23c8324a&tint=%23808080").1.contains("--fill:#c8324a") && text("/brand.css").1.is_empty());
+
+    let new = json!({ "name": " Blue & <Sons> ", "main": "#2f6fde", "tint": "#808080", "theme": "light", "logo": DOT, "icon": DOT });
+    assert_eq!((anyone.post("/api/admin/brand", new.clone()).0, eve.post("/api/admin/brand", new.clone()).0), (401, 403));
+    assert_eq!(admin.post("/api/admin/brand", new.clone()).0, 200);
+    let b = brand();
+    let logo = b["logo"].as_str().unwrap().to_string();
+    assert_eq!((&b["name"], &b["theme"], &b["logo_dark"]), (&json!("Blue & <Sons>"), &json!("light"), &Value::Null));
+    let (head, page) = text("/");
+    assert!(page.contains("<title>Blue &amp; &lt;Sons>") && page.contains(&format!("href=\"/pic/{logo}\"")) && head.contains("text/html"));
+    assert!(text("/brand.css").1.contains(":root[data-theme=dark]{--bg:#"));
+    // The logo is on the sign-in page, so everybody may see it.
+    let (code, head, data) = anyone.raw("GET", &format!("/pic/{logo}"), "", "");
+    assert!(code == 200 && head.contains("image/png") && head.contains("immutable") && !head.contains("no-store") && data == unbase64(DOT), "{head}");
+
+    // What is not mentioned stays, and nothing changes when something is wrong.
+    for wrong in [json!({ "logo": "bm90IGEgcGljdHVyZQ==" }), json!({ "logo": "?" }), json!({ "main": "red", "tint": "#808080" }), json!({ "main": "#2f6fde" }), json!({ "theme": "pink" })] {
+        assert_eq!(admin.post("/api/admin/brand", wrong.clone()).0, 400, "{wrong}");
+    }
+    assert_eq!(brand(), b);
+    assert_eq!(admin.post("/api/admin/brand", json!({ "name": "Blue", "icon": null })).0, 200);
+    assert_eq!((&brand()["name"], &brand()["logo"], &brand()["icon"], &brand()["main"]), (&json!("Blue"), &json!(logo), &Value::Null, &json!("")));
+
+    // Messages are signed with the same name.
+    let (port, mails) = mailbox();
+    let mail = json!({ "host": "127.0.0.1", "port": port, "security": "none", "from": "a@example.com", "address": "https://files.example.com" });
+    assert_eq!(admin.post("/api/admin/mail", mail).0, 200);
+    mails.recv().unwrap();
+    admin.post("/api/admin/add_user", json!({ "email": "z@example.com", "name": "Zed" }));
+    let m = mails.recv().unwrap();
+    assert!(m.contains("Subject: Your Blue account") && !m.contains("Broccolino"), "{m}");
+
+    // People: a drawing from the start, another one, an own picture.
+    let id = |h: &Http| h.get("/api/state").1["user"]["avatar"].as_str().unwrap().to_string();
+    let first = id(&eve);
+    assert_eq!(first.len(), 24);
+    assert_eq!(anyone.post("/api/avatar", json!({ "picture": DOT2 })).0, 401);
+    assert_eq!(eve.post("/api/avatar", json!({ "seed": "0123" })).0, 400);
+    assert_eq!(eve.post("/api/avatar", json!({ "seed": "00112233445566778899aabb" })).1["avatar"], "00112233445566778899aabb");
+    assert_eq!(eve.post("/api/avatar", json!({ "picture": "bm90IGEgcGljdHVyZQ==" })).0, 400);
+    assert_eq!(eve.post("/api/avatar", json!({ "picture": DOT2 })).0, 200);
+    let own = id(&eve);
+    assert!(own.starts_with("img-") && admin.get("/api/people?q=eve").1[0]["avatar"] == own);
+    assert_eq!((admin.raw("GET", &format!("/pic/{own}"), "", "").2, anyone.raw("GET", &format!("/pic/{own}"), "", "").0), (unbase64(DOT2), 404));
+
+    // The program on a computer gets the same.
+    let root = d.path().join("a");
+    fs::create_dir_all(&root).unwrap();
+    init(&root, &Config { server: server.clone(), remote: "/".into(), device: "a".into(), key: login(&server, "eve@example.com", "eve's word!!", "a").unwrap() }).unwrap();
+    let mut r = broccolino::client::remote::Remote::open(&root).unwrap();
+    assert_eq!((r.account().unwrap().avatar, r.look().unwrap()), (own.clone(), ("Blue".into(), None, Some(logo))));
+    assert_eq!(r.picture(&own).unwrap(), unbase64(DOT2));
+    assert!(r.picture("img-none").is_err());
+
+    assert_eq!(eve.post("/api/avatar", json!({})).1["avatar"], first);
+    assert_eq!(admin.post("/api/admin/brand", json!({ "logo": null, "logo_dark": null, "icon": null })).0, 200);
+    assert!(text("/").1.contains("<title>Broccolino</title>") && text("/").1.contains("/icon.svg") && text("/brand.css").1.is_empty());
+}

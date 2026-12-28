@@ -195,7 +195,7 @@ const WHOLE = 16 << 20;
 
 async function fileView(path) {
   const name = base(path), can = allowed(path), alone = scope.link && !scope.link.folder && scope.link.count === 1;
-  document.title = name + " – Broccolino";
+  document.title = name + " – " + APP;
   const f = { path, name };
   const line = (...tools) => pathLine(alone ? "" : path, null, ...tools, can & DOWNLOAD && alone && el("a", { class: "button", href: download(path), download: true }, T("Download")), !alone && dots(name, () => fileMenu(f).filter(x => x?.textContent !== T("Open"))),
     !alone && el("button", { class: "dots", type: "button", title: T("Close (Esc)"), "aria-label": T("Close"), onclick: closeFile }, icon("close")));

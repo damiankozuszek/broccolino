@@ -15,8 +15,17 @@ function el(tag, props = {}, ...kids) {
 }
 
 const empty = (...kids) => el("div", { class: "empty" }, ...kids);
+/** The name of this installation. */
+const APP = BRAND.name || "Broccolino";
+/** The logo of this installation, if it has one; the theme decides which of the two is shown. */
+const logo = () => BRAND.logo && [["logo", BRAND.logo], ["logo_dark", BRAND.logo_dark]].filter(x => x[1]).map(([place, id]) =>
+  el("img", { class: "logo" + (BRAND.logo_dark ? place === "logo" ? " in-light" : " in-dark" : ""), src: "/pic/" + id, alt: APP }));
 /** The only broccoli on the page is at the top, so it is the one that makes faces. */
-const feel = mood => $("mark").replaceChildren(broccoli(mood, mood));
+const feel = mood => {
+  const own = BRAND.icon || BRAND.logo;
+  $("mark").replaceChildren(own ? el("img", { class: "own", src: "/pic/" + own, alt: "" }) : broccoli(mood, mood));
+};
+if (BRAND.name) $("word").textContent = BRAND.name;
 
 const SVG = "http://www.w3.org/2000/svg";
 function svg(tag, props, ...kids) {
@@ -27,10 +36,29 @@ function svg(tag, props, ...kids) {
 }
 const icon = name => svg("svg", { class: "icon i-" + name, "aria-hidden": "true" }, svg("use", { href: "#" + name }));
 
-/** An avatar: the same broccoli, with the colours, the face and the side of the light set by the account's seed. */
-function avatar(seed) {
-  const b = i => parseInt((seed || "").slice(i * 2, i * 2 + 2), 16) || 0;
-  return broccoli("avatar p" + b(11) % 8, ["ok", "happy", "wink", "laugh", "wow", "smirk"][b(10) % 6], b(9) % 2 === 1);
+/** A picture a person has chosen, or a little pixel person: the seed gives the hair, its colour and the face. */
+function avatar(id) {
+  if (/^img-/.test(id)) return el("img", { class: "avatar own", src: "/pic/" + id, alt: "" });
+  const bytes = Array.from({ length: 12 }, (_, i) => parseInt((id || "").slice(i * 2, i * 2 + 2), 16) || 0);
+  const bit = i => bytes[i >> 3] >> (i & 7) & 1, out = [];
+  const px = (x, y, c) => out.push(svg("rect", { x, y, width: 1.02, height: 1.02, class: c }));
+  let n = 0;
+  // The left half of the hair is random, the right one is its reflection. src/broccoli.rs draws the same.
+  [[3, 4], [2, 4], [1, 4], [1, 4], [1, 4], [2, 4]].forEach(([from, to], y) => {
+    for (let x = from; x <= to; x++) {
+      const shade = bit(n++) + 2 * bit(n++);
+      if (x === from && y !== 5 && !shade) continue;
+      const c = ["h2", "h1", "h2", "h3"][shade];
+      px(x, y + 1, c);
+      px(9 - x, y + 1, c);
+    }
+  });
+  for (let y = 7; y <= 9; y++) for (let x = 2; x <= 7; x++) px(x, y, "skin");
+  const eyes = bytes[10] % 3;
+  px(3, 8, "eye"); px(6, 8, "eye");
+  if (eyes === 1) { px(3, 7, "eye"); px(6, 7, "eye"); }
+  if (eyes === 2) { px(4, 9, "eye"); px(5, 9, "eye"); }
+  return svg("svg", { class: "avatar p" + bytes[11] % 6, viewBox: "0 0 10 11", "aria-hidden": "true" }, ...out);
 }
 
 class ApiError extends Error {
@@ -193,8 +221,8 @@ function gate(title, ...form) {
   $("top").hidden = true;
   opened.clear();
   clearPicked();
-  main.replaceChildren(el("div", { class: "gate" }, $("big").content.cloneNode(true),
-    el("div", { class: "card login" }, el("p", { class: "word" }, "broccolino"), el("h1", {}, title), ...form, langPicker())));
+  main.replaceChildren(el("div", { class: "gate" }, logo() ? el("div", { class: "logos" }, logo()) : BRAND.icon ? el("div", { class: "logos" }, el("img", { class: "logo", src: "/pic/" + BRAND.icon, alt: "" })) : $("big").content.cloneNode(true),
+    el("div", { class: "card login" }, !BRAND.logo && el("p", { class: "word" }, BRAND.name || "broccolino"), el("h1", {}, title), ...form, langPicker())));
   main.querySelector(".login input")?.focus();
 }
 
@@ -303,7 +331,7 @@ async function loadInfo() {
 async function page(tab, path) {
   const [view, end] = { changes: [recentView, T("Recent changes")], trash: [trashView, T("Trash")] }[tab] || [treeView];
   const name = end || base(path) || scope.link?.title;
-  document.title = name ? name + " – Broccolino" : "Broccolino";
+  document.title = name ? name + " – " + APP : APP;
   const o = info, full = !end && !scope.token && o.limit !== null && o.used > o.limit * 0.95;
   const find = !end && !scope.token && el("a", { class: "dots", href: "#/search", title: T("Search"), "aria-label": T("Search") }, icon("search"));
   const plus = !end && allowed(path) & UPLOAD && el("button", { class: "dots plus", type: "button", title: T("Add"), "aria-label": T("Add"), "aria-haspopup": "menu", "aria-expanded": "false", onclick: e => openMenu(e.currentTarget, newMenu(path)) }, icon("plus"));
@@ -577,7 +605,8 @@ async function accountPage() {
   const [passRow, pass] = newPassword(T("New password"));
   return [
     pathLine("", T("Account")),
-    el("div", { class: "who" }, avatar(me.avatar), el("div", { class: "name" }, el("strong", {}, me.name), el("span", { class: "sub soft small" }, me.email + (me.admin ? T(" · administrator") : "")))),
+    el("div", { class: "who" }, avatar(me.avatar), el("div", { class: "name" }, el("strong", {}, me.name), el("span", { class: "sub soft small" }, me.email + (me.admin ? T(" · administrator") : ""))),
+      action(T("Change picture"), "quiet", avatarDialog)),
     usage(a.used, a.limit),
     el("section", {}, el("h2", {}, T("My devices")),
       a.devices.length ? el("ul", { class: "card rows" }, a.devices.map(d => el("li", {},
@@ -734,6 +763,9 @@ async function adminPage() {
     el("section", {}, el("h2", {}, T("Mail")), el("div", { class: "bar" },
       el("p", {}, m ? T("The server sends e-mails through {}.", m.host) : T("Turned off. Without it, a user who forgets the password has to ask you for a link.")),
       action(m ? T("Change") : T("Set up"), "quiet", mailDialog))),
+    el("section", {}, el("h2", {}, T("Appearance")), el("div", { class: "bar" },
+      el("p", {}, T("The name, logo and colours of your company, for everyone who uses this server.")),
+      action(T("Change"), "quiet", brandDialog))),
     backupSection(a.backup),
   ];
 }
@@ -796,7 +828,7 @@ async function render() {
     }
     const special = { account: accountPage, admin: adminPage, shares: sharedPage, search: () => searchPage(path) }[token ? "" : tab];
     if (special) {
-      document.title = { account: T("Account"), admin: T("Administration"), shares: T("Shares"), search: path ? T("Search: {}", path) : T("Search") }[tab] + " – Broccolino";
+      document.title = { account: T("Account"), admin: T("Administration"), shares: T("Shares"), search: path ? T("Search: {}", path) : T("Search") }[tab] + " – " + APP;
       view = await special();
     } else if (tab === "file") {
       view = await fileView(path);
