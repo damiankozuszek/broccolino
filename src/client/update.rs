@@ -296,7 +296,7 @@ mod sys {
     pub fn install(file: &Path, program: &Path, dir: &Path, version: &str) -> Result<()> {
         // The system asks for the password in a window of its own.
         let mut c = Command::new(if is_root() { "env" } else { "pkexec" });
-        run(c.args(["apt-get", "install", "-qy"]).arg(file))?;
+        run(c.args(["apt-get", "install", "-qy", "--reinstall"]).arg(file))?;
         start(program, dir, version)
     }
 

@@ -263,10 +263,12 @@ fn copy_takes_over_and_devices_agree() {
         assert_eq!([t("same"), t("changed"), t("offline"), t("moved here")], ["1", "2", "2", "a file that will move"], "{}", r.display());
         assert_eq!(read(&r.join("new")), noise(200_000, 2));
         assert_eq!(read(&r.join("big")), noise(3_000_000, 1));
-        // Nobody knows which of the two versions the lost server had last, so none is lost.
-        assert_eq!(t("changed twice"), "3");
+        // Nobody knows which of the two versions the lost server had last, so none is lost. The name stays with the one
+        // whose device was the first to come back; a virtual drive has only the names, so it has nothing to give.
+        let (first, second) = if cfg!(windows) { ("3", "2") } else { ("2", "3") };
+        assert_eq!(t("changed twice"), first);
         let other: Vec<String> = fs::read_dir(r).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).filter(|n| n.contains("(conflict")).collect();
-        assert!(other.len() == 1 && other[0].starts_with("changed twice") && t(&other[0]) == "2", "{other:?}");
+        assert!(other.len() == 1 && other[0].starts_with("changed twice") && t(&other[0]) == second, "{other:?}");
     }
     for c in [&mut a, &mut b, &mut c] {
         assert_eq!(c.sync().unwrap().summary(), None);

@@ -43,6 +43,7 @@ jobs:
 
   programs:
     strategy:
+      fail-fast: false
       matrix:
         # The older Ubuntu, so that the programs also start on systems from 2022.
         os: [ubuntu-22.04, windows-latest, macos-latest]
