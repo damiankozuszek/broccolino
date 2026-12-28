@@ -8,11 +8,20 @@ You need Docker with Compose. Copy [`compose.yaml`](../compose.yaml) to an empty
 
 ```bash
 docker compose up -d
+```
+
+Then open `http://SERVER_ADDRESS:7421` in the browser and create the administrator account: an e-mail and a password. Do it right
+after the start, because the first person who opens the panel of a new server becomes its owner.
+
+This works in the server's own network, by its IP address or local name. Through the internet, or when there already are files
+without an account on the server, the panel also asks for the server key. It is in `data/key.txt`, and this shows it:
+
+```bash
 docker compose exec broccolino cat /data/key.txt
 ```
 
-The last command shows the server key. Enter it in the panel at `http://SERVER_ADDRESS:7421` when creating the first
-administrator account. Keep a copy of it in a safe place: it can recover this account and gives access to its files.
+You will not need the key every day, but keep a copy of it in a safe place: it recovers the owner's account when the password is lost,
+connects a [backup server](#backup-server), and gives access to the owner's files.
 
 - **Update:** `docker compose pull && docker compose up -d`. With `:latest` in `image` the file never has to change.
 - **A specific version:** put its number in `image`, e.g. `:0.5.0`, and run `docker compose up -d` again.
@@ -71,6 +80,54 @@ Manager:
 
 In the program enter the address of the domain, e.g. `https://files.example.com`. The variable `SSL_CERT_FILE` points to your own
 certificate authority. At home the local address `192.168.1.10` is faster, because it bypasses the proxy.
+
+### Backup server
+
+A second computer can keep a copy of the whole server: files, accounts, shares, the trash and previous versions. It connects
+to the main server like a device and gets every change within about a second. It holds one copy, in the same compressed
+form, so it takes as much space as the main server. It needs no desktop, no open port and no account, only access to the address of
+the main server.
+
+**With Docker.** Copy [`compose.backup.yaml`](../compose.backup.yaml) to an empty directory on the second computer as
+`compose.yaml` and put the address of the main server in it. Put the key of the main server in `data/key.txt`:
+
+```bash
+mkdir data
+nano data/key.txt        # paste the key shown on the main server by: docker compose exec broccolino cat /data/key.txt
+docker compose up -d
+docker compose logs -f   # "the copy of … is up to date"
+```
+
+**Without Docker**, on any Linux: `broc-server` from `broccolino-linux-x86_64.tar.gz`, the key in `/srv/broccolino/key.txt`, and a
+service in `/etc/systemd/system/broccolino-backup.service`, turned on by `systemctl enable --now broccolino-backup`:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/broc-server --data /srv/broccolino --listen 127.0.0.1:7420 --copy-of 192.168.1.10:7420
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The panel of the main server shows the state of the copy under Administration. If mail is set up, the server owner gets a
+message when there has been no complete copy for over a day. After a break only what changed is copied. Update both servers together.
+
+**When the main server is lost,** the copy takes its place:
+
+1. Make sure that the old server does not start again. Two servers at once would accept different changes.
+2. On the second computer run `docker compose down`, replace `compose.yaml` with the
+   [ordinary one](../compose.yaml), keep the `data` directory and run `docker compose up -d`. Without Docker: remove
+   `--copy-of` from the command and listen on `0.0.0.0:7420`.
+3. Point the domain name, or the IP address of the old server, to this computer. The devices connect by themselves, and what did not get
+   to the copy in time they send again. If the address has to change, disconnect the devices and connect them again.
+
+To go back to a repaired main computer, make it a backup server of this one with an empty data directory, wait until the copy
+is up to date, and change their places in the same way.
+
+A live copy repeats deletions too. Files deleted or overwritten by mistake are in the trash and in previous versions, on both
+servers, for as long as `--keep-deleted` and `--keep-versions` say.
 
 ### Accounts
 
@@ -192,8 +249,13 @@ Broccolino again, and a window with the same content appears.
 
 **The language** follows the system. It can be changed in the configuration window, to any of the languages of the panel.
 
-“Disconnect” in the configuration and uninstalling leave the downloaded files on the disk and change nothing on the server. To update, install
-the newer version over the old one.
+**Updates.** The program looks for a new version a minute after its start and every six hours, and tells about it. “Update to version …” in the
+menu of the icon, and “Check for updates” in the configuration window, open the window of the update. After a click on “Update” the
+program downloads the installer from GitHub to a temporary folder, checks it, installs it, starts again and removes what it downloaded.
+Linux asks for the password of the administrator. “Skip this version” ends the reminders until the next one. A copy unpacked from an
+archive has to be replaced by hand. `broc-tray --update` does the same from a script.
+
+“Disconnect” in the configuration and uninstalling leave the downloaded files on the disk and change nothing on the server.
 
 ### Files on demand (Windows)
 
@@ -308,7 +370,8 @@ by over a week, one cleaning of the history is skipped.
 - An edit wins over a deletion.
 - A file is replaced atomically, after checking the hashes of all chunks.
 - An unreadable directory or file is never treated as deleted.
-- The client refuses to work when the server has older data, was swapped or no longer has the connected folder.
+- The client refuses to work when the server was swapped or no longer has the connected folder. When a backup server has taken over, the
+  client compares everything and sends again what is missing there.
 - Paths cannot differ only in letter case (on Linux and macOS the second one gets a name as in a conflict); each entry lies in an
   existing directory.
 
@@ -320,9 +383,9 @@ is not sent.
 ## Code
 
 `chunk` chunks · `store` packs · `meta` revisions and conflict rules · `net` encryption and frames · `accounts` accounts and mail ·
-`server` · `server/web` panel · `server/dav` WebDAV · `server/search` search · `face` the broccoli and colours of the terminal ·
+`server` · `server/mirror` backup server · `server/web` panel · `server/dav` WebDAV · `server/search` search · `face` the broccoli and colours of the terminal ·
 `i18n` languages · `client/scan` finding changes · `client/push` · `client/pull` · `client/transfer` parallel transfers ·
-`client/watch` · `client/cloud` files on demand · `client/autostart`, `client/explorer`, `client/filemenu` ties with the system ·
+`client/watch` · `client/rejoin` after a server failure · `client/update` new versions · `client/cloud` files on demand · `client/autostart`, `client/explorer`, `client/filemenu` ties with the system ·
 `gui` windows and the icon
 
 ```bash

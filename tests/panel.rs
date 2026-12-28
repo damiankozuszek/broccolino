@@ -48,7 +48,8 @@ fn panel_guards_and_serves_files() {
         assert_eq!(h.post(&format!("/api/{p}"), json!({ "path": "Home/t" })).0, 401, "{p}");
     }
     let ja = "ja@example.com";
-    assert_eq!(h.get("/api/state").1["setup"], true);
+    let state = h.get("/api/state").1;
+    assert!(state["setup"] == true && state["setup_key"] == true, "there are files already: {state}");
     assert_eq!(h.post("/api/login", json!({ "email": ja, "password": "" })).0, 403);
     assert_eq!(h.post("/api/setup", json!({ "key": "0".repeat(64), "email": ja, "password": "test password" })).0, 403);
     assert_eq!(h.post("/api/setup", json!({ "key": to_hex(&key), "email": ja, "password": "short" })).0, 400);
@@ -289,4 +290,26 @@ fn accounts_are_separate_and_limited() {
     assert_eq!(anyone.post("/api/login", json!({ "email": "boss@example.com", "password": "the boss's word" })).0, 429);
     // The server key recovers the owner's account.
     enter("/api/setup", json!({ "key": to_hex(&key), "password": "a recovered word" }));
+}
+
+/// The first account of a new server needs no key, but only in its own network and only when nothing is there yet.
+#[test]
+fn first_account_without_the_key() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Server::bind(d.path(), "127.0.0.1:0", Keep::default()).unwrap();
+    let h = Http(s.web("127.0.0.1:0").unwrap(), String::new());
+    std::thread::spawn(move || s.run());
+    let new = |mail: &str| json!({ "email": mail, "password": "test password" }).to_string();
+    let ask = |extra: &str, mail: &str| h.raw("POST", "/api/setup", &format!("X-Broccolino: 1\r\n{extra}"), &new(mail)).0;
+    assert_eq!(h.get("/api/state").1["setup_key"], false);
+    // Through a proxy from the internet, or with a proxy that says something unknown.
+    for from in ["X-Forwarded-For: 203.0.113.5\r\n", "X-Forwarded-For: 192.168.1.5, 203.0.113.5\r\n", "CF-Connecting-IP: 203.0.113.5\r\n", "Forwarded: for=unknown\r\n"] {
+        assert_eq!(ask(from, "thief@example.com"), 403, "{from}");
+    }
+    assert_eq!(ask("X-Forwarded-For: 192.168.1.5\r\n", "ada@example.com"), 200);
+    // There is an owner now: nobody becomes one again, and the password cannot be changed this way.
+    let state = h.get("/api/state").1;
+    assert!(state["setup"] == false && state["setup_key"] == true, "{state}");
+    assert_eq!(ask("", "thief@example.com"), 403);
+    assert_eq!(h.post("/api/login", json!({ "email": "ada@example.com", "password": "test password" })).0, 200);
 }

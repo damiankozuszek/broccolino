@@ -19,11 +19,11 @@ You need Docker with Compose. Copy [`compose.yaml`](compose.yaml) to an empty di
 
 ```bash
 docker compose up -d
-docker compose exec broccolino cat /data/key.txt
 ```
 
-The second command shows the server key. Enter it in the panel at `http://SERVER_ADDRESS:7421` when creating the administrator
-account, and keep a copy of it. To update: `docker compose pull && docker compose up -d`.
+Then open `http://SERVER_ADDRESS:7421` in the browser and create the administrator account: an e-mail and a password. To update: `docker compose pull && docker compose up -d`.
+
+A second computer, also one without a desktop, can keep [an always current copy](docs/manual.md#backup-server) of the whole server.
 
 Expose the panel to the internet only [through a proxy with HTTPS](docs/manual.md#access-from-the-internet).
 
@@ -40,7 +40,7 @@ Download the installer from the [releases](https://github.com/damiankozuszek/bro
 | Other Linux | `broccolino-linux-x86_64.tar.gz` |
 
 A folder with your files from the server appears on the computer. The right mouse button shares a file or restores its previous
-version. On Windows, files take up space only once you open them. The panel and the programs speak 16 languages,
+version. When a new version of the program comes out, one click installs it. On Windows, files take up space only once you open them. The panel and the programs speak 16 languages,
 chosen by the settings of the system: English, 简体中文, Čeština, Nederlands, Français, Deutsch, Italiano, 日本語, Polski,
 Português (Brasil), Română, Slovenčina, Español, Svenska, Türkçe and Українська.
 
@@ -49,6 +49,7 @@ Português (Brasil), Română, Slovenčina, Español, Svenska, Türkçe and Ук
 | Topic | |
 |---|---|
 | [Web panel](docs/manual.md#web-panel) | files, moving, editor, PDF and Office, search |
+| [Backup server](docs/manual.md#backup-server) | an always current copy, and what to do after a failure |
 | [Accounts](docs/manual.md#accounts) | users, space limits, passwords |
 | [Sharing](docs/manual.md#sharing) | with people and by public links |
 | [Desktop program](docs/manual.md#desktop-program) | Windows, macOS and Linux |
@@ -60,7 +61,6 @@ Português (Brasil), Română, Slovenčina, Español, Svenska, Türkçe and Ук
 <a id="to-do"></a>
 <p><img src="docs/img/to-do.svg" width="100%" alt="To do"></p>
 
-- [ ] Backing up the server and restoring it
 - [ ] Checking the consistency of the data on the server
 - [ ] Encrypting the data on the server disk
 - [ ] Mobile applications

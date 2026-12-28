@@ -1,6 +1,7 @@
 //! Server metadata: one tree of files, the history of versions and the revision counter.
 use crate::proto::*;
 use anyhow::{bail, Context, Result};
+use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,8 @@ struct Inner {
     trash: Option<u64>,
     /// Folders shared by others; they take up the owner's space, not space here.
     guest: Vec<String>,
+    /// With which number the whole database was sent to the backup server; since then changed rows are noted down.
+    collecting: Option<u64>,
 }
 
 /// The folder on the server a device connects with; an empty path is the whole tree.
@@ -121,6 +124,90 @@ pub struct Committed {
     pub before: u64,
     pub after: u64,
     pub results: Vec<OpResult>,
+}
+
+pub enum Collected {
+    /// The whole database as of this moment.
+    Whole(Connection),
+    Rows(Vec<RowChange>),
+}
+
+/// The tables the backup server gets, with their keys.
+const COPIED: [(&str, &str); 4] = [("entries", "path"), ("history", "rev"), ("mounts", "name"), ("kv", "k")];
+
+/// Temporary triggers that note down the keys of changed rows. They exist only in the memory of this connection, which
+/// is the only one that writes. The number tells with which picture a row was sent.
+fn notes() -> String {
+    let mut s = "PRAGMA temp_store=MEMORY; CREATE TEMP TABLE noted(t INTEGER, k, n INTEGER); CREATE TEMP TABLE tick(v INTEGER); INSERT INTO temp.tick VALUES(0);".to_string();
+    for (i, (t, k)) in COPIED.iter().enumerate() {
+        for (e, when, rows) in [("i", "INSERT", &["NEW"][..]), ("u", "UPDATE", &["OLD", "NEW"]), ("d", "DELETE", &["OLD"])] {
+            s += &format!("CREATE TEMP TRIGGER note_{t}_{e} AFTER {when} ON main.{t} BEGIN ");
+            for r in rows {
+                s += &format!("INSERT INTO noted SELECT {i}, {r}.{k}, v FROM tick; ");
+            }
+            s += "END;";
+        }
+    }
+    s
+}
+
+fn cell(v: ValueRef) -> Cell {
+    match v {
+        ValueRef::Null => Cell::Null,
+        ValueRef::Integer(i) => Cell::Int(i),
+        ValueRef::Real(f) => Cell::Int(f as i64), // no table has fractions
+        ValueRef::Text(t) => Cell::Text(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => Cell::Blob(b.to_vec()),
+    }
+}
+
+impl ToSql for Cell {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::Borrowed(match self {
+            Cell::Null => ValueRef::Null,
+            Cell::Int(i) => ValueRef::Integer(*i),
+            Cell::Text(t) => ValueRef::Text(t.as_bytes()),
+            Cell::Blob(b) => ValueRef::Blob(b),
+        }))
+    }
+}
+
+/// Writes rows from the main server into a copy of its database.
+pub fn put_rows(db: &Path, rows: &[RowChange]) -> Result<()> {
+    let mut c = Connection::open(db)?;
+    c.pragma_update(None, "synchronous", "FULL")?;
+    let tx = c.transaction()?;
+    for r in rows {
+        let (table, pk) = COPIED.get(r.table as usize).context("unexpected answer")?;
+        match &r.row {
+            Some(v) => tx.prepare_cached(&format!("INSERT OR REPLACE INTO {table} VALUES({})", vec!["?"; v.len()].join(",")))?.execute(rusqlite::params_from_iter(v))?,
+            None => tx.prepare_cached(&format!("DELETE FROM {table} WHERE {pk}=?"))?.execute([&r.key])?,
+        };
+    }
+    Ok(tx.commit()?)
+}
+
+/// Chunks of current files and kept versions.
+pub fn blocks(db: &Path) -> Result<HashSet<ChunkRef>> {
+    let c = Connection::open(db)?;
+    let mut out = HashSet::new();
+    // One query is one consistent picture of the database.
+    let mut q = c.prepare(
+        "SELECT content FROM entries WHERE content IS NOT NULL UNION ALL SELECT content FROM history WHERE content IS NOT NULL",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let ct: Content = postcard::from_bytes(r.get_ref(0)?.as_blob()?)?;
+        out.extend(ct.chunks);
+    }
+    Ok(out)
+}
+
+const RESTORED: &str = "restored:";
+
+fn stamped(mut id: [u8; 16], stamp: u32) -> [u8; 16] {
+    id[12..].iter_mut().zip(stamp.to_le_bytes()).for_each(|(a, b)| *a ^= b);
+    id
 }
 
 const PAGE_ITEMS: usize = 5000;
@@ -295,7 +382,7 @@ impl Meta {
                 c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             }
         }
-        Ok(Meta { db: Mutex::new(Inner { c, last: HashMap::new(), live: None, trash: None, guest: Vec::new() }), file: p.into() })
+        Ok(Meta { db: Mutex::new(Inner { c, last: HashMap::new(), live: None, trash: None, guest: Vec::new(), collecting: None }), file: p.into() })
     }
 
     /// The folder a device wants to connect with, and its last revision. `/` is the whole tree, `/a/b` an existing
@@ -382,7 +469,7 @@ impl Meta {
         }
         let mut g = self.db.lock().unwrap();
         let before = g.last(&m.path, m.born)?;
-        let Inner { c, last, live, trash, guest } = &mut *g;
+        let Inner { c, last, live, trash, guest, .. } = &mut *g;
         let (mut added, mut taken, mut trash_changed) = (0, 0, false);
         let tx = c.transaction()?;
         check_mount(&tx, m)?;
@@ -879,18 +966,78 @@ impl Meta {
     /// Chunks needed by current files and kept versions. Uses a separate connection for reading, so it does not
     /// hold up the synchronization.
     pub fn live_blocks(&self) -> Result<HashSet<Hash>> {
-        let c = Connection::open(&self.file)?;
-        let mut out = HashSet::new();
-        // One query is one consistent picture of the database.
-        let mut q = c.prepare(
-            "SELECT content FROM entries WHERE content IS NOT NULL UNION ALL SELECT content FROM history WHERE content IS NOT NULL",
-        )?;
-        let mut rows = q.query([])?;
-        while let Some(r) = rows.next()? {
-            let ct: Content = postcard::from_bytes(r.get_ref(0)?.as_blob()?)?;
-            out.extend(ct.chunks.iter().map(|c| c.hash));
+        Ok(blocks(&self.file)?.into_iter().map(|c| c.hash).collect())
+    }
+
+    /// What has changed since `acked`, for the backup server. `seq` is the number of this picture.
+    pub fn collect(&self, seq: u64, acked: u64) -> Result<Collected> {
+        let mut g = self.db.lock().unwrap();
+        if g.collecting.is_none_or(|whole| acked < whole) {
+            if g.collecting.is_none() {
+                g.c.execute_batch(&notes())?;
+            }
+            g.c.execute_batch("DELETE FROM temp.noted")?;
+            g.c.execute("UPDATE temp.tick SET v=?", [seq + 1])?;
+            g.collecting = Some(seq);
+            return Ok(Collected::Whole(crate::util::pin_db(&self.file)?));
         }
-        Ok(out)
+        g.c.prepare_cached("DELETE FROM temp.noted WHERE n<=?")?.execute([acked])?;
+        g.c.prepare_cached("UPDATE temp.tick SET v=?")?.execute([seq + 1])?;
+        let keys: Vec<(u8, Cell)> = {
+            let mut q = g.c.prepare_cached("SELECT DISTINCT t, k FROM temp.noted")?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, cell(r.get_ref(1)?))))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        for (t, key) in keys {
+            let (table, pk) = COPIED[t as usize];
+            let mut q = g.c.prepare_cached(&format!("SELECT * FROM main.{table} WHERE {pk}=?"))?;
+            let n = q.column_count();
+            let row = q.query_row([&key], |r| (0..n).map(|i| Ok(cell(r.get_ref(i)?))).collect()).optional()?;
+            out.push(RowChange { table: t, key, row });
+        }
+        Ok(Collected::Rows(out))
+    }
+
+    pub fn stop_collecting(&self) {
+        let mut g = self.db.lock().unwrap();
+        if g.collecting.take().is_some() {
+            let ends = ["i", "u", "d"].iter().flat_map(|e| COPIED.iter().map(move |t| format!("DROP TRIGGER temp.note_{}_{e};", t.0)));
+            let _ = g.c.execute_batch(&(ends.collect::<String>() + "DROP TABLE temp.noted; DROP TABLE temp.tick;"));
+        }
+    }
+
+    /// After restoring from a backup: remembers up to where the history is the same as before, and moves the numbering
+    /// far enough that new revisions are never confused with the lost ones.
+    pub fn mark_restored(&self) -> Result<()> {
+        let mut g = self.db.lock().unwrap();
+        let tx = g.c.transaction()?;
+        let rev: i64 = tx.query_row("SELECT v FROM kv WHERE k='rev'", [], |r| r.get(0))?;
+        let stamp = u32::from_le_bytes(crate::util::random()).max(1);
+        tx.execute("INSERT INTO kv VALUES(?, ?)", params![format!("{RESTORED}{stamp:08x}"), rev])?;
+        tx.execute("UPDATE kv SET v=? WHERE k='rev'", [((rev >> 40) + 1) << 40])?;
+        Ok(tx.commit()?)
+    }
+
+    /// The restores in the history of this tree: the stamp and the last revision from before it.
+    fn restores(&self) -> Result<Vec<(u32, u64)>> {
+        let g = self.db.lock().unwrap();
+        let mut q = g.c.prepare_cached("SELECT k, v FROM kv WHERE k>=?1 AND k<?1||'g' ORDER BY v")?;
+        let rows = q.query_map([RESTORED], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+        rows.map(|r| r.map_err(Into::into).and_then(|(k, v)| Ok((u32::from_str_radix(&k[RESTORED.len()..], 16)?, v)))).collect()
+    }
+
+    /// The identifier of a folder as clients see it. Every restore changes its end, and the beginning stays.
+    pub fn stamp(&self, id: [u8; 16]) -> Result<[u8; 16]> {
+        Ok(stamped(id, self.restores()?.last().map_or(0, |r| r.0)))
+    }
+
+    /// The last revision common with the history a client saw when the folder had the identifier `known`.
+    pub fn common(&self, id: [u8; 16], known: [u8; 16]) -> Result<u64> {
+        let all = self.restores()?;
+        let seen = all.iter().position(|r| stamped(id, r.0) == known);
+        let next = all.get(seen.map_or(0, |i| i + 1));
+        Ok(next.context("the server has older data than this folder (restored from a backup?); synchronization is paused")?.1)
     }
 
     /// Protects against a clock that was changed: after a jump of more than a week (also after the server was off

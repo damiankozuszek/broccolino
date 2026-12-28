@@ -1,0 +1,18 @@
+# The backup server: a second computer with an always current copy of the main one. It needs no desktop, and nothing
+# connects to it. How to start it and how to use the copy: docs/manual.md#backup-server
+services:
+  broccolino:
+    image: ghcr.io/damiankozuszek/broccolino:0.5
+    container_name: broccolino
+    restart: unless-stopped
+    init: true
+    volumes:
+      # key.txt of the main server has to be here before the start
+      - ./data:/data
+    # The address of the main server; https://files.example.com works too
+    command: ["--copy-of", "192.168.1.10:7420"]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      options: {max-size: 10m, max-file: "3"}

@@ -20,9 +20,11 @@ mod push;
 #[cfg(windows)]
 pub mod registry;
 pub mod remote;
+mod rejoin;
 mod scan;
 pub mod settings;
 mod transfer;
+pub mod update;
 mod watch;
 
 pub use crate::net::{find_server, AccessKey};
@@ -372,9 +374,13 @@ impl Client {
 
     fn cycle(&mut self, mut pull: bool, mut scope: Scope) -> Result<Stats> {
         self.stats = Stats::default();
-        if let Err(e) = self.check_server(pull) {
-            self.net.reset();
-            return Err(e);
+        match self.check_server(pull) {
+            Ok(false) => {}
+            Ok(true) => (pull, scope) = (true, Scope::Full),
+            Err(e) => {
+                self.net.reset();
+                return Err(e);
+            }
         }
         if let Some(c) = &self.cloud {
             c.keep_all(keeps_all(&self.root));
@@ -414,19 +420,21 @@ impl Client {
     }
 
     /// Do not synchronize with a server that lost its data or was replaced: its empty metadata could be taken for
-    /// the truth.
-    fn check_server(&mut self, pull: bool) -> Result<()> {
+    /// the truth. `true`: it was restored from a backup and everything has to be compared.
+    fn check_server(&mut self, pull: bool) -> Result<bool> {
         let since = (pull && self.pushed.is_none()).then_some(self.st.cursor);
-        let Some((id, rev)) = self.net.hello(since)? else { return Ok(()) };
+        let Some((id, rev)) = self.net.hello(since)? else { return Ok(false) };
         match self.st.get("library_id")? {
             None => self.st.set("library_id", &id)?,
+            // Restored from a backup.
+            Some(old) if old != id && old.len() == 16 && old[..12] == id[..12] => return self.rejoin(old.try_into().unwrap(), id),
             Some(old) if old != id => bail!("this is not the same folder on the server that this one was connected with (deleted and created again?); the files on this device stay. To connect them again, delete the {META_DIR} directory from here and use broc init"),
             _ => {}
         }
         if rev < self.st.cursor {
             bail!("the server has older data than this folder (restored from a backup?); synchronization is paused");
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Fetches or releases the content of files according to the choice in Explorer's menu.

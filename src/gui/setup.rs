@@ -221,6 +221,14 @@ impl View for Setup {
             let label = theme::small(ui, &tr("Language"));
             ui.scope(|ui| self.languages(ui)).response.labelled_by(label.id);
         });
+        ui.horizontal(|ui| {
+            theme::small(ui, &fill("This is version {}.", &[crate::VERSION]));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::button(ui, &tr("Check for updates"), Kind::Plain, true) {
+                    show(Update::new);
+                }
+            });
+        });
         self.status.show(ui);
         ui.horizontal(|ui| match root {
             Some(r) => {

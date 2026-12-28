@@ -1,6 +1,6 @@
 [package]
 name = "broccolino"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/damiankozuszek/broccolino"
@@ -48,7 +48,7 @@ rfd = { version = "0.18", default-features = false, features = ["wayland", "xdg-
 ring = "0.17"
 rpassword = "8.0.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["backup", "bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"

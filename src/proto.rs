@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 
 /// Increase it when a client cannot synchronize without the new messages. Those it can do without (`Me`, `Window`)
 /// simply do not work with an older server. The server is updated first and still supports clients from `MIN_PROTO`
-/// on, so add new variants of `Req` and `Resp` only at the end and do not change the existing ones. A client must
+/// on, but programs on computers may update themselves earlier, so a client that must talk to an older server has to
+/// lower the number it sends. Add new variants of `Req` and `Resp` only at the end and do not change the existing ones. A client must
 /// not receive a variant it does not know. When compatibility cannot be kept, raise `MIN_PROTO` too.
 pub const PROTO: u32 = 5;
 pub const MIN_PROTO: u32 = 3;
@@ -94,6 +95,42 @@ pub enum Req {
     Me,
     /// One-time access to the panel for a window opened by the program.
     Window,
+    /// The server was restored from a backup: up to which revision is its history the same as the one this device knows
+    /// under the given folder identifier? Only servers that can be restored get this question.
+    Common([u8; 16]),
+    /// Only for the backup server, with the key of the server: from now on send every change of the whole server. `at`:
+    /// where the copy ended last time.
+    Mirror { format: u32, id: [u8; 16], at: Option<(u64, u64)> },
+    /// The answer is `Have` and after it the chunks that are there. `left`: how many bytes are still missing.
+    Fetch { chunks: Vec<Hash>, left: u64 },
+    /// Everything up to this number is safely in the copy.
+    Copied(u64),
+}
+
+/// A value from a database.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Cell {
+    Null,
+    Int(i64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+/// The present state of one row; without `row` it was deleted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RowChange {
+    pub table: u8,
+    pub key: Cell,
+    pub row: Option<Vec<Cell>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum MirrorPart {
+    /// The next piece of a whole database, compressed.
+    File { db: String, data: Vec<u8> },
+    Rows { db: String, rows: Vec<RowChange> },
+    /// The end of changes from one moment, and the list of accounts.
+    End { boot: u64, seq: u64, spaces: Vec<String> },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -117,6 +154,7 @@ pub enum Resp {
     /// `path`: where in the whole tree the client's folder is. `port`: of the panel on the server, `address`: from
     /// the mail settings.
     Window { code: String, path: String, port: u16, address: Option<String> },
+    Mirror(MirrorPart),
 }
 
 /// Signing a new device in with a password. The password itself never leaves the device: both sides only prove they
@@ -182,6 +220,7 @@ mod tests {
         let content = Content { kind: Kind::Dir, size: 1, mtime: -1, chunks: vec![] };
         assert_eq!(req(Req::Commit(vec![Op { path: "p".into(), base: 5, content: Some(content) }])), [4, 1, 1, b'p', 5, 1, 1, 1, 1, 0]);
         assert_eq!((req(Req::EmptyTrash), req(Req::Me), req(Req::Window)), (vec![10], vec![13], vec![14]));
+        assert_eq!(req(Req::Common([7; 16]))[..2], [15, 7]);
         let resp = |r: Resp| postcard::to_stdvec(&r).unwrap()[0];
         assert_eq!([resp(Resp::Rev(1)), resp(Resp::Missing), resp(Resp::Count(1)), resp(Resp::Err("".into()))], RESP);
     }

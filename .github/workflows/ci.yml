@@ -102,6 +102,27 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" installer\broccolino.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Try an update on Linux
+        timeout-minutes: 5
+        if: runner.os == 'Linux'
+        run: |
+          # There is nobody here to type the password.
+          printf '#!/bin/sh\nexec sudo "$@"\n' | sudo tee /usr/local/bin/pkexec && sudo chmod +x /usr/local/bin/pkexec
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash tools/smoke-update.sh installer/output/*.deb /usr/bin/broc-tray
+      - name: Try an update on macOS
+        timeout-minutes: 5
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil attach -quiet -nobrowse -mountpoint /tmp/image installer/output/*.dmg
+          cp -R /tmp/image/Broccolino.app /Applications && hdiutil detach -quiet /tmp/image
+          bash tools/smoke-update.sh installer/output/*.dmg /Applications/Broccolino.app/Contents/MacOS/broc-tray
+      - name: Try an update on Windows
+        timeout-minutes: 5
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          installer/output/*.exe //VERYSILENT //SUPPRESSMSGBOXES //NORESTART
+          bash tools/smoke-update.sh installer/output/*.exe "$LOCALAPPDATA/Programs/Broccolino/broc-tray.exe"
       - uses: actions/upload-artifact@v7
         if: env.RELEASE == 'true'
         with:
@@ -194,4 +215,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --title "Broccolino $GITHUB_REF_NAME" --generate-notes \
             out/installer-Windows/*.exe out/installer-Linux/*.deb out/installer-macOS/*.dmg \
-            broccolino-linux-x86_64.tar.gz broccolino-macos-universal.tar.gz broccolino-windows-x86_64.zip compose.yaml
+            broccolino-linux-x86_64.tar.gz broccolino-macos-universal.tar.gz broccolino-windows-x86_64.zip compose.yaml compose.backup.yaml

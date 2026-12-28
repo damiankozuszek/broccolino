@@ -1,3 +1,4 @@
+pub mod mirror;
 mod shares;
 mod dav;
 mod files;
@@ -8,7 +9,7 @@ mod zip;
 
 use crate::accounts::{self, Accounts, User};
 use crate::accounts::Member;
-use crate::meta::{Committed, Meta, Mount, Total};
+use crate::meta::{Collected, Committed, Meta, Mount, Total};
 use crate::net::{read_head, Accepted, Conn, Frame, TUNNEL};
 use crate::proto::*;
 use crate::store::{Store, PACK_SIZE};
@@ -38,6 +39,7 @@ struct Shared {
     news: Mutex<()>,
     changed: Condvar,
     keep: Keep,
+    copying: Mutex<mirror::Copying>,
     started: Instant,
     clean: Sender<()>,
     online: Mutex<HashMap<u64, Online>>,
@@ -190,6 +192,7 @@ impl Server {
         std::fs::create_dir_all(data)?;
         let lock = File::create(data.join("lock"))?;
         lock.try_lock().ok().context("the data directory is used by another server process")?;
+        mirror::take_over(data)?;
         let _ = std::fs::remove_dir_all(data.join("tmp")); // unfinished uploads from the panel
         let sh = Shared {
             key: load_key(&data.join("key.txt"))?,
@@ -202,6 +205,7 @@ impl Server {
             news: Mutex::default(),
             changed: Condvar::new(),
             keep,
+            copying: Mutex::new(mirror::Copying::load(data)),
             started: Instant::now(),
             clean: tx,
             online: Mutex::default(),
@@ -268,6 +272,8 @@ impl Server {
                 }
             }
         });
+        let sh = self.sh.clone();
+        std::thread::spawn(move || sh.watch_copy());
         accept(&self.listener, |s, peer| {
             let sh = self.sh.clone();
             std::thread::spawn(move || sh.welcome(s, peer));
@@ -536,7 +542,7 @@ impl Shared {
         }
         let space = self.space(who.user.as_ref().map_or("", |u| &u.space))?;
         let (at, rev) = space.meta.mount(&folder)?;
-        Ok((Resp::Hello { folder_id: at.id, rev: rev.saturating_sub(at.offset) }, Session { proto, space, who, at, device, since }))
+        Ok((Resp::Hello { folder_id: space.meta.stamp(at.id)?, rev: rev.saturating_sub(at.offset) }, Session { proto, space, who, at, device, since }))
     }
 
     fn session(&self, c: &mut Conn, s: Session) -> Result<()> {
@@ -609,7 +615,14 @@ impl Shared {
                     let address = self.accounts.mail()?.map(|m| m.address);
                     c.msg(&Resp::Window { code, path: s.at.path.clone(), port: self.web_port.load(Relaxed), address })?
                 }
-                Req::Hello { .. } => bail!("repeated Hello"),
+                Req::Common(id) => c.msg(&Resp::Rev(s.space.meta.common(s.at.id, id)?.saturating_sub(s.at.offset)))?,
+                Req::Mirror { format, id, at } => {
+                    if s.who.device.is_some() {
+                        bail!("a backup server needs the key of the main server");
+                    }
+                    return self.serve_copy(c, format, id, at);
+                }
+                Req::Hello { .. } | Req::Fetch { .. } | Req::Copied(_) => bail!("unexpected answer"),
             }
             c.flush()?;
         }

@@ -230,18 +230,19 @@ async function signIn() {
 
 /** The first administrator account, or recovering it with the server key. */
 function setupGate(st) {
-  const [keyRow, key] = input(st.setup && st.old_password ? T("The current panel password or the access key") : T("The access key from the key.txt file"), { type: "password", autocomplete: "off", spellcheck: "false", required: true });
+  const fresh = st.setup && !st.setup_key;
+  const [keyRow, key] = input(st.setup && st.old_password ? T("The current panel password or the access key") : T("The access key from the key.txt file"), { type: "password", autocomplete: "off", spellcheck: "false", required: !fresh });
   const [mailRow, mail] = input(T("Your e-mail"), { type: "email", autocomplete: "username", required: true });
   const [nameRow, name] = input(T("Name"), { autocomplete: "given-name", maxlength: 80 });
-  const [passRow, pass] = newPassword(T("New password"));
+  const [passRow, pass] = newPassword(st.setup ? T("Password") : T("New password"));
   gate(st.setup ? T("Create the administrator account") : T("Recover the owner's account"),
-    el("p", { class: "soft" }, st.setup
+    el("p", { class: "soft" }, fresh ? T("This server is new. The first account will manage it.") : st.setup
       ? T("The files already on the server and the connected devices will belong to this account.")
       : T("With the server key you can set a new password for the account created first.")),
-    form(T("Set password"), async () => {
+    form(st.setup ? T("Create account") : T("Set password"), async () => {
       await api("setup", null, { key: key.value.trim(), email: mail.value, name: name.value, password: pass.value });
       await start();
-    }, keyRow, st.setup && mailRow, st.setup && nameRow, passRow),
+    }, !fresh && keyRow, st.setup && mailRow, st.setup && nameRow, passRow),
     !st.setup && link(T("Back to signing in"), signIn));
 }
 
@@ -733,7 +734,29 @@ async function adminPage() {
     el("section", {}, el("h2", {}, T("Mail")), el("div", { class: "bar" },
       el("p", {}, m ? T("The server sends e-mails through {}.", m.host) : T("Turned off. Without it, a user who forgets the password has to ask you for a link.")),
       action(m ? T("Change") : T("Set up"), "quiet", mailDialog))),
+    backupSection(a.backup),
   ];
+}
+
+/** The state of the backup server. As long as it is on the screen, it is asked for again every few seconds. */
+function backupSection(first) {
+  const bar = el("div", { class: "bar" }), box = el("section", {}, el("h2", {}, T("Backup server")), bar);
+  const draw = b => bar.replaceChildren(...[
+    el("p", {}, !b ? T("Not connected. A second computer can keep an always current copy of this server. The manual describes how to start it.")
+      : b.current ? T("The copy is up to date.")
+      : b.online ? T("Copying. Left: {}.", size(b.left))
+      : b.last ? T("There is no connection. The last complete copy is from {}.", date(b.last))
+      : T("There is no connection, and the copy has never been complete.")),
+    b && !b.online && action(T("Forget"), "quiet", async () => { await api("admin/forget_backup", null, {}); draw(null); }),
+  ].filter(Boolean));
+  draw(first);
+  const again = async () => {
+    if (!box.isConnected) return;
+    try { draw((await api("admin/users")).backup); } catch { /* the next time */ }
+    setTimeout(again, 5000);
+  };
+  setTimeout(again, 5000);
+  return box;
 }
 
 // ---- navigation ----

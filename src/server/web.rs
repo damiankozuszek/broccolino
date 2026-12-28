@@ -56,6 +56,34 @@ pub(super) fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k, v).unwrap()
 }
 
+fn local_address(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        // 100.64.0.0/10 belongs to private networks like Tailscale.
+        std::net::IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local() || a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64,
+        std::net::IpAddr::V6(a) => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
+    }
+}
+
+/// Whether a host is typed the way it is in one's own network: a local IP address or a name that the internet does not know.
+fn local_host(host: &str) -> bool {
+    if let Ok(a) = host.parse::<std::net::SocketAddr>() {
+        return local_address(a.ip());
+    }
+    let name = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse().or_else(|_| name.parse()) {
+        return local_address(ip);
+    }
+    !name.is_empty() && (!name.contains('.') || [".local", ".lan", ".home", ".internal", ".home.arpa"].iter().any(|e| name.ends_with(e)))
+}
+
+/// The browser is in the network of the server. Behind a proxy its headers have to say the same.
+fn from_own_network(rq: &Request) -> bool {
+    let through = rq.headers().iter().filter(|h| ["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "forwarded"].iter().any(|n| h.field.as_str().as_str().eq_ignore_ascii_case(n)));
+    rq.remote_addr().is_some_and(|a| local_address(a.ip()))
+        && find(rq, "Host").is_some_and(local_host)
+        && through.flat_map(|h| h.value.as_str().split(',')).all(|a| a.trim().parse().is_ok_and(local_address))
+}
+
 /// The language chosen in the panel, or else the one the browser asks for.
 pub(super) fn lang(rq: &Request) -> Lang {
     let chosen = find(rq, "Cookie").and_then(|c| c.split(';').find_map(|c| c.trim().strip_prefix("lang="))).and_then(Lang::from_code);
@@ -397,6 +425,13 @@ impl Panel {
         Ok(())
     }
 
+    /// On a new, empty server the first person in its own network creates the administrator account without the key. From
+    /// the internet a stranger could be faster, and files that are already here must not go to just anybody.
+    fn open_setup(&self, rq: &Request) -> Result<bool> {
+        let new = self.sh.accounts.owner()?.is_none() && !self.sh.data.join("panel.json").exists() && self.sh.space("")?.meta.last("")? == 0;
+        Ok(new && from_own_network(rq))
+    }
+
     /// The server key, or the panel password from before accounts existed.
     fn is_server_owner(&self, secret: &str) -> Result<bool> {
         if util::parse_key(secret).is_ok_and(|k| blake3::hash(&k) == blake3::hash(&self.sh.key)) {
@@ -437,7 +472,7 @@ impl Panel {
                 };
                 let u = tried(
                     self.sh.tries.guard("server key", || {
-                        Ok(if !self.is_server_owner(text("key"))? {
+                        Ok(if !self.open_setup(rq)? && !self.is_server_owner(text("key"))? {
                             None
                         } else if owner.is_some() {
                             acc.owner()?
@@ -513,6 +548,7 @@ impl Panel {
             let me = user.as_ref().map(|u| json!({ "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner(), "avatar": accounts::avatar(u) }));
             return Ok(json!({
                 "setup": self.sh.accounts.owner()?.is_none(),
+                "setup_key": !self.open_setup(rq)?,
                 "old_password": self.sh.data.join("panel.json").exists(),
                 "mail": self.sh.accounts.mail()?.is_some(),
                 "user": me,
@@ -655,7 +691,7 @@ impl Panel {
                     Ok(json!({ "id": u.id, "email": u.email, "name": u.name, "admin": u.admin, "owner": u.owner(), "quota": u.quota, "blocked": u.blocked,
                         "avatar": accounts::avatar(u), "used": used, "created": u.created, "active": u.has_password, "seen": seen }))
                 }).collect::<Result<Vec<Value>>>()?;
-                Ok(json!({ "users": users, "me": me.id, "disk": self.sh.store.disk_bytes() }))
+                Ok(json!({ "users": users, "me": me.id, "disk": self.sh.store.disk_bytes(), "backup": self.sh.copy_state(lang.code()) }))
             }
             (true, "add_user") => {
                 let u = acc.create(text("email"), text("name"), body["admin"] == true, quota(), false).map_err(bad)?;
@@ -687,6 +723,10 @@ impl Panel {
                 Some(m) => json!({ "host": m.host, "port": m.port, "security": m.security, "user": m.user, "from": m.from, "address": m.address, "has_password": !m.password.is_empty() }),
                 None => Value::Null,
             }),
+            (true, "forget_backup") => {
+                self.sh.forget_copy().map_err(|e| Refuse(409, format!("{e:#}")))?;
+                Ok(json!({}))
+            }
             (true, "mail") => {
                 if body["off"] == true {
                     acc.set_mail(None)?;
@@ -735,6 +775,16 @@ fn versions(v: &[Version], keep: Duration) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn own_network_is_recognized() {
+        for h in ["192.168.1.10:7421", "10.0.0.2", "localhost:7421", "nas", "nas.local:7421", "[fd00::1]:7421", "[::1]", "100.100.1.2"] {
+            assert!(super::local_host(h), "{h}");
+        }
+        for h in ["files.example.com", "8.8.8.8:7421", "172.32.0.1", "[2001:db8::1]:443", "100.128.0.1", ""] {
+            assert!(!super::local_host(h), "{h}");
+        }
+    }
+
     use super::*;
 
     #[test]

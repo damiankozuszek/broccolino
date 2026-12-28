@@ -93,7 +93,8 @@ Source: "{#Bin}\broc.exe"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Broccolino"; Filename: "{app}\broc-tray.exe"
 
 [Run]
-Filename: "{app}\broc-tray.exe"; Description: "{cm:Start}"; Flags: nowait postinstall
+; An update started from the program is silent and starts the program itself.
+Filename: "{app}\broc-tray.exe"; Description: "{cm:Start}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\broc-tray.exe"; Parameters: "--uninstall"; Flags: waituntilterminated; RunOnceId: "leave"

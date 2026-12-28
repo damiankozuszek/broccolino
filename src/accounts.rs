@@ -230,6 +230,17 @@ impl Accounts {
         Ok(Accounts { db: Mutex::new(db) })
     }
 
+    /// Grows with every change.
+    pub fn changes(&self) -> u64 {
+        self.db.lock().unwrap().total_changes()
+    }
+
+    /// The number above, and the database as of the same moment.
+    pub fn pin(&self) -> Result<(u64, Connection)> {
+        let c = self.db.lock().unwrap();
+        Ok((c.total_changes(), util::pin_db(Path::new(c.path().context("no folder")?))?))
+    }
+
     fn one(&self, filter: &str, p: impl rusqlite::Params) -> Result<Option<User>> {
         let c = self.db.lock().unwrap();
         let r = c.prepare_cached(&format!("{USER} WHERE {filter}"))?.query_row(p, user).optional()?;

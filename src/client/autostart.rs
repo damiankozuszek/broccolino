@@ -35,6 +35,10 @@ pub fn save(folders: &[PathBuf], tray: &Path) -> Result<()> {
     explorer::register(folders, tray)
 }
 
+pub(super) fn detach(c: &mut std::process::Command) {
+    sys::detach(c)
+}
+
 fn start(tray: &Path) -> Result<()> {
     use std::process::{Command, Stdio};
     let mut c = Command::new(tray);

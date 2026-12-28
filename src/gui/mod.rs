@@ -17,12 +17,14 @@ pub mod tray;
 pub mod tray;
 #[cfg(windows)]
 mod traymenu;
+pub mod update;
 mod versions;
 
 pub use notice::Notice;
 pub use pages::{Page, What};
 pub use setup::Setup;
 pub use share::Share;
+pub use update::Update;
 pub use versions::Versions;
 
 use anyhow::{Context as _, Result};
@@ -54,6 +56,10 @@ pub trait View {
     /// A second window with the same name is not opened; the first one comes to the front.
     fn name(&self) -> String {
         String::new()
+    }
+    /// It is in the middle of something, so opening it again must not start it anew.
+    fn stays(&self) -> bool {
+        false
     }
 }
 
@@ -192,7 +198,9 @@ impl App {
     fn open(&mut self, l: &ActiveEventLoop, view: Box<dyn View>) -> Result<()> {
         let name = view.name();
         if let Some(w) = self.windows.iter_mut().find(|w| !name.is_empty() && w.view.name() == name) {
-            w.view = view;
+            if !w.view.stays() {
+                w.view = view;
+            }
             w.window.set_minimized(false);
             w.window.focus_window();
             w.window.request_redraw();

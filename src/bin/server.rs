@@ -1,7 +1,7 @@
-use broccolino::server::{Keep, Server};
+use broccolino::server::{mirror::Copy, Keep, Server};
 use clap::Parser;
 use anyhow::{Context, Result};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,6 +23,10 @@ struct Args {
     /// How many days to keep previous versions of files
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=36500))]
     keep_versions: u32,
+    /// Be a backup server: keep an always current copy of the server at this address. Its key.txt has to be in the data
+    /// directory. Started later without this option, the copy takes the place of the main server
+    #[arg(long, value_name = "ADDRESS")]
+    copy_of: Option<String>,
     /// Reclaim space right after start (normally once a day)
     #[arg(long)]
     clean_now: bool,
@@ -40,6 +44,14 @@ fn main() -> Result<()> {
     };
     let days = |d: u32| Duration::from_secs(d as u64 * 86400);
     let keep = Keep { deleted: days(a.keep_deleted), versions: days(a.keep_versions), ..Default::default() };
+    if let Some(server) = &a.copy_of {
+        let c = Copy::open(&data, server, keep)?;
+        println!("Broccolino {} keeps a copy of {server}", broccolino::VERSION);
+        // Only for --check: nobody can work with a copy.
+        let l = TcpListener::bind(&a.listen)?;
+        std::thread::spawn(move || l.incoming().for_each(drop));
+        c.run();
+    }
     let s = Server::bind(&data, &a.listen, keep)?;
     if a.clean_now {
         s.clean_now();

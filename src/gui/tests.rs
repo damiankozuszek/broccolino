@@ -149,7 +149,7 @@ impl Shown_ {
 
     /// Long texts of some languages must not push the buttons onto each other or out of the window.
     fn check_buttons(&self, name: &str) {
-        let all: Vec<_> = self.h.query_all_by_role(egui::accesskit::Role::Button).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect();
+        let all: Vec<_> = self.h.query_all_by_role(egui::accesskit::Role::Button).chain(self.h.query_all_by_role(egui::accesskit::Role::ComboBox)).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect();
         let width = self.h.ctx.content_rect().right() - EDGE;
         for (i, (text, r)) in all.iter().enumerate() {
             assert!(r.left() >= EDGE - 1.0 && r.right() <= width + 1.0, "{name}, {}: {text:?} does not fit", Lang::own().code());
@@ -315,13 +315,57 @@ fn connecting() {
     });
 }
 
+/// A page that pretends to be the list of versions; the installer comes slowly.
+fn releases() -> std::net::SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let head = crate::net::read_head(&mut s).unwrap();
+                if !head.starts_with("GET /latest ") {
+                    write!(s, "HTTP/1.0 200 OK\r\nContent-Length: 10000000\r\n\r\n").unwrap();
+                    s.write_all(&[0; 4_200_000]).unwrap();
+                    return std::thread::sleep(Duration::from_secs(5));
+                }
+                let names = ["Broccolino-client-99.1.0.exe", "Broccolino-client-99.1.0.dmg", "broccolino-client_99.1.0_amd64.deb", "broccolino-client_99.1.0_arm64.deb"];
+                let files: Vec<Value> = names.iter().map(|n| json!({ "name": n, "size": 10_000_000, "digest": "sha256:00", "browser_download_url": format!("http://{at}/file") })).collect();
+                write!(s, "HTTP/1.0 200 OK\r\n\r\n{}", json!({ "tag_name": "v99.1.0", "assets": files })).unwrap();
+            });
+        }
+    });
+    at
+}
+
+#[test]
+fn updating() {
+    use crate::i18n::{fill, tr};
+    // No other test reads it.
+    std::env::set_var("BROCCOLINO_UPDATES", format!("http://{}/latest", releases()));
+    in_all_languages(|| {
+        let mut s = Shown_::new(Update::new());
+        s.wait("99.1.0");
+        assert!(s.h.query_by_label(&tr("Update")).is_none(), "this copy was not installed");
+        s.wait(&tr("Download page"));
+        let mut u = Update::new();
+        u.able = |_| true;
+        let mut s = Shown_::new(u);
+        s.wait("99.1.0");
+        s.picture("update");
+        s.click(&tr("Update"));
+        s.wait(&fill("Downloading: {} of {}", &[&crate::util::size(4_200_000), &crate::util::size(10_000_000)]));
+        assert!(s.h.state().stays());
+        s.picture("update-progress");
+    });
+}
+
 #[test]
 fn menu() {
     in_all_languages(|| {
         // No folder is connected in tests: the menu offers to connect one and to quit.
         let rows = service::rows();
         assert!(matches!(&rows[0], Row::Status(Mood::Busy, _)));
-        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Item(..))).count(), 2);
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Item(..))).count(), 2 + update::offered().is_some() as usize);
         assert!(service::summary().1.starts_with("Broccolino: "));
     });
 }

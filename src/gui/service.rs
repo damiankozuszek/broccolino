@@ -45,6 +45,7 @@ pub enum Command {
     /// The number of a folder.
     Open(usize),
     Setup(usize),
+    Update,
     Quit,
 }
 
@@ -117,11 +118,16 @@ pub(super) fn set_language(l: Option<Lang>) -> Result<()> {
 }
 
 /// A short message in the corner of the screen.
-fn note(text: String) {
+pub(super) fn note(text: String) {
     #[cfg(windows)]
     NOTES.lock().unwrap().push(text);
     #[cfg(not(windows))]
     open::notify(&text);
+    send(Event::Tray);
+}
+
+/// The menu has to show a new version, or to stop showing it.
+pub(super) fn updates() {
     send(Event::Tray);
 }
 
@@ -293,6 +299,9 @@ pub(super) fn rows() -> Vec<Row> {
         }
     }
     rows.push(Row::Line);
+    if let Some(v) = update::offered() {
+        rows.push(Row::Item(Command::Update, fill("Update to version {}", &[&v])));
+    }
     rows.push(Row::Item(Command::Quit, tr("Quit")));
     ask_account(false);
     rows
@@ -327,6 +336,7 @@ pub(super) fn command(c: Command) {
             }
         }
         Command::Setup(i) => setup(folder(i)),
+        Command::Update => show(Update::new),
         Command::Quit => send(Event::Quit),
     }
 }
@@ -400,6 +410,16 @@ pub(super) fn obey(o: Order) {
                 });
             }
         }
+    }
+}
+
+/// Says how the update went.
+pub fn updated(version: &str, done: bool) {
+    if done {
+        note(fill("Broccolino has been updated to version {}.", &[version]));
+    } else {
+        let t = fill("Version {} could not be installed, so the previous one goes on working. Try again, or download the installer from the page {}", &[version, crate::client::update::PAGE]);
+        show(|| Notice(t));
     }
 }
 

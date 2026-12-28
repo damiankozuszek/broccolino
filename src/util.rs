@@ -80,6 +80,23 @@ pub fn write_private(p: &std::path::Path, b: &[u8]) -> io::Result<()> {
     f.sync_all()
 }
 
+/// A connection that sees the database as it is now, whatever anybody writes later.
+pub fn pin_db(p: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
+    let c = rusqlite::Connection::open(p)?;
+    c.busy_timeout(Duration::from_secs(30))?;
+    c.execute_batch("BEGIN")?;
+    c.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
+    Ok(c)
+}
+
+/// Copies such a picture to another file.
+pub fn copy_db(from: rusqlite::Connection, to: &std::path::Path) -> anyhow::Result<()> {
+    let mut to = rusqlite::Connection::open(to)?;
+    rusqlite::backup::Backup::new(&from, &mut to)?.run_to_completion(1 << 14, Duration::ZERO, None)?;
+    to.pragma_update(None, "journal_mode", "DELETE")?; // one file, without a journal beside it
+    Ok(())
+}
+
 /// Lowercase without accents, always character for character: "Łukasz" is found by "luk", and "Café" by "cafe".
 pub fn fold(s: &str) -> String {
     s.chars().map(|c| match c.to_lowercase().next().unwrap_or(c) {

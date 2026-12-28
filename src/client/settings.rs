@@ -2,7 +2,7 @@
 use super::*;
 use crate::i18n::Lang;
 
-/// Lists of texts under these names: `Folders`, `Server`, `Email`, `Language`.
+/// Lists of texts under these names: `Folders`, `Server`, `Email`, `Language`, `Skip`.
 fn read(name: &str) -> Result<Vec<String>> {
     sys::read(name)
 }
@@ -25,6 +25,15 @@ pub fn remember(login: Option<(&str, &str)>) -> Result<()> {
     let list = |s: Option<&str>| s.map(|s| vec![s.to_string()]).unwrap_or_default();
     write("Server", &list(login.map(|l| l.0)))?;
     write("Email", &list(login.map(|l| l.1)))
+}
+
+/// The version the user does not want to install.
+pub fn skipped() -> String {
+    one("Skip")
+}
+
+pub fn skip(version: &str) -> Result<()> {
+    write("Skip", &[version.to_string()])
 }
 
 /// Folders synchronized in the background.
