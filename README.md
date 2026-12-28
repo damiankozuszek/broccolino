@@ -1,57 +1,67 @@
-<p align="center"><img src="docs/img/hero.svg" width="100%" alt="Broccolino: Twoje pliki na Twoim serwerze"></p>
+<p align="center"><img src="docs/img/hero.svg" width="100%" alt="Broccolino: your files on your server"></p>
 
 <p align="center">
-<a href="#instalacja"><img src="docs/img/p-instalacja.svg" alt="Instalacja"></a>
-<a href="#windows"><img src="docs/img/p-windows.svg" alt="Windows"></a>
-<a href="docs/instrukcja.md"><img src="docs/img/p-instrukcja.svg" alt="Instrukcja"></a>
-<a href="#plany"><img src="docs/img/p-plany.svg" alt="Lista zadań"></a>
+<a href="#server"><img src="docs/img/b-server.svg" alt="Server"></a>
+<a href="#programs"><img src="docs/img/b-programs.svg" alt="Programs"></a>
+<a href="docs/manual.md"><img src="docs/img/b-manual.svg" alt="Manual"></a>
+<a href="#to-do"><img src="docs/img/b-to-do.svg" alt="To do"></a>
 </p>
 
-<p align="center"><img src="docs/img/mozliwosci.svg" width="100%" alt="Szybkość: zmiana w dużym pliku wysyła tylko zmieniony fragment. Dysk wirtualny w Windows. Panel WWW z edytorem Markdown, koszem, wersjami i wyszukiwaniem. Udostępnianie osobom i linkiem. Dysk sieciowy WebDAV. Szyfrowane połączenia i osobne konta."></p>
+<p align="center"><img src="docs/img/features.svg" width="100%" alt="Speed: a change in a big file sends only the changed piece. Programs for Windows, macOS and Linux with the same look. A web panel with an editor, documents, trash and search. Sharing with people and by links. A WebDAV network drive. Encrypted connections and separate accounts."></p>
 
 > [!TIP]
-> To wczesna wersja. Nie trzymaj w niej jeszcze jedynej kopii ważnych plików.
+> This is an early version. Do not keep the only copy of important files in it yet.
 
-<a id="instalacja"></a>
-<p><img src="docs/img/instalacja.svg" width="100%" alt="Instalacja serwera"></p>
+<a id="server"></a>
+<p><img src="docs/img/server.svg" width="100%" alt="Installing the server"></p>
 
-Potrzebny jest Docker z Compose. Skopiuj [`compose.yaml`](compose.yaml) do pustego katalogu na serwerze i uruchom w nim:
+You need Docker with Compose. Copy [`compose.yaml`](compose.yaml) to an empty directory on the server and run there:
 
 ```bash
 docker compose up -d
 docker compose exec broccolino cat /data/key.txt
 ```
 
-Drugie polecenie pokazuje klucz serwera. Podaj go w panelu `http://ADRES_SERWERA:7421`, zakładając konto administratora,
-i zachowaj jego kopię. Aktualizacja to `docker compose pull && docker compose up -d`.
+The second command shows the server key. Enter it in the panel at `http://SERVER_ADDRESS:7421` when creating the administrator
+account, and keep a copy of it. To update: `docker compose pull && docker compose up -d`.
 
-Do internetu wystawiaj panel tylko [przez proxy z HTTPS](docs/instrukcja.md#dostęp-z-internetu).
+Expose the panel to the internet only [through a proxy with HTTPS](docs/manual.md#access-from-the-internet).
 
-<a id="windows"></a>
-<p><img src="docs/img/windows.svg" width="100%" alt="Program dla Windows"></p>
+<a id="programs"></a>
+<p><img src="docs/img/programs.svg" width="100%" alt="Programs for the computer"></p>
 
-Pobierz `Broccolino-client-….exe` z [wydań](https://github.com/damiankozuszek/broccolino/releases), uruchom i zaloguj się swoim
-e-mailem. W Eksploratorze pojawi się dysk ze wszystkimi plikami. „Zawsze zachowuj na tym urządzeniu” trzyma wybrane także
-bez internetu. Prawym przyciskiem udostępnisz plik albo przywrócisz jego poprzednią wersję.
+Download the installer from the [releases](https://github.com/damiankozuszek/broccolino/releases), run it and sign in with your e-mail.
 
-<p><img src="docs/img/instrukcja.svg" width="100%" alt="Instrukcja"></p>
-
-| Temat | |
+| System | File |
 |---|---|
-| [Panel WWW](docs/instrukcja.md#panel-www) | pliki, przenoszenie, edytor, podgląd PDF i Office, wyszukiwanie |
-| [Konta](docs/instrukcja.md#konta) | użytkownicy, limity miejsca, hasła |
-| [Udostępnianie](docs/instrukcja.md#udostępnianie) | osobom i linkiem publicznym |
-| [Dysk sieciowy](docs/instrukcja.md#dysk-sieciowy-webdav) | WebDAV bez instalowania programu |
-| [Wiersz poleceń](docs/instrukcja.md#klient-w-wierszu-poleceń) | Windows i Linux |
-| [Wersje i kosz](docs/instrukcja.md#wersje-i-kosz) | odzyskiwanie plików |
-| [Jak to działa](docs/instrukcja.md#jak-to-działa) | budowa i gwarancje |
+| Windows 10 and 11 | `Broccolino-client-….exe` |
+| macOS 11 and newer | `Broccolino-client-….dmg` |
+| Debian and Ubuntu | `broccolino-client_…_amd64.deb` |
+| Other Linux | `broccolino-linux-x86_64.tar.gz` |
 
-<a id="plany"></a>
-<p><img src="docs/img/plany.svg" width="100%" alt="Lista zadań"></p>
+A folder with your files from the server appears on the computer. The right mouse button shares a file or restores its previous
+version. On Windows, files take up space only once you open them. The panel and the programs speak English and Polish,
+following the system.
 
-- [ ] Tworzenie kopii zapasowej serwera i odzyskiwanie z niej
-- [ ] Sprawdzanie spójności danych na serwerze
-- [ ] Szyfrowanie danych na dysku serwera
-- [ ] Aplikacje mobilne
+<p><img src="docs/img/manual.svg" width="100%" alt="Manual"></p>
+
+| Topic | |
+|---|---|
+| [Web panel](docs/manual.md#web-panel) | files, moving, editor, PDF and Office, search |
+| [Accounts](docs/manual.md#accounts) | users, space limits, passwords |
+| [Sharing](docs/manual.md#sharing) | with people and by public links |
+| [Desktop program](docs/manual.md#desktop-program) | Windows, macOS and Linux |
+| [Network drive](docs/manual.md#network-drive-webdav) | WebDAV without installing the program |
+| [Command line](docs/manual.md#command-line) | for scripts and servers |
+| [Versions and trash](docs/manual.md#versions-and-trash) | getting files back |
+| [How it works](docs/manual.md#how-it-works) | design and guarantees |
+
+<a id="to-do"></a>
+<p><img src="docs/img/to-do.svg" width="100%" alt="To do"></p>
+
+- [ ] Backing up the server and restoring it
+- [ ] Checking the consistency of the data on the server
+- [ ] Encrypting the data on the server disk
+- [ ] Mobile applications
 
 [MIT](LICENSE)

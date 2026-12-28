@@ -1,7 +1,7 @@
-"""Pomiar wydajności na prawdziwych binariach, serwer i dwa klienty na tej samej maszynie.
+"""Measures the speed of the real programs, with the server and two clients on the same machine.
 
-Użycie: python tools/bench.py KATALOG_Z_BINARIAMI [rozmiar_dużego_pliku_MB]
-Dane trafiają do katalogu tymczasowego i są po pomiarze usuwane.
+Usage: python tools/bench.py FOLDER_WITH_PROGRAMS [size_of_the_big_file_MB]
+The data goes to a temporary folder and is removed afterwards.
 """
 import filecmp, os, pathlib, random, shutil, subprocess, sys, tempfile, time
 
@@ -27,15 +27,15 @@ def broc(*a):
 
 
 def row(name, t, mb=None, files=None):
-    extra = f"{mb / t:8.0f} MB/s" if mb else f"{files / t:8.0f} plików/s" if files else ""
+    extra = f"{mb / t:8.0f} MB/s" if mb else f"{files / t:8.0f} files/s" if files else ""
     print(f"{name:44}{t:8.2f} s {extra}", flush=True)
 
 
 def same(a, b):
     names = lambda r: sorted(p.relative_to(r) for p in r.rglob("*") if p.is_file() and ".broccolino" not in p.parts)
     n = names(a)
-    assert n == names(b), "różne listy plików"
-    assert all(filecmp.cmp(a / x, b / x, shallow=False) for x in n), "różna treść"
+    assert n == names(b), "different lists of files"
+    assert all(filecmp.cmp(a / x, b / x, shallow=False) for x in n), "different content"
 
 
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="brocbench"))
@@ -49,54 +49,54 @@ try:
 
     n = 10000
     for i in range(n):
-        p = a / "male" / str(i // 200)
+        p = a / "small" / str(i // 200)
         p.mkdir(parents=True, exist_ok=True)
         (p / f"{i}.dat").write_bytes(rnd.randbytes(rnd.randint(500, 20000)))
     t = time.perf_counter()
-    shutil.copytree(a / "male", tmp / "kopia")
-    row("10 000 małych: zwykła kopia lokalna", time.perf_counter() - t, files=n)
-    row("10 000 małych: wysyłanie", broc("sync", a)[0], files=n)
-    row("10 000 małych: pobieranie", broc("sync", b)[0], files=n)
-    row("nic się nie zmieniło", min(broc("sync", a)[0] for _ in range(3)))
+    shutil.copytree(a / "small", tmp / "copy")
+    row("10,000 small files: plain local copy", time.perf_counter() - t, files=n)
+    row("10,000 small files: upload", broc("sync", a)[0], files=n)
+    row("10,000 small files: download", broc("sync", b)[0], files=n)
+    row("nothing changed", min(broc("sync", a)[0] for _ in range(3)))
 
-    big = a / "duzy.bin"
+    big = a / "big.bin"
     with open(big, "wb") as f:
         for _ in range(big_mb // 16):
             f.write(rnd.randbytes(16 << 20))
-    row(f"{big_mb} MB w jednym pliku: wysyłanie", broc("sync", a)[0], mb=big_mb)
-    row(f"{big_mb} MB w jednym pliku: pobieranie", broc("sync", b)[0], mb=big_mb)
+    row(f"{big_mb} MB in one file: upload", broc("sync", a)[0], mb=big_mb)
+    row(f"{big_mb} MB in one file: download", broc("sync", b)[0], mb=big_mb)
 
     with open(big, "r+b") as f:
         f.seek(big_mb << 19)
-        f.write(b"zmiana w srodku")
+        f.write(b"change in middle")
     t, out = broc("sync", a)
-    row("zmiana 15 bajtów w dużym: wysyłanie", t)
+    row("change of 15 bytes in the big one: upload", t)
     print("   ", out)
-    row("zmiana 15 bajtów w dużym: pobieranie", broc("sync", b)[0])
+    row("change of 15 bytes in the big one: download", broc("sync", b)[0])
 
-    (a / "male").rename(a / "przeniesione")
+    (a / "small").rename(a / "moved")
     t, out = broc("sync", a)
-    row("zmiana nazwy folderu z 10 000 plików: wysłanie", t)
+    row("rename of a folder with 10,000 files: send", t)
     print("   ", out)
-    row("zmiana nazwy folderu z 10 000 plików: odbiór", broc("sync", b)[0])
-    row("zmiana nazwy pliku %d MB: wysłanie" % big_mb, (big.rename(a / "inny.bin"), broc("sync", a)[0])[1])
-    row("zmiana nazwy pliku %d MB: odbiór" % big_mb, broc("sync", b)[0])
+    row("rename of a folder with 10,000 files: receive", broc("sync", b)[0])
+    row("rename of a %d MB file: send" % big_mb, (big.rename(a / "other.bin"), broc("sync", a)[0])[1])
+    row("rename of a %d MB file: receive" % big_mb, broc("sync", b)[0])
 
-    (a / "plaski").mkdir()
+    (a / "flat").mkdir()
     for i in range(3000):
-        (a / "plaski" / f"{i}.dat").write_bytes(rnd.randbytes(5000))
-    row("3 000 plików w jednym folderze: wysyłanie", broc("sync", a)[0], files=3000)
-    row("3 000 plików w jednym folderze: pobieranie", broc("sync", b)[0], files=3000)
-    (a / "plaski").rename(a / "plaski2")
+        (a / "flat" / f"{i}.dat").write_bytes(rnd.randbytes(5000))
+    row("3,000 files in one folder: upload", broc("sync", a)[0], files=3000)
+    row("3,000 files in one folder: download", broc("sync", b)[0], files=3000)
+    (a / "flat").rename(a / "flat2")
     broc("sync", a)
-    row("zmiana nazwy tego folderu: odbiór", broc("sync", b)[0])
+    row("rename of that folder: receive", broc("sync", b)[0])
     same(a, b)
 
-    # Zabijamy klienta i serwer w trakcie transferu, potem kończymy normalnie.
-    (a / "nowy").mkdir()
+    # Kills the client and the server during the transfer, and then finishes normally.
+    (a / "new").mkdir()
     for i in range(300):
-        (a / "nowy" / f"{i}.dat").write_bytes(rnd.randbytes(3000))
-    with open(a / "nowy" / "drugi.bin", "wb") as f:
+        (a / "new" / f"{i}.dat").write_bytes(rnd.randbytes(3000))
+    with open(a / "new" / "second.bin", "wb") as f:
         for _ in range(16):
             f.write(rnd.randbytes(16 << 20))
     for side in (a, b):
@@ -108,7 +108,7 @@ try:
             srv = server(tmp)
         broc("sync", side)
     same(a, b)
-    print("Zabicie procesów w trakcie transferu: dane po obu stronach identyczne")
+    print("Processes killed during the transfer: identical data on both sides")
 finally:
     srv.kill()
     srv.wait()

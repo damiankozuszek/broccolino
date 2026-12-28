@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 const GROUP_BYTES: u64 = 512 << 20;
 
-/// Plik składany w katalogu tymczasowym przed atomową podmianą.
+/// A file assembled in the temporary directory before the atomic swap.
 struct Target {
     tmp: PathBuf,
     size: u64,
@@ -36,7 +36,7 @@ type Needs = HashMap<Hash, Vec<(usize, u64)>>;
 fn deliver(targets: &[Target], needs: &Needs, h: &Hash, raw: &[u8]) -> Result<()> {
     for &(t, off) in &needs[h] {
         let g = targets[t].file.lock().unwrap();
-        util::pwrite(g.as_ref().context("plik tymczasowy zamknięty")?, raw, off)?;
+        util::pwrite(g.as_ref().context("temporary file closed")?, raw, off)?;
         drop(g);
         targets[t].done(1)?;
     }
@@ -71,7 +71,7 @@ impl Client {
             }
             page = self.net.changes(since)?;
         }
-        // Ścieżka zmieniona między stronami występuje dwa razy; liczy się nowsza wersja.
+        // A path changed between pages appears twice; the newer version counts.
         let mut seen = HashSet::new();
         all.reverse();
         all.retain(|c| seen.insert(c.path.clone()));
@@ -86,9 +86,9 @@ impl Client {
             let again: Vec<Change> = self.st.deferred.values().cloned().collect();
             self.apply(again, None)?;
         }
-        // Przeniesienia („usuń + dodaj" tej samej treści) idą razem i na początku, inaczej
-        // pliki zostałyby skasowane w jednej grupie i pobrane od nowa w następnej.
-        // Kolejność jest bezpieczna: wpis z nowszą rewizją zostanie dalej pominięty.
+        // Moves ("delete + add" of the same content) go together and first, otherwise the files would be deleted in
+        // one group and downloaded again in the next. The order is safe: an entry with a newer revision will be
+        // skipped later on.
         let dels: HashSet<&[ChunkRef]> = all
             .iter()
             .filter(|c| c.content.is_none())
@@ -115,8 +115,8 @@ impl Client {
         Ok(())
     }
 
-    /// Nanosi grupę zmian: najpierw komplet danych do plików tymczasowych,
-    /// potem usunięcia, na końcu podmiana plików.
+    /// Applies a group of changes: first all the data into temporary files, then deletions, and the file swaps
+    /// last.
     fn apply(&mut self, group: Vec<Change>, cursor: Option<u64>) -> Result<()> {
         let mut up = Update { cursor, undefer: group.iter().map(|c| c.path.clone()).collect(), ..Default::default() };
         let (mut dels, mut puts) = (Vec::new(), Vec::new());
@@ -125,19 +125,19 @@ impl Client {
                 continue;
             }
             if self.st.map.get(&c.path).is_some_and(|e| e.rev >= c.rev) {
-                continue; // nasza własna zmiana
+                continue; // our own change
             }
             if c.content.is_some() {
                 puts.push(c)
             } else if self.st.map.contains_key(&c.path) {
-                dels.push(c) // nieznanego pliku i tak nie wolno nam usunąć
+                dels.push(c) // we may not delete an unknown file anyway
             }
         }
-        dels.sort_by(|a, b| b.path.cmp(&a.path)); // dzieci przed rodzicami
-        puts.sort_by(|a, b| a.path.cmp(&b.path)); // rodzice przed dziećmi
+        dels.sort_by(|a, b| b.path.cmp(&a.path)); // children before parents
+        puts.sort_by(|a, b| a.path.cmp(&b.path)); // parents before children
         self.drop_uncreatable(&dels, &mut puts, &mut up);
 
-        // Co już mamy na dysku? Wtedy wystarczy odnotować wersję.
+        // What do we already have on the disk? Then it is enough to note the version.
         let gone: HashSet<String> = dels.iter().map(|c| c.path.to_lowercase()).collect();
         let have: Vec<Option<Entry>> = puts.par_iter().map(|c| self.already_here(c, &gone)).collect();
         let mut todo = Vec::new();
@@ -147,7 +147,7 @@ impl Client {
                 None => todo.push(c),
             }
         }
-        util::trace("pobieranie: porównanie z dyskiem");
+        util::trace("download: comparing with the disk");
         let mut moved = HashSet::new();
         let mut placed = HashSet::new();
         for (path, entry) in self.reuse_moved(&dels, &todo, &gone) {
@@ -160,12 +160,12 @@ impl Client {
         }
         self.stats.downloaded_files += placed.len();
         todo.retain(|c| !placed.contains(&c.path));
-        util::trace("pobieranie: przeniesienie lokalnych");
+        util::trace("download: moving local files");
         let staged = self.new_dirs(&todo, &moved, &gone);
         let fids = self.fetch(&todo, &moved, &staged)?;
-        util::trace("pobieranie: trwały zapis (bariera)");
+        util::trace("download: durable write (barrier)");
 
-        // Typowe przypadki (plik nietknięty lokalnie) idą równolegle, reszta po kolei.
+        // The typical cases (a file not touched here) go in parallel, the rest one by one.
         let easy: Vec<bool> = util::par_by_dir(&dels, |c| &c.path, |c| self.delete_clean(&c.path));
         for (c, done) in dels.into_iter().zip(easy) {
             self.stats.deleted_local += done as usize;
@@ -174,7 +174,7 @@ impl Client {
                 Err(_) => up.defer.push(c),
             }
         }
-        util::trace("pobieranie: usunięcia");
+        util::trace("download: deletions");
         let mut parents = HashSet::new();
         let todo = self.place_dirs(&staged, todo, &fids, &mut parents, &mut up);
         let todo: Vec<(Change, bool)> = todo
@@ -195,15 +195,14 @@ impl Client {
                 Err(_) => up.defer.push(c),
             }
         }
-        util::trace("pobieranie: podmiana plików");
-        self.mark(&up.entries); // dopiero teraz, bo przeniesienie na miejsce zdejmuje oznaczenie
+        util::trace("download: swapping files");
+        self.mark(&up.entries); // only now, because moving into place takes the mark off
         self.st.apply(up)?;
-        util::trace("pobieranie: zapis stanu");
+        util::trace("download: saving the state");
         Ok(())
     }
 
-    /// Odkłada pliki, których ten system nie potrafi przechować: niedozwolone
-    /// nazwy oraz pary różniące się tylko wielkością liter.
+    /// Puts aside files this system cannot store: forbidden names and pairs that differ only in letter case.
     fn drop_uncreatable(&self, dels: &[Change], puts: &mut Vec<Change>, up: &mut Update) {
         let mut twins: HashMap<String, String> = HashMap::new();
         if CASE_INSENSITIVE && puts.iter().any(|c| !self.st.map.contains_key(&c.path)) {
@@ -241,7 +240,7 @@ impl Client {
             chunks: ct.chunks.clone(),
         };
         if CASE_INSENSITIVE && gone.contains(&c.path.to_lowercase()) {
-            return None; // zmiana wielkości liter: na dysku leży jeszcze stara nazwa
+            return None; // a change of letter case: the old name is still on the disk
         }
         if ct.kind == Kind::Dir {
             return m.is_dir().then(|| entry(&m, 0));
@@ -262,9 +261,9 @@ impl Client {
         (local.chunks == ct.chunks && util::mtime_ns(&after) == util::mtime_ns(&m)).then(|| entry(&m, local.fid))
     }
 
-    /// Zmiana nazwy na innym urządzeniu to para „usuń + dodaj" z tą samą treścią.
-    /// Nietknięty plik lokalny przenosimy bez kopiowania: od razu na miejsce
-    /// (wynik z `Entry`), a jeśli jest zajęte, to do `tmp` (wynik z `None`).
+    /// A rename on another device is a "delete + add" pair with the same content. An untouched local file is moved
+    /// without copying: straight into place (a result with an `Entry`) or, if that is taken, to `tmp` (a result
+    /// with `None`).
     fn reuse_moved(&mut self, dels: &[Change], todo: &[Change], gone: &HashSet<String>) -> Vec<(String, Option<Entry>)> {
         let mut pairs: Vec<(&str, &Change)> = Vec::new();
         {
@@ -276,7 +275,7 @@ impl Client {
             }
             for c in todo {
                 let Some(v) = from.get_mut(&c.content.as_ref().unwrap().chunks[..]).filter(|v| !v.is_empty()) else { continue };
-                // Przy identycznych plikach wybierz ten o tej samej nazwie.
+                // Among identical files pick the one with the same name.
                 let name = |p: &str| p.rsplit('/').next().unwrap().to_owned();
                 let i = if v.len() == 1 { 0 } else { v.iter().position(|p| name(p) == name(&c.path)).unwrap_or(0) };
                 pairs.push((v.swap_remove(i), c));
@@ -299,7 +298,7 @@ impl Client {
         let jobs: Vec<(&str, &Change, bool)> = pairs
             .into_iter()
             .map(|(old, c)| {
-                // Katalog docelowy, który sam jest usuwany lub zmienia wielkość liter, obsłuży `tmp`.
+                // A target directory that is itself being deleted or changing letter case is handled through `tmp`.
                 let busy = c.path.rsplit_once('/').is_some_and(|(d, _)| leads_through(d, gone));
                 (old, c, !busy && self.make_parents(&c.path, &mut parents).is_ok())
             })
@@ -329,8 +328,8 @@ impl Client {
         out
     }
 
-    /// Składa pliki w `tmp`: z bloków obecnych lokalnie (przeniesienia, drobne
-    /// edycje, przerwane pobieranie), a resztę pobiera.
+    /// Assembles files in `tmp`: from chunks present here (moves, small edits, an interrupted download), and
+    /// downloads the rest.
     fn fetch(&mut self, todo: &[Change], moved: &HashSet<String>, staged: &HashSet<String>) -> Result<HashMap<String, i64>> {
         let files: Vec<&Change> = todo.iter().filter(|c| c.content.as_ref().unwrap().kind == Kind::File && !moved.contains(&c.path)).collect();
         if files.is_empty() {
@@ -371,7 +370,7 @@ impl Client {
             })
             .collect();
 
-        util::trace("pobieranie: pliki tymczasowe");
+        util::trace("download: temporary files");
         let (mut targets, mut needs, mut want) = (Vec::new(), Needs::new(), Vec::new());
         for (i, (p, c)) in prepared.into_iter().zip(&files).enumerate() {
             let (t, ok) = p?;
@@ -403,8 +402,8 @@ impl Client {
             }
         }
         let this = &*self;
-        // `par_bridge` rozdaje bloki po kolei. Zwykły `par_iter` zaczynałby od środka
-        // pliku, a NTFS musi wtedy najpierw wyzerować wszystko przed tym miejscem.
+        // `par_bridge` hands the chunks out in order. A plain `par_iter` would start in the middle of the file, and
+        // NTFS would then have to zero everything before that point first.
         let copied: HashSet<Hash> = want
             .iter()
             .par_bridge()
@@ -413,7 +412,7 @@ impl Client {
                 let mut b = vec![0; *len as usize];
                 let ok = File::open(this.abs(p)).and_then(|f| util::pread(&f, &mut b, *off)).is_ok();
                 if !ok || chunk::hash(&b) != *h {
-                    return Ok(None); // lokalny plik zmienił się od ostatniej synchronizacji
+                    return Ok(None); // the local file has changed since the last synchronization
                 }
                 deliver(&targets, &needs, h, &b)?;
                 Ok(Some(*h))
@@ -429,15 +428,15 @@ impl Client {
             }
         }
         want.retain(|w| !self.inline.contains_key(&w.0));
-        util::trace("pobieranie: bloki z lokalnych plików");
+        util::trace("download: chunks from local files");
         if !want.is_empty() {
             self.net.download(&want, |h, raw| deliver(&targets, &needs, &h, raw))?;
             self.stats.bytes_down += want.iter().map(|w| w.1 as u64).sum::<u64>();
         }
-        util::trace("pobieranie: transfer i zapis");
+        util::trace("download: transfer and writing");
         for t in &targets {
             if t.left.load(Acquire) != 0 || std::fs::metadata(&t.tmp)?.len() != t.size {
-                bail!("niekompletny plik po pobraniu");
+                bail!("the file is incomplete after the download");
             }
         }
         util::barrier(&dir)?;
@@ -452,9 +451,10 @@ impl Client {
         Ok(light)
     }
 
-    /// Na dysku wirtualnym większość plików powstaje bez treści. Zwraca te, które trzeba
-    /// pobrać, identyfikatory gotowych i wybór użytkownika do przeniesienia na nową wersję.
+    /// On a virtual drive most files are created without content. Returns those that must be downloaded, the
+    /// identifiers of the finished ones and the user's choice to carry over to the new version.
     #[allow(clippy::type_complexity)]
+    #[cfg_attr(not(windows), allow(unused_mut))]
     fn without_content<'a>(&self, files: Vec<&'a Change>, staged: &HashSet<String>) -> Result<(Vec<&'a Change>, HashMap<String, i64>, HashMap<String, bool>)> {
         let (mut fids, mut pins) = (HashMap::new(), HashMap::new());
         let Some(cl) = &self.cloud else { return Ok((files, fids, pins)) };
@@ -475,7 +475,7 @@ impl Client {
         for (d, v) in dirs {
             for e in std::fs::read_dir(&d)?.flatten() {
                 if v.iter().any(|x| e.file_name() == x.0.as_str()) {
-                    std::fs::remove_file(e.path())?; // resztka po przerwanej próbie
+                    std::fs::remove_file(e.path())?; // a leftover from an interrupted attempt
                 }
             }
             let items: Vec<(String, &Content)> = v.iter().map(|(n, c)| (n.clone(), c.content.as_ref().unwrap())).collect();
@@ -492,8 +492,8 @@ impl Client {
         Ok((full, fids, pins))
     }
 
-    /// Foldery, których jeszcze nie ma na dysku. Składamy je w całości na boku
-    /// i przenosimy jedną operacją zamiast osobno dla każdego pliku.
+    /// Folders that are not on the disk yet. We assemble them whole on the side and move them with one operation
+    /// instead of one per file.
     fn new_dirs(&self, todo: &[Change], moved: &HashSet<String>, gone: &HashSet<String>) -> HashSet<String> {
         let files = todo.iter().filter(|c| c.content.as_ref().unwrap().kind == Kind::File && !moved.contains(&c.path));
         let dirs: HashSet<&str> = files.filter_map(|c| c.path.rsplit_once('/')).map(|x| x.0).collect();
@@ -505,7 +505,7 @@ impl Client {
         self.tmp_dir().join(format!("d{}", &util::to_hex(&chunk::hash(dir.as_bytes()))[..32]))
     }
 
-    /// Wstawia skompletowane foldery. Zwraca zmiany, które trzeba nanieść pojedynczo.
+    /// Puts the assembled folders in place. Returns the changes that must be applied one by one.
     fn place_dirs(
         &mut self, staged: &HashSet<String>, todo: Vec<Change>, fids: &HashMap<String, i64>, parents: &mut HashSet<String>, up: &mut Update,
     ) -> Vec<Change> {
@@ -519,7 +519,7 @@ impl Client {
         for (d, names) in files {
             match self.place_dir(d, &names, parents) {
                 Ok(v) => placed.extend(v),
-                // np. ktoś właśnie utworzył ten folder: pliki pójdą zwykłą drogą
+                // e.g. somebody has just created this folder: the files go the usual way
                 Err(_) => {
                     for n in names {
                         let c = todo.iter().find(|c| c.path.strip_prefix(d).and_then(|r| r.strip_prefix('/')) == Some(n)).unwrap();
@@ -545,7 +545,7 @@ impl Client {
         self.make_parents(dir, parents)?;
         let (from, to) = (self.stage(dir), self.abs(dir));
         if lstat(&to)?.is_some() {
-            bail!("folder już istnieje");
+            bail!("the folder already exists");
         }
         let mut out = Vec::new();
         for e in std::fs::read_dir(&from)? {
@@ -555,11 +555,11 @@ impl Client {
                     let m = e.metadata()?;
                     out.push((format!("{dir}/{n}"), (m.len(), util::mtime_ns(&m))));
                 }
-                None => std::fs::remove_file(e.path())?, // resztka po przerwanym pobieraniu
+                None => std::fs::remove_file(e.path())?, // a leftover from an interrupted download
             }
         }
         if out.len() != names.len() {
-            bail!("niekompletny folder");
+            bail!("incomplete folder");
         }
         std::fs::rename(from, &to)?;
         self.cloud.as_ref().map(|c| c.mark_dir(&to));
@@ -567,14 +567,14 @@ impl Client {
         Ok(out)
     }
 
-    /// Jeśli cały folder zmienił miejsce, a nic w nim nie ruszano, przenosi go w całości.
+    /// If a whole folder changed place and nothing in it was touched, moves it as a whole.
     fn move_dir(&mut self, dir: &str, pairs: &[(&str, &Change)], parents: &mut HashSet<String>) -> Result<Vec<(String, Option<Entry>)>> {
-        let old_dir = pairs[0].0.rsplit_once('/').context("plik w katalogu głównym")?.0;
+        let old_dir = pairs[0].0.rsplit_once('/').context("file in the root directory")?.0;
         let names: HashMap<&str, &Change> = pairs.iter().filter_map(|(_, c)| Some((c.path.rsplit_once('/')?.1, *c))).collect();
         let same = |(old, c): &(&str, &Change)| old.rsplit_once('/').is_some_and(|(d, n)| d == old_dir && c.path.ends_with(&format!("/{n}")));
         let to = self.abs(dir);
         if !pairs.iter().all(same) || lstat(&to)?.is_some() {
-            bail!("folder nie przeniósł się w całości");
+            bail!("the folder did not move as a whole");
         }
         let mut out = Vec::new();
         #[cfg(windows)]
@@ -586,19 +586,19 @@ impl Client {
         for e in std::fs::read_dir(self.abs(old_dir))? {
             let e = e?;
             let name = e.file_name();
-            let name = name.to_str().context("nazwa spoza Unicode")?;
-            let c = names.get(name).context("w folderze jest coś jeszcze")?;
+            let name = name.to_str().context("the name is not valid Unicode")?;
+            let c = names.get(name).context("there is something else in the folder")?;
             let (m, ct) = (e.metadata()?, c.content.as_ref().unwrap());
             let old = self.st.map.get(&format!("{old_dir}/{name}"));
             if !is_clean(old, &m, || ids(&e, &m)) || util::mtime_ns(&m) != ct.mtime {
-                bail!("plik w folderze się zmienił");
+                bail!("a file in the folder has changed");
             }
             let fid = old.map_or(0, |e| e.fid);
             let entry = Entry { kind: ct.kind, size: ct.size, mtime: ct.mtime, rev: c.rev, fid, chunks: ct.chunks.clone() };
             out.push((c.path.clone(), Some(entry)));
         }
         if out.len() != pairs.len() {
-            bail!("folder niekompletny");
+            bail!("the folder is incomplete");
         }
         self.make_parents(dir, parents)?;
         std::fs::rename(self.abs(old_dir), to)?;
@@ -611,7 +611,7 @@ impl Client {
         matches!(lstat(&p), Ok(Some(m)) if is_clean(self.st.map.get(path), &m, || util::path_id(&p, &m))) && std::fs::remove_file(&p).is_ok()
     }
 
-    /// Podmienia plik, jeśli w miejscu docelowym nie ma nic, co trzeba zachować.
+    /// Swaps a file in if there is nothing in the target place that has to be kept.
     fn place_clean(&self, c: &Change) -> Option<Entry> {
         let ct = c.content.as_ref()?;
         let p = self.abs(&c.path);
@@ -620,7 +620,7 @@ impl Client {
             return None;
         }
         std::fs::rename(self.tmp_dir().join(tmp_name(c)), &p).ok()?;
-        // Gdyby ktoś zdążył już zmienić plik, inny czas i rozmiar ujawni to przy skanowaniu.
+        // If somebody managed to change the file already, a different time and size will reveal it during the scan.
         let mtime = lstat(&p).ok().flatten().filter(|m| m.len() == ct.size).map_or(0, |m| util::mtime_ns(&m));
         Some(Entry { kind: ct.kind, size: ct.size, mtime, rev: c.rev, fid: 0, chunks: ct.chunks.clone() })
     }
@@ -641,14 +641,14 @@ impl Client {
         let st = self.st.map.get(path);
         if m.is_dir() {
             if st.is_some() && !remove_empty_dir(&p) {
-                // Są w nim lokalne pliki, o których serwer nie wie: zostaje i wróci na serwer.
+                // There are local files in it the server does not know about: it stays and goes back to the server.
                 self.dirty.insert(path.into());
             }
         } else if is_clean(st, &m, || util::path_id(&p, &m)) {
             std::fs::remove_file(&p)?;
             self.stats.deleted_local += 1;
         } else {
-            self.dirty.insert(path.into()); // lokalna edycja wygrywa z usunięciem
+            self.dirty.insert(path.into()); // a local edit wins over a deletion
         }
         Ok(())
     }
@@ -678,8 +678,8 @@ impl Client {
         Ok(entry)
     }
 
-    /// Tworzy katalog. Dowiązanie w tym miejscu też jest odsuwane: zapis przez
-    /// nie mógłby wyjść poza synchronizowany folder.
+    /// Creates a directory. A link in this place is moved aside too: writing through it could leave the
+    /// synchronized folder.
     fn make_dir(&mut self, path: &str) -> Result<()> {
         let p = self.abs(path);
         if let Some(m) = lstat(&p)? {
@@ -697,7 +697,7 @@ impl Client {
         Ok(())
     }
 
-    /// Zachowuje lokalną wersję pod nową nazwą, żeby zrobić miejsce wersji z serwera.
+    /// Keeps the local version under a new name to make room for the server's version.
     pub(super) fn move_aside(&mut self, path: &str) -> Result<()> {
         let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
         let (stem, ext) = match name.rsplit_once('.') {
@@ -707,7 +707,7 @@ impl Client {
         let time = chrono::Local::now().format("%Y-%m-%d %H-%M-%S");
         for n in 1.. {
             let no = if n == 1 { String::new() } else { format!(" {n}") };
-            let new = format!("{stem} (konflikt {} {time}{no}){ext}", self.cfg.device);
+            let new = format!("{stem} (conflict {} {time}{no}){ext}", self.cfg.device);
             let new = if dir.is_empty() { new } else { format!("{dir}/{new}") };
             let to = self.abs(&new);
             if lstat(&to)?.is_some() {
@@ -722,12 +722,12 @@ impl Client {
     }
 }
 
-/// Czy ten katalog lub któryś nadrzędny jest właśnie usuwany (także pod inną wielkością liter)?
+/// Is this directory or one above it being deleted (also under different letter case)?
 fn leads_through(dir: &str, gone: &HashSet<String>) -> bool {
     !gone.is_empty() && dir.match_indices('/').map(|x| x.0).chain([dir.len()]).any(|i| gone.contains(&dir[..i].to_lowercase()))
 }
 
-/// Usuwa katalog, jeśli poza śmieciami systemu (Thumbs.db itp.) nic w nim nie ma.
+/// Removes a directory if there is nothing in it apart from system litter (Thumbs.db etc.).
 fn remove_empty_dir(p: &Path) -> bool {
     let Ok(d) = std::fs::read_dir(p) else { return false };
     let Ok(items) = d.collect::<Result<Vec<_>, _>>() else { return false };

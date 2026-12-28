@@ -1,25 +1,27 @@
-//! Panel WWW: pliki, wersje i kosz zalogowanego użytkownika, jego konto oraz administracja. Osobny port.
+//! The web panel: files, versions and the trash of the signed-in user, their account and the administration. A
+//! separate port.
 use super::*;
 use crate::accounts::{self, Mail, User};
+use crate::i18n::Lang;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tiny_http::{Header, Method, Request, Response};
 
 const COOKIE: &str = "broccolino";
 const SESSION: Duration = Duration::from_secs(30 * 86400);
-/// Jak długo działa link do ustawienia hasła: zamówiony samodzielnie i od administratora.
+/// How long a link for setting a password works: one ordered by oneself and one from an administrator.
 const RESET_SECS: i64 = 3600;
 const INVITE_SECS: i64 = 7 * 86400;
 const MAX_REQUESTS: usize = 64;
 
 pub struct Panel {
     pub(super) sh: Arc<Shared>,
-    /// Zalogowane przeglądarki według skrótów wydanych ciasteczek.
+    /// Signed-in browsers by the hashes of the cookies issued.
     sessions: Mutex<HashMap<blake3::Hash, Login>>,
-    /// Kiedy ostatnio wysłano link na dany adres.
+    /// When a link was last sent to a given address.
     mailed: Mutex<HashMap<String, Instant>>,
     busy: AtomicUsize,
-    /// Wybory plików przygotowane do pobrania.
+    /// File selections prepared for download.
     pub(super) picks: Mutex<HashMap<String, files::Pick>>,
     pub(super) locks: Mutex<Vec<dav::Lock>>,
     pub(super) searching: Mutex<()>,
@@ -30,12 +32,13 @@ pub struct Panel {
 struct Login {
     user: i64,
     used: Instant,
-    /// Okno otwarte przez program na komputerze: ma dostęp do plików, ale nie do konta ani administracji,
-    /// bo sam klucz urządzenia też go nie daje. Odłączenie urządzenia zamyka też jego okna.
+    /// A window opened by the program on a computer: it has access to the files, but not to the account or the
+    /// administration, because the device key alone does not give it either. Disconnecting the device closes its
+    /// windows too.
     window: Option<Option<[u8; 16]>>,
 }
 
-/// Odpowiedź odmowna: kod HTTP i komunikat dla użytkownika.
+/// A refusal: the HTTP code and a message for the user.
 pub(super) struct Refuse(pub u16, pub String);
 pub(super) type Reply = std::result::Result<Value, Refuse>;
 
@@ -53,7 +56,29 @@ pub(super) fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k, v).unwrap()
 }
 
-/// Biblioteki do podglądu dokumentów, spakowane gzipem; składa je tools/editor/build.py.
+/// The language chosen in the panel, or else the one the browser asks for.
+pub(super) fn lang(rq: &Request) -> Lang {
+    let chosen = find(rq, "Cookie").and_then(|c| c.split(';').find_map(|c| c.trim().strip_prefix("lang="))).and_then(Lang::from_code);
+    chosen.unwrap_or_else(|| Lang::from_header(find(rq, "Accept-Language").unwrap_or("")))
+}
+
+/// The names of devices in an answer, or in every item of a list.
+fn translate_devices(v: &mut Value, lang: Lang) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(|v| translate_devices(v, lang)),
+        Value::Object(o) => {
+            if let Some(Value::String(d)) = o.get_mut("device") {
+                *d = lang.device(d);
+            }
+            if let Some(items) = o.get_mut("items") {
+                translate_devices(items, lang);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Libraries for viewing documents, packed with gzip; tools/editor/build.py assembles them.
 const LIBRARY: &[(&str, &[u8])] = &[
     ("/pdf/FoxitDingbats.pfb", include_bytes!("panel/lib/FoxitDingbats.pfb.gz")),
     ("/pdf/FoxitFixed.pfb", include_bytes!("panel/lib/FoxitFixed.pfb.gz")),
@@ -77,7 +102,7 @@ const LIBRARY: &[(&str, &[u8])] = &[
     ("/pdf/pdf.worker.mjs", include_bytes!("panel/lib/pdf.worker.mjs.gz")),
 ];
 
-/// Nagłówki każdej odpowiedzi: przeglądarka nie uruchomi niczego spoza panelu.
+/// Headers of every answer: the browser will not run anything from outside the panel.
 pub(super) fn common() -> Vec<Header> {
     vec![
         header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
@@ -105,29 +130,29 @@ pub(super) fn decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Nazwa w nagłówku pobierania, zapisana tak, by żaden znak nie wyszedł poza swoje pole.
+/// A name in a download header, written so that no character leaves its field.
 pub(super) fn attachment(name: &str) -> String {
     let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     format!("attachment; filename*=UTF-8''{enc}")
 }
 
-/// Doczytuje resztę odrzuconego żądania. Odpowiedź wysłana w trakcie nadawania urwałaby połączenie
-/// i przeglądarka zamiast powodu odmowy zobaczyłaby błąd sieci, a potem próbowała od nowa.
+/// Reads the rest of a refused request. An answer sent while the browser is still sending would break the
+/// connection, and instead of the reason the browser would see a network error and try again from the start.
 pub(super) fn drain(rq: &mut Request) {
     if find(rq, "Expect").is_some() {
-        return; // ten program czeka z danymi na zgodę
+        return; // this program waits for permission before sending the data
     }
     let _ = std::io::copy(&mut rq.as_reader().take(64 << 20), &mut std::io::sink());
 }
 
 fn send(sh: &Shared, rq: Request, f: files::File) -> std::io::Result<()> {
-    // Domyślnie duże odpowiedzi idą bez podanego rozmiaru: bez paska postępu i bez wykrycia urwania.
+    // By default large answers go without a size: without a progress bar and without detecting a break.
     let r = Response::new(200.into(), f.head, f.body, usize::try_from(f.size).ok(), None);
     let at = rq.remote_addr().copied();
     rq.respond(r.with_chunked_threshold(usize::MAX)).inspect_err(|_| sh.cut(at))
 }
 
-/// Treść pliku czytana z paczek blok po bloku.
+/// The content of a file read from the packs chunk by chunk.
 pub(super) struct Blocks {
     sh: Arc<Shared>,
     left: std::vec::IntoIter<ChunkRef>,
@@ -139,7 +164,7 @@ impl Blocks {
         Blocks { sh, left: chunks.into_iter(), cur: Default::default() }
     }
 
-    /// Tylko bajty od `from` do `to`. Wcześniejszych bloków w ogóle nie czyta.
+    /// Only the bytes from `from` to `to`. Earlier chunks are not read at all.
     pub fn part(sh: Arc<Shared>, mut chunks: Vec<ChunkRef>, from: u64, to: u64) -> std::io::Result<std::io::Take<Blocks>> {
         let (mut skip, mut n) = (from, 0);
         while n < chunks.len() && skip >= chunks[n].len as u64 {
@@ -183,7 +208,7 @@ impl Panel {
                 continue;
             }
             std::thread::spawn(move || {
-                let _ = p.handle(rq); // zerwane połączenie to codzienność
+                let _ = p.handle(rq); // a broken connection is an everyday thing
                 p.busy.fetch_sub(1, Relaxed);
             });
         }
@@ -197,6 +222,12 @@ impl Panel {
         }
         if *rq.method() == Method::Options {
             return self.dav_options(rq);
+        }
+        if (path, rq.method()) == ("/lang.js", &Method::Get) {
+            let body = (lang(&rq).script() + include_str!("panel/lang.js")).into_bytes();
+            let mut h = common();
+            h.push(header("Content-Type", "text/javascript; charset=utf-8"));
+            return rq.respond(Response::new(200.into(), h, &body[..], Some(body.len()), None).with_chunked_threshold(usize::MAX));
         }
         let asset: Option<(&str, &[u8])> = match path {
             "/" => Some(("text/html; charset=utf-8", include_bytes!("panel/index.html"))),
@@ -229,7 +260,7 @@ impl Panel {
                 h.push(header("Cache-Control", if query.is_empty() { "max-age=604800" } else { "max-age=31536000, immutable" }));
             }
             if path == "/editor.js" || library {
-                h.push(header("Content-Encoding", "gzip")); // umie to każda przeglądarka, w której działa panel
+                h.push(header("Content-Encoding", "gzip")); // every browser the panel works in can do it
             }
             h.push(header("Content-Type", kind));
             let r = Response::new(200.into(), h, body, Some(body.len()), None);
@@ -237,7 +268,7 @@ impl Panel {
         }
         let list: Vec<(String, String)> = query.split('&').filter_map(|p| p.split_once('=')).filter_map(|(k, v)| Some((decode(k)?, decode(v)?))).collect();
         let args: HashMap<String, String> = list.iter().cloned().collect();
-        // Adres z linku: strona z plikami albo od razu sam plik.
+        // An address from a link: the page with files, or the file itself right away.
         if let (Some(rest), Method::Get) = (path.strip_prefix("/s/"), rq.method()) {
             let mut parts = rest.splitn(3, '/');
             let (token, what, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -250,7 +281,7 @@ impl Panel {
             }
             let mut h = common();
             if !what.is_empty() {
-                // Strona linku wyjaśni, co się stało, albo zapyta o hasło.
+                // The link's page will explain what happened or ask for the password.
                 let token: String = token.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
                 h.push(header("Location", &format!("/s/{token}")));
                 return rq.respond(Response::new(303.into(), h, &b""[..], Some(0), None));
@@ -269,7 +300,8 @@ impl Panel {
                 };
                 let mut f = self.download(&s, &paths, args.get("rev").map(|r| r.parse()).transpose()?)?;
                 if let Some(id) = args.get("track") {
-                    // Bez tego nginx zebrałby plik u siebie i postęp wyprzedzałby pobieranie.
+                    // Without this nginx would collect the file on its side and the progress would run ahead of the
+                    // download.
                     f.head.push(header("X-Accel-Buffering", "no"));
                     self.track(id, &mut f)?;
                 }
@@ -286,7 +318,7 @@ impl Panel {
             Some(Err(e)) => Err(e),
             None if matches!(path, "/api/put" | "/api/part") && *rq.method() == Method::Put => {
                 let r = if find(&rq, "X-Broccolino").is_none() {
-                    refuse(403, "żądanie spoza panelu")
+                    refuse(403, "a request from outside the panel")
                 } else {
                     self.scope(&rq, token).and_then(|s| match path {
                         "/api/put" => self.put(&mut rq, &s, &args),
@@ -301,8 +333,11 @@ impl Panel {
             None => self.api(&mut rq, path, &args, &mut extra),
         };
         let (code, body) = match r {
-            Ok(v) => (200, v),
-            Err(Refuse(code, text)) => (code, json!({ "error": text })),
+            Ok(mut v) => {
+                translate_devices(&mut v, lang(&rq));
+                (200, v)
+            }
+            Err(Refuse(code, text)) => (code, json!({ "error": lang(&rq).tr(&text) })),
         };
         extra.push(header("Content-Type", "application/json; charset=utf-8"));
         let body = body.to_string().into_bytes();
@@ -314,8 +349,8 @@ impl Panel {
         Some(blake3::hash(c.as_bytes()))
     }
 
-    /// Zalogowany użytkownik. Konto czytamy z bazy za każdym razem, więc zablokowanie albo
-    /// odebranie uprawnień działa od razu.
+    /// The signed-in user. The account is read from the database every time, so blocking it or taking rights away
+    /// works at once.
     pub(super) fn user(&self, rq: &Request) -> Result<Option<User>> {
         let Some(t) = Self::token(rq) else { return Ok(None) };
         let l = match self.sessions.lock().unwrap().get_mut(&t) {
@@ -333,7 +368,7 @@ impl Panel {
         Ok(self.sh.accounts.get(l.user)?.filter(|u| !u.blocked))
     }
 
-    /// Czy to okno otwarte przez program, a nie zalogowana przeglądarka?
+    /// Is this a window opened by the program and not a signed-in browser?
     fn is_window(&self, rq: &Request) -> bool {
         Self::token(rq).is_some_and(|t| self.sessions.lock().unwrap().get(&t).is_some_and(|l| l.window.is_some()))
     }
@@ -355,14 +390,14 @@ impl Panel {
         extra.push(Self::cookie(rq, &t, SESSION.as_secs()));
     }
 
-    /// Nowe hasło unieważnia wszystkie dotychczasowe logowania do panelu.
+    /// A new password invalidates all previous sign-ins to the panel.
     fn set_password(&self, user: i64, password: &str) -> Result<()> {
         self.sh.accounts.set_password(user, password)?;
         self.sessions.lock().unwrap().retain(|_, l| l.user != user);
         Ok(())
     }
 
-    /// Klucz serwera albo hasło panelu sprzed wprowadzenia kont.
+    /// The server key, or the panel password from before accounts existed.
     fn is_server_owner(&self, secret: &str) -> Result<bool> {
         if util::parse_key(secret).is_ok_and(|k| blake3::hash(&k) == blake3::hash(&self.sh.key)) {
             return Ok(true);
@@ -377,11 +412,11 @@ impl Panel {
             (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect()
         };
         let hash: Option<[u8; 32]> = bytes("hash").and_then(|h| h.try_into().ok());
-        let (Some(salt), Some(hash), Some(n)) = (bytes("salt"), hash, v["iterations"].as_u64()) else { bail!("uszkodzony plik panel.json") };
+        let (Some(salt), Some(hash), Some(n)) = (bytes("salt"), hash, v["iterations"].as_u64()) else { bail!("damaged panel.json file") };
         Ok(blake3::Hash::from(accounts::stretch(secret, &salt, n as u32)) == blake3::Hash::from(hash))
     }
 
-    /// Żądania, które nie wymagają zalogowania. `None`: to nie jest żadne z nich.
+    /// Requests that do not need signing in. `None`: this is not one of them.
     fn open_api(&self, rq: &Request, path: &str, body: &Value, extra: &mut Vec<Header>) -> std::result::Result<Option<Value>, Refuse> {
         let text = |k: &str| body[k].as_str().unwrap_or("");
         let acc = &self.sh.accounts;
@@ -392,7 +427,7 @@ impl Panel {
             Err(e) => refuse(429, &format!("{e:#}")),
         };
         match path {
-            // Pierwsze konto administratora, a potem odzyskanie go kluczem serwera.
+            // The first administrator account, and later recovering it with the server key.
             "/api/setup" => {
                 password()?;
                 let owner = acc.owner()?;
@@ -401,7 +436,7 @@ impl Panel {
                     None => accounts::email(text("email")).map_err(|e| Refuse(400, e.to_string()))?,
                 };
                 let u = tried(
-                    self.sh.tries.guard("klucz serwera", || {
+                    self.sh.tries.guard("server key", || {
                         Ok(if !self.is_server_owner(text("key"))? {
                             None
                         } else if owner.is_some() {
@@ -410,41 +445,41 @@ impl Panel {
                             Some(acc.create(&email, text("name"), true, None, true)?)
                         })
                     }),
-                    "to nie jest klucz dostępu tego serwera",
+                    "this is not the access key of this server",
                 )?;
                 self.set_password(u.id, text("password"))?;
                 let _ = std::fs::remove_file(self.sh.data.join("panel.json"));
                 self.open_session(rq, u.id, None, extra);
             }
             "/api/login" => {
-                let u = tried(self.sh.tries.guard(text("email"), || acc.check_password(text("email"), text("password"))), "nieprawidłowy e-mail lub hasło")?;
+                let u = tried(self.sh.tries.guard(text("email"), || acc.check_password(text("email"), text("password"))), "wrong e-mail or password")?;
                 self.open_session(rq, u.id, None, extra);
             }
-            // Okno otwarte przez program na komputerze.
+            // A window opened by the program on a computer.
             "/api/window" => {
                 let w = self.sh.windows.lock().unwrap().remove(&blake3::hash(text("code").as_bytes()));
-                let Some((user, device, _)) = w.filter(|w| w.2.elapsed() < WINDOW_TIME) else { return refuse(410, "to okno już wygasło; otwórz je jeszcze raz") };
+                let Some((user, device, _)) = w.filter(|w| w.2.elapsed() < WINDOW_TIME) else { return refuse(410, "this window has expired; open it again") };
                 self.open_session(rq, user, Some(device), extra);
             }
             "/api/forgot" => {
-                let Some(mail) = acc.mail()? else { return refuse(409, "serwer nie wysyła e-maili; poproś administratora o link do ustawienia hasła") };
-                // Odpowiedź jest zawsze taka sama i od razu: nie zdradza, czy konto istnieje.
+                let Some(mail) = acc.mail()? else { return refuse(409, "the server does not send e-mails; ask the administrator for a link to set a password") };
+                // The answer is always the same and immediate: it does not reveal whether the account exists.
                 if let Some(u) = acc.by_email(text("email"))?.filter(|u| !u.blocked) {
                     let mut g = self.mailed.lock().unwrap();
                     g.retain(|_, t| t.elapsed() < Duration::from_secs(120));
                     if g.insert(u.email.clone(), Instant::now()).is_none() {
-                        let link = mail.link(&acc.new_code(u.id, RESET_SECS)?);
+                        let (link, lang) = (mail.link(&acc.new_code(u.id, RESET_SECS)?), lang(rq));
                         std::thread::spawn(move || {
-                            let text = format!("Cześć {},\n\nustaw nowe hasło do Broccolino, otwierając ten link:\n{link}\n\nDziała przez godzinę i tylko raz. Jeśli to nie Twoja prośba, zignoruj tę wiadomość; dotychczasowe hasło nadal działa.\n", u.name);
-                            if let Err(e) = mail.send(&u.email, "Nowe hasło do Broccolino", text) {
-                                eprintln!("nie udało się wysłać linku do ustawienia hasła: {e:#}");
+                            let text = lang.fill("Hello {},\n\nset a new password for Broccolino by opening this link:\n{}\n\nIt works for an hour and only once. If you did not ask for it, ignore this message; your current password still works.\n", &[&u.name, &link]);
+                            if let Err(e) = mail.send(&u.email, &lang.tr("A new password for Broccolino"), text) {
+                                eprintln!("the link for setting a password could not be sent: {e:#}");
                             }
                         });
                     }
                 }
             }
             "/api/code" | "/api/use_code" => {
-                let Some(u) = acc.code_user(text("code"))? else { return refuse(410, "ten link już nie działa; poproś o nowy") };
+                let Some(u) = acc.code_user(text("code"))? else { return refuse(410, "this link no longer works; ask for a new one") };
                 if path == "/api/code" {
                     return Ok(Some(json!({ "email": u.email, "name": u.name, "first": !u.has_password })));
                 }
@@ -460,11 +495,12 @@ impl Panel {
     fn api(&self, rq: &mut Request, path: &str, args: &HashMap<String, String>, extra: &mut Vec<Header>) -> Reply {
         let post = *rq.method() == Method::Post;
         if !post && *rq.method() != Method::Get {
-            return refuse(405, "nieobsługiwana metoda");
+            return refuse(405, "unsupported method");
         }
-        // Obca strona nie doda tego nagłówka bez zgody serwera, więc nie wykona nic w imieniu użytkownika.
+        // A foreign site cannot add this header without the server's consent, so it will not do anything on the
+        // user's behalf.
         if post && find(rq, "X-Broccolino").is_none() {
-            return refuse(403, "żądanie spoza panelu");
+            return refuse(403, "a request from outside the panel");
         }
         let mut body = Vec::new();
         if post {
@@ -499,12 +535,12 @@ impl Panel {
         if let Some(v) = self.file_api(rq, post, path, token, at, args, &body)? {
             return Ok(v);
         }
-        let Some(user) = user else { return refuse(401, "zaloguj się") };
+        let Some(user) = user else { return refuse(401, "sign in") };
         if self.is_window(rq) && (path.starts_with("/api/admin/") || matches!(path, "/api/password" | "/api/add_dav" | "/api/remove_dav" | "/api/remove_device")) {
-            return refuse(403, "to można zmienić tylko po zalogowaniu się w przeglądarce");
+            return refuse(403, "this can be changed only after signing in with a browser");
         }
         if let Some(p) = path.strip_prefix("/api/admin/") {
-            return if user.admin { self.admin(&user, post, p, &body) } else { refuse(403, "to może zrobić tylko administrator") };
+            return if user.admin { self.admin(&user, post, p, &body, lang(rq)) } else { refuse(403, "only an administrator can do this") };
         }
         let space = self.space(&user)?;
         let meta = &space.meta;
@@ -531,7 +567,7 @@ impl Panel {
                 }
                 match self.sh.tries.guard(&user.email, || self.sh.accounts.check_password(&user.email, text("old"))) {
                     Ok(Some(_)) => {}
-                    Ok(None) => return refuse(403, "obecne hasło jest inne"),
+                    Ok(None) => return refuse(403, "the current password is different"),
                     Err(e) => return refuse(429, &format!("{e:#}")),
                 }
                 self.set_password(user.id, text("password"))?;
@@ -540,12 +576,12 @@ impl Panel {
             }
             (true, "/api/remove_device") => {
                 let list = self.sh.accounts.devices(user.id)?;
-                let Some(d) = list.iter().find(|d| util::to_hex(&d.id) == text("id")) else { return refuse(404, "tego urządzenia już nie ma") };
+                let Some(d) = list.iter().find(|d| util::to_hex(&d.id) == text("id")) else { return refuse(404, "this device is no longer there") };
                 self.sh.accounts.remove_device(user.id, &d.id)?;
                 self.sh.hang_up(|o| o.device == Some(d.id));
                 Ok(json!({}))
             }
-            // Hasło pokazujemy tylko raz; serwer pamięta sam jego skrót.
+            // The password is shown only once; the server remembers just its hash.
             (true, "/api/add_dav") => Ok(json!({ "email": user.email, "password": self.sh.accounts.add_dav(user.id, text("name"), body["read_only"] == true)? })),
             (true, "/api/remove_dav") => {
                 self.sh.accounts.remove_dav(user.id, body["id"].as_i64().unwrap_or(0))?;
@@ -556,9 +592,9 @@ impl Panel {
             (false, "/api/trash") => Ok(versions(&meta.trash(at)?, self.sh.keep.deleted)),
             (true, "/api/restore") => {
                 if !valid_path(at) {
-                    return refuse(400, "wskaż plik lub folder do przywrócenia");
+                    return refuse(400, "choose a file or folder to restore");
                 }
-                match self.sh.restore(&space, "Panel WWW", at, body["rev"].as_u64()) {
+                match self.sh.restore(&space, "Web panel", at, body["rev"].as_u64()) {
                     Ok(n) => Ok(json!({ "count": n })),
                     Err(e) => refuse(409, &format!("{e:#}")),
                 }
@@ -576,36 +612,36 @@ impl Panel {
                 Ok(v.iter().map(|u| json!({ "id": u.id, "name": u.name, "email": accounts::masked(&u.email), "avatar": accounts::avatar(u) })).collect())
             }
             (true, "/api/unshare") => {
-                // Bez `user`: rezygnacja z folderu, który udostępnił ktoś inny.
+                // Without `user`: giving up a folder somebody else shared.
                 let guest = body["user"].as_i64().unwrap_or(user.id);
                 self.sh.unshare(&user, body["id"].as_i64().unwrap_or(0), guest).map_err(|e| Refuse(409, format!("{e:#}")))?;
                 Ok(json!({}))
             }
-            _ => refuse(404, "nie ma takiego adresu"),
+            _ => refuse(404, "there is no such address"),
         }
     }
 
-    /// Zarządzanie kontami i pocztą. Cudzych plików administrator tu nie zobaczy.
-    fn admin(&self, me: &User, post: bool, path: &str, body: &Value) -> Reply {
+    /// Managing accounts and mail. An administrator will not see other people's files here.
+    fn admin(&self, me: &User, post: bool, path: &str, body: &Value, lang: Lang) -> Reply {
         let text = |k: &str| body[k].as_str().unwrap_or("");
         let acc = &self.sh.accounts;
-        // Konto z żądania; właściciela serwera może zmieniać tylko on sam.
+        // The account from the request; only the server owner may change the owner's account.
         let target = || -> std::result::Result<User, Refuse> {
-            let Some(u) = acc.get(body["id"].as_i64().unwrap_or(0))? else { return refuse(404, "nie ma takiego konta") };
-            if u.owner() && me.id != u.id { refuse(403, "konto właściciela serwera może zmienić tylko on sam") } else { Ok(u) }
+            let Some(u) = acc.get(body["id"].as_i64().unwrap_or(0))? else { return refuse(404, "there is no such account") };
+            if u.owner() && me.id != u.id { refuse(403, "only the server owner can change the owner's account") } else { Ok(u) }
         };
         let quota = || body["quota"].as_u64().filter(|q| *q <= i64::MAX as u64);
         let bad = |e: anyhow::Error| Refuse(400, format!("{e:#}"));
-        // Link do ustawienia hasła. Wysyłamy go, jeśli serwer umie, a administrator i tak może go skopiować.
+        // A link for setting a password. We send it if the server can, and the administrator can copy it anyway.
         let invite = |u: &User| -> Reply {
             let code = acc.new_code(u.id, INVITE_SECS)?;
             let sent = match acc.mail()? {
                 None => Value::Null,
                 Some(m) => {
-                    let what = format!("Cześć {},\n\n{} zaprasza Cię do Broccolino. Ustaw hasło, otwierając ten link:\n{}\n\nDziała przez 7 dni i tylko raz. Loguj się adresem {}.\n", u.name, me.name, m.link(&code), u.email);
-                    match m.send(&u.email, "Twoje konto w Broccolino", what) {
+                    let what = lang.fill("Hello {},\n\n{} invites you to Broccolino. Set your password by opening this link:\n{}\n\nIt works for 7 days and only once. Sign in with the address {}.\n", &[&u.name, &me.name, &m.link(&code), &u.email]);
+                    match m.send(&u.email, &lang.tr("Your Broccolino account"), what) {
                         Ok(()) => json!(true),
-                        Err(e) => json!(format!("{e:#}")),
+                        Err(e) => json!(lang.error(&e)),
                     }
                 }
             };
@@ -630,7 +666,7 @@ impl Panel {
                 let old = target()?;
                 let u = User { email: text("email").into(), name: text("name").into(), admin: body["admin"] == true, quota: quota(), blocked: body["blocked"] == true, ..old.clone() };
                 if (old.owner() || old.id == me.id) && (!u.admin || u.blocked) {
-                    return refuse(400, "nie możesz odebrać uprawnień ani zablokować własnego konta");
+                    return refuse(400, "you cannot take the rights away from your own account or block it");
                 }
                 acc.update(&u).map_err(bad)?;
                 if u.blocked {
@@ -641,13 +677,13 @@ impl Panel {
             (true, "delete_user") => {
                 let u = target()?;
                 if u.id == me.id {
-                    return refuse(400, "nie możesz usunąć własnego konta");
+                    return refuse(400, "you cannot delete your own account");
                 }
                 self.sh.delete_user(&u)?;
                 Ok(json!({}))
             }
             (false, "mail") => Ok(match acc.mail()? {
-                // Hasło poczty nie wraca do przeglądarki.
+                // The mail password does not go back to the browser.
                 Some(m) => json!({ "host": m.host, "port": m.port, "security": m.security, "user": m.user, "from": m.from, "address": m.address, "has_password": !m.password.is_empty() }),
                 None => Value::Null,
             }),
@@ -669,14 +705,14 @@ impl Panel {
                     m.password = old.password;
                 }
                 m.check().map_err(bad)?;
-                // Zapisujemy dopiero ustawienia, które naprawdę działają.
-                if let Err(e) = m.send(&me.email, "Broccolino: poczta działa", "To wiadomość próbna. Serwer Broccolino może już wysyłać linki do ustawiania haseł.\n".into()) {
-                    return refuse(400, &format!("nie udało się wysłać wiadomości próbnej: {e:#}"));
+                // Only settings that really work are saved.
+                if let Err(e) = m.send(&me.email, &lang.tr("Broccolino: mail works"), lang.tr("This is a test message. The Broccolino server can now send links for setting passwords.\n")) {
+                    return refuse(400, &format!("the test message could not be sent: {e:#}"));
                 }
                 acc.set_mail(Some(&m))?;
                 Ok(json!({ "to": me.email }))
             }
-            _ => refuse(404, "nie ma takiego adresu"),
+            _ => refuse(404, "there is no such address"),
         }
     }
 

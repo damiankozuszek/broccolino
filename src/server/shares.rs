@@ -1,15 +1,15 @@
-//! Udostępnianie folderów. Folder leży w drzewie każdego uczestnika, a serwer przenosi zmiany
-//! między drzewami od razu po każdej z nich, pod jedną blokadą. Uczestnicy widzą więc zawsze to
-//! samo, a kosz, wersje i wszystkie programy działają jak przy zwykłych folderach. Treść plików
-//! leży na serwerze raz. Pojedyncze pliki i foldery, których nie wolno pobierać, obsługuje panel (`Link`).
+//! Sharing folders. A folder lies in the tree of every participant, and the server carries changes between the
+//! trees right after each one, under a single lock. So the participants always see the same thing, and the trash,
+//! versions and all programs work as with ordinary folders. The content of files is on the server once. Single
+//! files and folders that may not be downloaded are handled by the panel (`Link`).
 use super::*;
 use crate::accounts::{may, Member};
 use crate::meta::{within, Rules, Zone};
 
-pub(super) const LOCAL: &str = "udostępnianie";
+pub(super) const LOCAL: &str = "sharing";
 
-/// Zmiana, która usuwa z drzewa sam udostępniony folder: to zmiana jego nazwy, przeniesienie
-/// albo rezygnacja, a nie polecenie skasowania plików wszystkim.
+/// A change that removes the shared folder itself from the tree: that is a rename, a move or giving it up, not an
+/// order to delete the files for everybody.
 struct Leaving {
     share: i64,
     user: i64,
@@ -20,7 +20,7 @@ fn overlap(a: &str, b: &str) -> bool {
     within(a, b) || within(b, a)
 }
 
-/// Dokąd trafił folder `root`? Musi powstać w tym samym commicie i zawierać te same pliki.
+/// Where did the folder `root` go? It must appear in the same commit and contain the same files.
 fn moved_to(meta: &Meta, root: &str, ops: &[Op]) -> Result<Option<String>> {
     let made: HashSet<&str> = ops.iter().filter(|o| matches!(&o.content, Some(c) if c.kind == Kind::Dir)).map(|o| o.path.as_str()).collect();
     let fresh = |p: &str| anyhow::Ok(made.contains(p) && !within(p, root) && meta.content(p, None)?.is_none());
@@ -31,7 +31,7 @@ fn moved_to(meta: &Meta, root: &str, ops: &[Op]) -> Result<Option<String>> {
         }
     }
     if files.is_empty() {
-        // Pusty folder: rozpoznajemy go tylko wtedy, gdy powstał dokładnie jeden nowy.
+        // An empty folder: we recognize it only when exactly one new folder was created.
         let mut tops = made.iter().filter(|p| !p.rsplit_once('/').is_some_and(|(d, _)| made.contains(d)));
         return Ok(match (tops.next(), tops.next()) {
             (Some(p), None) if fresh(p)? => Some(p.to_string()),
@@ -50,7 +50,7 @@ fn moved_to(meta: &Meta, root: &str, ops: &[Op]) -> Result<Option<String>> {
 }
 
 impl Shared {
-    /// Wczytuje udostępnienia i kończy to, co przerwało zatrzymanie serwera.
+    /// Loads the shares and finishes what a stop of the server interrupted.
     pub(super) fn open_shares(&self) -> Result<()> {
         let mut g = self.shares.write().unwrap();
         *g = self.accounts.members()?;
@@ -77,7 +77,7 @@ impl Shared {
         self.settle(&mut g, LOCAL)
     }
 
-    /// Przekazuje bazom kont, które foldery zajmują miejsce u kogoś innego.
+    /// Tells the account databases which folders take up somebody else's space.
     fn tell_spaces(&self, g: &[Member]) -> Result<()> {
         for m in g {
             self.tell(g, &m.space)?;
@@ -91,7 +91,7 @@ impl Shared {
         Ok(())
     }
 
-    /// Dokąd te zmiany przenoszą pliki z linków. Trzeba sprawdzić, zanim się wydarzą.
+    /// Where these changes move files from links. It must be checked before they happen.
     fn moving_links(&self, space: &Space, ops: &[Op]) -> Result<Vec<(i64, Vec<String>)>> {
         let gone: HashSet<&str> = ops.iter().filter(|o| o.content.is_none()).map(|o| o.path.as_str()).collect();
         let mut out = Vec::new();
@@ -126,7 +126,7 @@ impl Shared {
         Ok(())
     }
 
-    /// Przyjmuje zmiany konta.
+    /// Accepts the changes of an account.
     pub(super) fn apply(&self, space: &Space, m: &Mount, device: &str, ops: &[Op], room: Option<u64>) -> Result<Committed> {
         let links = self.moving_links(space, ops)?;
         let r = self.apply_all(space, m, device, ops, room)?;
@@ -134,7 +134,7 @@ impl Shared {
         Ok(r)
     }
 
-    /// Bez udostępnionych folderów nie czeka na nikogo.
+    /// Without shared folders it waits for nobody.
     fn apply_all(&self, space: &Space, m: &Mount, device: &str, ops: &[Op], room: Option<u64>) -> Result<Committed> {
         {
             let g = self.shares.read().unwrap();
@@ -143,7 +143,7 @@ impl Shared {
             }
         }
         let mut g = self.shares.write().unwrap();
-        // Zaległości po błędzie, np. pełnym dysku: bez ich nadrobienia drzewa mogłyby się rozejść.
+        // Arrears after an error, e.g. a full disk: unless they are made up, the trees could drift apart.
         self.settle(&mut g, LOCAL)?;
         let mine: Vec<Member> = g.iter().filter(|x| x.space == space.name).cloned().collect();
         let mut leaving = Vec::new();
@@ -151,10 +151,10 @@ impl Shared {
         for x in &mine {
             let gone = ops.iter().any(|o| o.path == x.path && !matches!(&o.content, Some(c) if c.kind == Kind::Dir));
             let to = if gone { moved_to(&space.meta, &x.path, ops)? } else { None };
-            // Folder przeniesiony do innego udostępnionego staje się tam zwykłym folderem.
+            // A folder moved into another shared one becomes an ordinary folder there.
             let to = to.filter(|t| !mine.iter().any(|y| y.path != x.path && (!x.owner || !y.owner) && overlap(t, &y.path)));
             if !x.owner {
-                let hub = g.iter().find(|h| h.share == x.share && h.owner).context("udostępnienie bez właściciela")?;
+                let hub = g.iter().find(|h| h.share == x.share && h.owner).context("share without an owner")?;
                 zones.push(Zone {
                     paths: std::iter::once(x.path.clone()).chain(to.clone()).collect(),
                     edit: x.perms & may::EDIT != 0 || gone,
@@ -176,7 +176,7 @@ impl Shared {
         Ok(r)
     }
 
-    /// Ile miejsca zostało właścicielowi folderu.
+    /// How much space the folder's owner has left.
     fn room_of(&self, hub: &Member) -> Result<Option<u64>> {
         let limit = self.accounts.get(hub.user)?.and_then(|u| u.limit());
         limit.map(|l| Ok(l.saturating_sub(self.space(&hub.space)?.meta.used()?))).transpose()
@@ -186,8 +186,8 @@ impl Shared {
         let Some(i) = g.iter().position(|x| x.share == l.share && x.user == l.user) else { return Ok(()) };
         let x = g[i].clone();
         if space.meta.is_dir(&x.path)? {
-            // Folder został, bo ktoś właśnie coś w nim dodał. Reszta usunięć była częścią tej
-            // samej, nieudanej rezygnacji, więc oddajemy pliki.
+            // The folder stayed, because somebody has just added something in it. The other deletions were a part
+            // of the same failed giving up, so we give the files back.
             return if x.owner { Ok(()) } else { self.fill(g, x.share, x.user, label) };
         }
         match l.to {
@@ -196,7 +196,8 @@ impl Shared {
                 self.accounts.save_member(&g[i])?;
                 self.tell(g, &x.space)?;
                 if !x.owner {
-                    // Pod starą nazwą zostałyby w koszu cudze pliki; właściciel ma je w swoim.
+                    // Under the old name somebody else's files would stay in the trash; the owner has them in
+                    // theirs.
                     space.meta.forget(&x.path, false)?;
                 }
                 if x.perms & may::EDIT != 0 {
@@ -210,8 +211,8 @@ impl Shared {
         }
     }
 
-    /// Roznosi zmiany, dopóki wszystkie kopie nie są takie same. Folder udostępniony wewnątrz
-    /// innego udostępnionego należy do obu, stąd pętla.
+    /// Spreads changes until all copies are the same. A folder shared inside another shared one belongs to both,
+    /// hence the loop.
     fn settle(&self, g: &mut [Member], label: &str) -> Result<()> {
         loop {
             let mut next = None;
@@ -226,7 +227,7 @@ impl Shared {
         }
     }
 
-    /// Przenosi zmiany jednego uczestnika do pozostałych; bez `since` porównuje całe foldery.
+    /// Carries the changes of one participant to the others; without `since` it compares whole folders.
     fn spread(&self, g: &mut [Member], i: usize, since: Option<u64>, label: &str) -> Result<()> {
         let from = g[i].clone();
         let upto = self.space(&from.space)?.meta.last(&from.path)?;
@@ -241,13 +242,13 @@ impl Shared {
     }
 
     fn saw(&self, m: &mut Member) -> Result<()> {
-        m.seen = self.space(&m.space)?.meta.last(&m.path)?.max(1); // zero oznacza: jeszcze niewypełniony
+        m.seen = self.space(&m.space)?.meta.last(&m.path)?.max(1); // zero means: not filled yet
         self.accounts.save_member(m)
     }
 
-    /// Doprowadza folder jednego uczestnika do stanu u właściciela.
+    /// Brings the folder of one participant to the state of the owner's.
     fn fill(&self, g: &mut [Member], share: i64, user: i64, label: &str) -> Result<()> {
-        let hub = g.iter().find(|x| x.share == share && x.owner).context("udostępnienie bez właściciela")?.clone();
+        let hub = g.iter().find(|x| x.share == share && x.owner).context("share without an owner")?.clone();
         let Some(m) = g.iter_mut().find(|x| x.share == share && x.user == user) else { return Ok(()) };
         self.space(&m.space)?.meta.make_dir(&m.path, label)?;
         self.mirror(&hub, m, None, label)?;
@@ -270,7 +271,7 @@ impl Shared {
         }
         let hashes = || changes.iter().filter_map(|c| c.1.as_ref()).flat_map(|c| &c.chunks).map(|c| c.hash);
         self.store.touch(&hashes().collect::<Vec<_>>());
-        // Przed zapisem: urządzenie odbiorcy może zapytać o bloki natychmiast.
+        // Before the write: the receiver's device may ask for the chunks immediately.
         if let Some(k) = b.known.lock().unwrap().as_mut() {
             k.extend(hashes());
         }
@@ -281,12 +282,13 @@ impl Shared {
             if since.is_some() {
                 return self.mirror(from, to, None, label);
             }
-            eprintln!("udostępniony folder „{}” różni się u jednego z uczestników", from.path);
+            eprintln!("the shared folder \"{}\" differs for one of the participants", from.path);
         }
         self.move_links(&b, links)
     }
 
-    /// Odłącza uczestnika. Jego kopia znika razem z historią, bo to pliki właściciela.
+    /// Disconnects a participant. Their copy disappears together with its history, because these are the owner's
+    /// files.
     fn leave(&self, g: &mut Vec<Member>, share: i64, user: i64) -> Result<()> {
         let Some(m) = g.iter().find(|x| x.share == share && x.user == user && !x.owner).cloned() else { return Ok(()) };
         let hub = g.iter().find(|x| x.share == share && x.owner).cloned();
@@ -297,7 +299,8 @@ impl Shared {
         }
         s.meta.forget(&m.path, true)?;
         self.accounts.remove_member(share, user)?;
-        // Linki do cudzych już plików nie mogą ożyć, gdy powstanie tu inny folder o tej nazwie.
+        // Links to files that are now somebody else's must not come alive when another folder of this name appears
+        // here.
         for l in self.accounts.links_of(user)?.iter().filter(|l| l.owner == user && l.paths.iter().any(|p| within(p, &m.path))) {
             self.accounts.remove_link(l.id)?;
         }
@@ -306,7 +309,7 @@ impl Shared {
         if let Some(h) = hub {
             self.trim(g, &h, user, 0)?;
         }
-        // Ostatni odbiorca zrezygnował: folder jest znowu zwykły.
+        // The last receiver gave up: the folder is ordinary again.
         if !g.iter().any(|x| x.share == share && !x.owner) {
             self.accounts.remove_share(share)?;
             g.retain(|x| x.share != share);
@@ -314,7 +317,7 @@ impl Shared {
         Ok(())
     }
 
-    /// Ktoś ma teraz mniej praw: osoby, którym udostępnił dalej, nie mogą mieć ich więcej niż on.
+    /// Somebody has fewer rights now: people they shared further with cannot have more than they do.
     fn trim(&self, g: &mut Vec<Member>, hub: &Member, maker: i64, perms: i64) -> Result<()> {
         let inside: HashSet<i64> = g.iter().filter(|h| h.owner && h.user == hub.user && within(&h.path, &hub.path)).map(|h| h.share).collect();
         for x in g.clone().iter().filter(|x| !x.owner && x.maker == maker && inside.contains(&x.share)) {
@@ -345,41 +348,41 @@ impl Shared {
         self.changed.notify_all();
     }
 
-    /// Co wolno temu kontu w tym miejscu jego drzewa? We własnych plikach wszystko.
+    /// What may this account do in this place of its tree? With its own files, everything.
     pub(super) fn rights(&self, user: i64, path: &str) -> i64 {
         let g = self.shares.read().unwrap();
         g.iter().filter(|m| m.user == user && !m.owner && within(path, &m.path)).fold(may::ALL, |a, m| a & m.perms)
     }
 
-    /// Udostępnia folder albo zmienia uprawnienia osoby, która już go ma. `by` to właściciel albo
-    /// osoba, której pozwolił udostępniać dalej.
+    /// Shares a folder or changes the rights of a person who already has it. `by` is the owner or a person the
+    /// owner allowed to share further.
     pub(super) fn share(&self, by: &User, path: &str, guest: &User, perms: i64) -> Result<()> {
         let mut g = self.shares.write().unwrap();
         let (mut owner, mut path) = (by.clone(), path.to_string());
         if let Some(x) = g.iter().find(|x| x.user == by.id && !x.owner && within(&path, &x.path)) {
             if x.perms & may::SHARE == 0 {
-                bail!("właściciel tego folderu nie pozwolił udostępniać go dalej");
+                bail!("the owner of this folder did not allow sharing it further");
             }
             if perms & !x.perms != 0 {
-                bail!("nie możesz dać więcej uprawnień, niż masz");
+                bail!("you cannot give more rights than you have");
             }
-            let hub = g.iter().find(|h| h.share == x.share && h.owner).context("udostępnienie bez właściciela")?;
+            let hub = g.iter().find(|h| h.share == x.share && h.owner).context("share without an owner")?;
             path = format!("{}{}", hub.path, &path[x.path.len()..]);
-            owner = self.accounts.get(hub.user)?.context("nie ma już właściciela")?;
+            owner = self.accounts.get(hub.user)?.context("the owner is no longer there")?;
         }
         let (owner, path) = (&owner, path.as_str());
         if by.id == guest.id {
-            bail!("to Twój własny adres");
+            bail!("this is your own address");
         }
         if owner.id == guest.id {
-            bail!("ta osoba jest właścicielem tego folderu");
+            bail!("this person owns this folder");
         }
         let space = self.space(&owner.space)?;
         if !space.meta.is_dir(path)? {
-            bail!("nie ma już folderu „{path}”");
+            bail!("the folder \"{path}\" is no longer there");
         }
         if g.iter().any(|x| x.user == owner.id && !x.owner && overlap(&x.path, path)) {
-            bail!("ten folder zawiera pliki udostępnione przez kogoś innego; udostępnić może je tylko ich właściciel");
+            bail!("this folder contains files shared by somebody else; only their owner can share them");
         }
         let share = match g.iter().find(|x| x.user == owner.id && x.owner && x.path == path) {
             Some(x) => x.share,
@@ -387,11 +390,11 @@ impl Shared {
         };
         if let Some(x) = g.iter_mut().find(|x| x.share == share && x.user == guest.id) {
             if by.id != owner.id && x.maker != by.id {
-                bail!("ta osoba ma już ten folder");
+                bail!("this person already has this folder");
             }
             x.perms = perms;
             self.accounts.save_member(x)?;
-            let hub = g.iter().find(|h| h.share == share && h.owner).context("udostępnienie bez właściciela")?.clone();
+            let hub = g.iter().find(|h| h.share == share && h.owner).context("share without an owner")?.clone();
             return self.trim(&mut g, &hub, guest.id, perms);
         }
         if !g.iter().any(|x| x.share == share) {
@@ -414,11 +417,11 @@ impl Shared {
         Ok(())
     }
 
-    /// Kończy udostępnianie jednej osobie: robi to właściciel albo ona sama.
+    /// Ends sharing with one person: done by the owner or by that person.
     pub(super) fn unshare(&self, by: &User, share: i64, guest: i64) -> Result<()> {
         let mut g = self.shares.write().unwrap();
         if by.id != guest && !g.iter().any(|x| x.share == share && (x.owner && x.user == by.id || x.user == guest && x.maker == by.id)) {
-            bail!("tego folderu nie udostępniasz");
+            bail!("you do not share this folder");
         }
         self.settle(&mut g, LOCAL)?;
         self.leave(&mut g, share, guest)?;
@@ -426,7 +429,7 @@ impl Shared {
         Ok(())
     }
 
-    /// Przed usunięciem konta.
+    /// Before an account is deleted.
     pub(super) fn drop_shares(&self, user: i64) -> Result<()> {
         let mut g = self.shares.write().unwrap();
         for m in g.clone().iter().filter(|m| m.user == user) {
@@ -436,12 +439,12 @@ impl Shared {
         Ok(())
     }
 
-    /// Udostępnione foldery widoczne z `m`: ścieżka, prawo zapisu i wolne miejsce właściciela.
+    /// Shared folders visible from `m`: the path, the right to write and the owner's free space.
     pub(super) fn rooms(&self, space: &Space, m: &Mount) -> Result<Vec<(String, bool, Option<u64>)>> {
         let g = self.shares.read().unwrap();
         let mut out = Vec::new();
         for x in g.iter().filter(|x| x.space == space.name && !x.owner && overlap(&x.path, &m.path)) {
-            let hub = g.iter().find(|h| h.share == x.share && h.owner).context("udostępnienie bez właściciela")?;
+            let hub = g.iter().find(|h| h.share == x.share && h.owner).context("share without an owner")?;
             let path = if within(&m.path, &x.path) { String::new() } else { m.relative(&x.path) };
             out.push((path, x.perms & may::UPLOAD != 0, self.room_of(hub)?));
         }

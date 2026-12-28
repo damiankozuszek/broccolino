@@ -1,4 +1,4 @@
-//! Szyfrowany kanał TCP (Noise z kluczem współdzielonym) i ramkowanie.
+//! An encrypted TCP channel (Noise with a pre-shared key) and framing.
 use crate::accounts;
 use crate::proto::{Login, LoginReply, Packed, Req, Resp, PROTO};
 use anyhow::{bail, Context, Result};
@@ -9,23 +9,24 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Szyfr wybiera klient pierwszym bajtem. AES ze wsparciem procesora jest ok. 2,7 raza
-/// szybszy od dotychczasowego ChaCha20; bez wsparcia szybszy jest ChaCha20.
+/// The client picks the cipher with the first byte. AES with processor support is about 2.7 times faster than the
+/// previous ChaCha20; without that support ChaCha20 is faster.
 const PATTERNS: [&str; 2] = ["Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s", "Noise_NNpsk0_25519_AESGCM_BLAKE2s"];
 const CHACHA: u8 = 0;
 const AES: u8 = 1;
 const REFUSED: u8 = 255;
-/// Serwer nie zna klucza tego urządzenia.
+/// The server does not know this device's key.
 const UNKNOWN: u8 = 254;
-/// Dodane do pierwszego bajtu: dalej idzie 16-bajtowy identyfikator klucza urządzenia.
+/// Added to the first byte: the 16-byte identifier of the device key follows.
 const WITH_ID: u8 = 16;
-/// Pierwszy bajt logowania hasłem: kanał szyfrowany, ale jeszcze bez uwierzytelnienia.
+/// The first byte of a password sign-in: the channel is encrypted, but not authenticated yet.
 const LOGIN: u8 = 32;
 const LOGIN_PATTERN: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
 const LOGIN_FRAME: usize = 4096;
+// These two labels are a part of the protocol, so they stay as they were in the first version.
 const TO_SERVER: &str = "broccolino klient";
 const TO_CLIENT: &str = "broccolino serwer";
-/// Serwer odmówił AES, więc kolejne połączenia od razu używają ChaCha20.
+/// The server refused AES, so later connections use ChaCha20 right away.
 static NO_AES: AtomicBool = AtomicBool::new(false);
 
 fn fast_aes() -> bool {
@@ -37,7 +38,7 @@ fn fast_aes() -> bool {
     return false;
 }
 
-/// Klucz, którym łączy się urządzenie: własny (z identyfikatorem) albo klucz serwera z key.txt.
+/// The key a device connects with: its own (with an identifier) or the server key from key.txt.
 #[derive(Clone, Copy)]
 pub struct AccessKey {
     pub id: Option<[u8; 16]>,
@@ -66,7 +67,7 @@ impl AccessKey {
 
 fn noise(cipher: u8, key: &[u8; 32], initiator: bool) -> Result<snow::HandshakeState> {
     use snow::resolvers::{DefaultResolver, FallbackResolver, RingResolver};
-    let pattern = PATTERNS.get(cipher as usize).context("nieznany szyfr")?.parse()?;
+    let pattern = PATTERNS.get(cipher as usize).context("unknown cipher")?.parse()?;
     let fast = FallbackResolver::new(Box::new(RingResolver), Box::new(DefaultResolver));
     let b = snow::Builder::with_resolver(pattern, Box::new(fast)).psk(0, key);
     Ok(if initiator { b.build_initiator()? } else { b.build_responder()? })
@@ -74,7 +75,7 @@ fn noise(cipher: u8, key: &[u8; 32], initiator: bool) -> Result<snow::HandshakeS
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
-/// Zwykłe gniazdo albo TLS, gdy serwer stoi za proxy z HTTPS.
+/// A plain socket, or TLS when the server is behind an HTTPS proxy.
 #[derive(Clone)]
 pub enum Link {
     Tcp(Arc<TcpStream>),
@@ -126,22 +127,22 @@ impl Write for Link {
     }
 }
 
-/// Nagłówek HTTP aż do pustego wiersza, i ani bajtu więcej: dalej idą już nasze dane.
+/// An HTTP header up to the empty line and not a byte more: our own data follows.
 pub fn read_head(s: &mut impl Read) -> Result<String> {
     let mut b = Vec::new();
     while !b.ends_with(b"\r\n\r\n") {
         if b.len() > 16 << 10 {
-            bail!("zbyt długi nagłówek HTTP");
+            bail!("HTTP header too long");
         }
         b.push(read_u8(s)?);
     }
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Adres panelu, pod którym proxy albo sam panel przekazuje synchronizację dalej.
+/// The panel address at which a proxy or the panel itself passes the synchronization on.
 pub const TUNNEL: &str = "/sync";
 
-/// Rozkłada `https://host:port` na części; inne adresy to zwykły port serwera.
+/// Splits `https://host:port` into parts; other addresses are the plain port of the server.
 fn web_address(server: &str) -> Option<(bool, &str, String)> {
     let (tls, rest) = match server.split_once("://")? {
         ("https", r) => (true, r),
@@ -161,24 +162,24 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
         return Ok(c.clone());
     }
     let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    // Własny urząd certyfikacji, np. w sieci domowej.
+    // One's own certificate authority, e.g. in a home network.
     if let Some(p) = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty()) {
         roots.add_parsable_certificates(CertificateDer::pem_file_iter(p)?.flatten());
     }
-    #[allow(deprecated)] // ring jest tu już i tak, a wymiany kluczy pilnuje też nasz własny kanał
+    #[allow(deprecated)] // ring is here anyway, and our own channel guards the key exchange too
     let b = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()));
     let c = Arc::new(b.with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth());
     *g = Some(c.clone());
     Ok(c)
 }
 
-/// Samo połączenie (w razie potrzeby szyfrowane) i nazwa hosta z adresu.
+/// The connection itself (encrypted if needed) and the host name from the address.
 pub fn dial(server: &str) -> Result<(Link, String)> {
     let web = web_address(server);
     let at = web.as_ref().map_or(server, |w| &w.2);
     let mut err = None;
     let mut found = None;
-    for a in at.to_socket_addrs().with_context(|| format!("nieznany adres {server}"))? {
+    for a in at.to_socket_addrs().with_context(|| format!("unknown address {server}"))? {
         match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
             Ok(s) => {
                 found = Some(s);
@@ -188,7 +189,7 @@ pub fn dial(server: &str) -> Result<(Link, String)> {
         }
     }
     let Some(s) = found else {
-        return Err(err.context("adres nie wskazuje żadnego hosta")?).with_context(|| format!("brak połączenia z {server}"));
+        return Err(err.context("the address does not point to any host")?).with_context(|| format!("no connection with {server}"));
     };
     let Some((tls, host, _)) = web else { return Ok((s.into(), server.into())) };
     let link: Link = if tls {
@@ -201,7 +202,7 @@ pub fn dial(server: &str) -> Result<(Link, String)> {
     Ok((link, host.into()))
 }
 
-/// Łączy się z serwerem pod jego portem albo przez panel WWW, jeśli adres zaczyna się od `https://`.
+/// Connects with the server on its port, or through the web panel if the address starts with `https://`.
 pub fn open(server: &str) -> Result<Link> {
     let (mut link, host) = dial(server)?;
     if web_address(server).is_none() {
@@ -210,18 +211,18 @@ pub fn open(server: &str) -> Result<Link> {
     let ask = format!("GET {TUNNEL} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: broccolino\r\nUser-Agent: broccolino\r\n\r\n");
     link.write_all(ask.as_bytes())
         .and_then(|_| link.flush())
-        .with_context(|| format!("nie udało się nawiązać połączenia HTTPS z {host}"))?;
-    let head = read_head(&mut link).with_context(|| format!("{host} nie odpowiada tak jak serwer Broccolino"))?;
+        .with_context(|| format!("an HTTPS connection with {host} could not be made"))?;
+    let head = read_head(&mut link).with_context(|| format!("{host} does not answer like a Broccolino server"))?;
     match head.split(' ').nth(1).unwrap_or("") {
         "101" => Ok(link),
-        "426" => bail!("proxy pod adresem {host} nie przepuszcza synchronizacji; włącz w nim obsługę WebSocket (w Nginx Proxy Manager: „Websockets Support”)"),
-        "502" | "503" | "504" => bail!("proxy pod adresem {host} działa, ale serwer Broccolino za nim nie odpowiada"),
-        _ => bail!("serwer pod adresem {host} nie obsługuje łączenia się przez HTTPS; zaktualizuj go do wersji 0.4.1 lub nowszej"),
+        "426" => bail!("the proxy at {host} does not let the synchronization through; turn on WebSocket support in it (in Nginx Proxy Manager: \"Websockets Support\")"),
+        "502" | "503" | "504" => bail!("the proxy at {host} works, but the Broccolino server behind it does not answer"),
+        _ => bail!("the server at {host} does not support connecting through HTTPS; update it to version 0.4.1 or newer"),
     }
 }
 
-/// Zamienia to, co wpisano jako adres, na działający adres serwera. Sama nazwa domeny może
-/// oznaczać panel za proxy z HTTPS albo zwykły port, więc sprawdzamy, co odpowiada.
+/// Turns what was typed as an address into a working server address. A bare domain name may mean a panel behind an
+/// HTTPS proxy or the plain port, so we check what answers.
 pub fn find_server(typed: &str) -> Result<String> {
     let s = typed.trim().trim_end_matches('/');
     let lower = s.to_ascii_lowercase();
@@ -231,7 +232,7 @@ pub fn find_server(typed: &str) -> Result<String> {
     let bare = if lower.starts_with("http://") { &s[7..] } else { s };
     let bare = bare.split('/').next().unwrap();
     if bare.ends_with(":7421") {
-        return Ok(format!("http://{bare}")); // adres skopiowany z przeglądarki
+        return Ok(format!("http://{bare}")); // an address copied from the browser
     }
     if bare.contains(':') {
         return Ok(bare.into());
@@ -244,7 +245,7 @@ pub fn find_server(typed: &str) -> Result<String> {
     let web = format!("https://{bare}");
     match open(&web) {
         Ok(_) => Ok(web),
-        // Błąd z HTTPS mówi więcej, chyba że zwykły port odpowiada.
+        // The HTTPS error says more, unless the plain port answers.
         Err(e) => open(&plain).map(|_| plain).map_err(|_| e),
     }
 }
@@ -265,7 +266,7 @@ fn prepare(s: &Link) -> Result<()> {
 
 fn check(r: Resp) -> Result<Resp> {
     match r {
-        Resp::Err(e) => bail!("serwer: {e}"),
+        Resp::Err(e) => bail!("server: {e}"),
         r => Ok(r),
     }
 }
@@ -310,7 +311,7 @@ fn hs_raw(s: &mut impl Read) -> Result<Vec<u8>> {
 fn hs_read(s: &mut impl Read, hs: &mut snow::HandshakeState) -> Result<Vec<u8>> {
     let m = hs_raw(s)?;
     let mut out = vec![0; m.len()];
-    let n = hs.read_message(&m, &mut out).context("odrzucone uwierzytelnienie (zły klucz?)")?;
+    let n = hs.read_message(&m, &mut out).context("authentication refused (wrong key?)")?;
     out.truncate(n);
     Ok(out)
 }
@@ -321,27 +322,27 @@ fn read_u8(s: &mut impl Read) -> Result<u8> {
     Ok(b[0])
 }
 
-/// Przy złym kluczu serwer po prostu się rozłącza. Inne błędy sieci nie mają z kluczem nic wspólnego.
+/// With a wrong key the server simply hangs up. Other network errors have nothing to do with the key.
 fn explain(e: anyhow::Error) -> anyhow::Error {
     use std::io::ErrorKind::*;
     let what = match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
-        Some(UnexpectedEof) => "serwer zakończył połączenie; najczęściej oznacza to zły klucz",
-        Some(TimedOut | WouldBlock) => "serwer nie odpowiedział na czas",
-        Some(_) => "połączenie z serwerem zostało przerwane",
-        None => "nie udało się nawiązać szyfrowanego połączenia; sprawdź klucz",
+        Some(UnexpectedEof) => "the server closed the connection; most often this means a wrong key",
+        Some(TimedOut | WouldBlock) => "the server did not answer in time",
+        Some(_) => "the connection with the server was interrupted",
+        None => "an encrypted connection could not be made; check the key",
     };
     e.context(what)
 }
 
-/// Kto się połączył z serwerem.
+/// Who connected with the server.
 pub enum Accepted<T> {
     Session(Conn, T),
-    /// Nowe urządzenie, które dopiero poda e-mail i hasło; z odciskiem kanału.
+    /// A new device that is about to give an e-mail and a password; with the fingerprint of the channel.
     Login(Conn, Vec<u8>),
 }
 
 impl Conn {
-    /// Łączy się i w tej samej rundzie przekazuje `hello`; zwraca odpowiedź serwera.
+    /// Connects and passes `hello` in the same round trip; returns the server's answer.
     pub fn client(connect: impl Fn() -> Result<Link>, key: &AccessKey, hello: &Req) -> Result<(Conn, Resp)> {
         let hello = postcard::to_stdvec(hello)?;
         loop {
@@ -355,11 +356,11 @@ impl Conn {
             let mut rd = BufReader::with_capacity(FLUSH, s.clone());
             let first = read_u8(&mut rd).map_err(explain)?;
             if first == UNKNOWN {
-                bail!("serwer nie zna już tego urządzenia (odłączone w panelu albo konto zablokowane); pliki na nim zostają. Aby połączyć je ponownie, zaloguj się od nowa");
+                bail!("the server no longer knows this device (disconnected in the panel, or the account is blocked); the files on it stay. To connect them again, sign in once more");
             }
             if first == REFUSED {
                 if cipher == CHACHA {
-                    bail!("serwer odrzucił połączenie");
+                    bail!("the server refused the connection");
                 }
                 NO_AES.store(true, Relaxed);
                 continue;
@@ -369,13 +370,13 @@ impl Conn {
         }
     }
 
-    /// Loguje nowe urządzenie i zwraca jego klucz.
+    /// Signs a new device in and returns its key.
     pub fn login(mut s: Link, email: &str, password: &str, device: &str) -> Result<AccessKey> {
         prepare(&s)?;
         let mut hs = snow::Builder::new(LOGIN_PATTERN.parse()?).build_initiator()?;
         hs_write(&mut s, &[LOGIN], &mut hs, &[])?;
         let mut rd = BufReader::new(s.clone());
-        let old = "serwer nie obsługuje logowania; zaktualizuj najpierw serwer";
+        let old = "the server does not support signing in; update the server first";
         if read_u8(&mut rd).context(old)? != LOGIN {
             bail!(old);
         }
@@ -392,34 +393,34 @@ impl Conn {
             }
         };
         let start = Login::Start { proto: PROTO, email: email.trim().into(), device: device.into() };
-        let LoginReply::Salt { salt, iterations } = ask(start)? else { bail!("nieoczekiwana odpowiedź") };
-        // Podstawiony serwer mógłby poprosić o skrót, który łatwo złamać.
+        let LoginReply::Salt { salt, iterations } = ask(start)? else { bail!("unexpected answer") };
+        // An impostor server could ask for a hash that is easy to crack.
         if !(accounts::ITERATIONS..=20_000_000).contains(&iterations) {
-            bail!("serwer używa niebezpiecznych ustawień hasła");
+            bail!("the server uses unsafe password settings");
         }
         let hash = accounts::stretch(password, &salt, iterations);
         let LoginReply::Welcome { id, key, proof } = ask(Login::Proof(accounts::proof(&hash, TO_SERVER, &channel)))? else {
-            bail!("nieoczekiwana odpowiedź")
+            bail!("unexpected answer")
         };
         if blake3::Hash::from(proof) != blake3::Hash::from(accounts::proof(&hash, TO_CLIENT, &channel)) {
-            bail!("to nie jest prawdziwy serwer: nie zna Twojego hasła");
+            bail!("this is not the real server: it does not know your password");
         }
         Ok(AccessKey { id: Some(id), secret: key })
     }
 
-    /// Druga strona `login`. `hash` to skrót hasła, a `welcome` zakłada urządzenie.
+    /// The other side of `login`. `hash` is the password hash, and `welcome` registers the device.
     pub fn check_login(&mut self, channel: &[u8], hash: &[u8; 32], welcome: impl FnOnce() -> Result<([u8; 16], [u8; 32])>) -> Result<()> {
-        let Login::Proof(p) = self.recv()? else { bail!("oczekiwano dowodu") };
+        let Login::Proof(p) = self.recv()? else { bail!("a proof was expected") };
         if blake3::Hash::from(p) != blake3::Hash::from(accounts::proof(hash, TO_SERVER, channel)) {
-            bail!("nieprawidłowy e-mail lub hasło");
+            bail!("wrong e-mail or password");
         }
         let (id, key) = welcome()?;
         self.msg(&LoginReply::Welcome { id, key, proof: accounts::proof(hash, TO_CLIENT, channel) })?;
         self.flush()
     }
 
-    /// `key` znajduje klucz urządzenia o podanym identyfikatorze (bez niego: klucz serwera),
-    /// a `greet` dostaje powitanie uwierzytelnionego klienta i układa odpowiedź.
+    /// `key` finds the key of the device with the given identifier (without one: the server key), and `greet` gets
+    /// the greeting of an authenticated client and prepares the answer.
     pub fn server<A, T>(s: TcpStream, key: impl FnOnce(Option<[u8; 16]>) -> Result<Option<([u8; 32], A)>>, greet: impl FnOnce(A, Req) -> Result<(Resp, T)>) -> Result<Accepted<T>> {
         Self::accept(s.into(), fast_aes(), key, greet)
     }
@@ -446,14 +447,14 @@ impl Conn {
         let Some((key, who)) = key(id)? else {
             hs_raw(&mut rd)?;
             s.write_all(&[UNKNOWN])?;
-            bail!("nieznane albo odłączone urządzenie");
+            bail!("unknown or disconnected device");
         };
         let mut hs = noise(cipher, &key, false)?;
         if cipher == AES && !aes {
-            // Doczytaj komunikat: zamknięcie gniazda z danymi w buforze skasowałoby odpowiedź.
+            // Read the message to the end: closing a socket with data in its buffer would wipe out the answer.
             hs_read(&mut rd, &mut hs)?;
             s.write_all(&[REFUSED])?;
-            bail!("ten serwer nie ma sprzętowego AES, klient połączy się ponownie z ChaCha20");
+            bail!("this server has no hardware AES, the client will connect again with ChaCha20");
         }
         let hello = hs_read(&mut rd, &mut hs)?;
         let r = postcard::from_bytes(&hello).map_err(Into::into).and_then(|r| greet(who, r));
@@ -481,8 +482,8 @@ impl Conn {
         })
     }
 
-    /// Wysyła ostatni komunikat i kończy połączenie. Zamknięcie gniazda z nieodczytanymi
-    /// danymi skasowałoby komunikat w drodze, więc najpierw przez chwilę je odbieramy.
+    /// Sends the last message and ends the connection. Closing a socket with unread data would wipe out the message
+    /// on its way, so we first keep receiving for a moment.
     pub fn finish(mut self, m: &impl Serialize) -> Result<()> {
         self.msg(m)?;
         self.flush()?;
@@ -558,11 +559,11 @@ impl Conn {
         Ok(())
     }
 
-    /// Buforuje komunikat; wysyła go dopiero `flush`.
+    /// Buffers a message; only `flush` sends it.
     pub fn msg<T: Serialize>(&mut self, m: &T) -> Result<()> {
         let b = postcard::to_stdvec(m)?;
         if b.len() > MAX_FRAME {
-            bail!("komunikat przekracza limit");
+            bail!("the message is over the limit");
         }
         self.put(&(b.len() as u32).to_le_bytes())?;
         self.put(&[0])?;
@@ -585,7 +586,7 @@ impl Conn {
         self.take(&mut h)?;
         let n = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
         if n > self.max_frame {
-            bail!("zbyt duża ramka");
+            bail!("the frame is too large");
         }
         if h[4] == 0 {
             let mut b = vec![0; n];
@@ -593,7 +594,7 @@ impl Conn {
             return Ok(Frame::Msg(b));
         }
         if !(CHUNK_HEAD..=CHUNK_HEAD + crate::chunk::MAX).contains(&n) {
-            bail!("nieprawidłowa ramka bloku");
+            bail!("invalid chunk frame");
         }
         let mut c = [0; CHUNK_HEAD];
         self.take(&mut c)?;
@@ -607,15 +608,15 @@ impl Conn {
         }))
     }
 
-    /// Pierwszy komunikat logowania.
+    /// The first sign-in message.
     pub fn login_start(&mut self) -> Result<(u32, String, String)> {
         match self.recv()? {
             Login::Start { proto, email, device } => Ok((proto, email, device)),
-            _ => bail!("oczekiwano adresu e-mail"),
+            _ => bail!("an e-mail address was expected"),
         }
     }
 
-    /// Kopia gniazda, którą można z innego wątku zerwać to połączenie.
+    /// A copy of the socket with which another thread can break this connection.
     pub fn socket(&self) -> Result<TcpStream> {
         Ok(self.wr.socket(TcpStream::try_clone)?)
     }
@@ -623,7 +624,7 @@ impl Conn {
     fn recv<T: DeserializeOwned>(&mut self) -> Result<T> {
         match self.frame()? {
             Frame::Msg(b) => Ok(postcard::from_bytes(&b)?),
-            Frame::Chunk(_) => bail!("niespodziewany blok danych"),
+            Frame::Chunk(_) => bail!("unexpected data chunk"),
         }
     }
 
@@ -642,7 +643,7 @@ impl Conn {
 mod tests {
     use super::*;
 
-    /// Serwer bez AES: klient sam wraca do ChaCha20, a dane przechodzą w obie strony.
+    /// A server without AES: the client goes back to ChaCha20 by itself and data flows both ways.
     #[test]
     fn falls_back_to_chacha() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -664,7 +665,7 @@ mod tests {
         c.chunk(&p).unwrap();
         c.flush().unwrap();
         assert!(matches!(c.frame().unwrap(), Frame::Chunk(q) if q.data == p.data));
-        assert!(Conn::client(connect, &[2; 32].into(), &Req::Barrier).is_err(), "zły klucz");
+        assert!(Conn::client(connect, &[2; 32].into(), &Req::Barrier).is_err(), "wrong key");
     }
 
     #[test]
@@ -672,12 +673,12 @@ mod tests {
         assert_eq!(web_address("https://a.pl"), Some((true, "a.pl", "a.pl:443".into())));
         assert_eq!(web_address("http://a.pl:7421/x"), Some((false, "a.pl:7421", "a.pl:7421".into())));
         assert_eq!(web_address("a.pl:7420"), None);
-        for (typed, want) in [(" 192.168.1.10 ", "192.168.1.10:7420"), ("http://dom:9000/", "dom:9000"), ("http://10.0.0.1:7421/", "http://10.0.0.1:7421"), ("HTTPS://A.pl/", "https://a.pl"), ("nas", "nas:7420")] {
+        for (typed, want) in [(" 192.168.1.10 ", "192.168.1.10:7420"), ("http://home:9000/", "home:9000"), ("http://10.0.0.1:7421/", "http://10.0.0.1:7421"), ("HTTPS://A.pl/", "https://a.pl"), ("nas", "nas:7420")] {
             assert_eq!(find_server(typed).unwrap(), want);
         }
     }
 
-    /// Limit czasu musi działać na gnieździe, z którego czytamy, a nie na jego kopii.
+    /// The time limit must work on the socket we read from, not on its copy.
     #[test]
     fn read_timeout_applies() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

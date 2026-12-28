@@ -1,7 +1,7 @@
 "use strict";
-// Mały brokuł z pikseli: ta sama korona i twarz co na stronie logowania. Stąd biorą go panel, awatary,
-// karta przeglądarki, ikona programu i okna w Windows (src/broccoli.rs czyta ten plik).
-// 1–4 korona od cienia do światła, 5 łodyga, 7 oczy, 0 wnętrze, kropka: przezroczyste.
+// The small pixel broccoli: the same crown and face as on the sign-in page. The panel, the avatars, the browser
+// tab, the program icon and the program windows take it from here (src/broccoli.rs reads this file). 1–4 the crown
+// from shadow to light, 5 the stalk, 7 the eyes, 0 the inside, a dot: transparent.
 const BROCCOLI = {
   // ==== 32
   32: `..............22222.............
@@ -79,7 +79,7 @@ const BROCCOLI = {
 ....50055005....
 ....55500555....`,
 };
-/** Miny do dużego rysunku; zajmują w nim 12 × 6 pikseli od (10, 21). */
+/** Faces for the large drawing; they take 12 × 6 pixels in it, from (10, 21). */
 const FACES = {
   // ==== ok
   ok: `............
@@ -139,7 +139,7 @@ const FACES = {
 ...5....5...`,
 };
 
-/** Rysunek jako SVG; `mirror` odbija koronę, `look` to numer zestawu kolorów. */
+/** The drawing as SVG; `mirror` mirrors the crown, `look` is the number of a colour set. */
 function broccoli(cls, face = "ok", mirror = false) {
   const rows = BROCCOLI[32].split("\n").map(r => [...r.padEnd(32, ".")]);
   FACES[face].split("\n").forEach((r, y) => [...r].forEach((c, x) => { rows[21 + y][10 + x] = c; }));

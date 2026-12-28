@@ -1,27 +1,28 @@
-//! Klient: wykrywa zmiany lokalne, wysyła je i nanosi zmiany z serwera.
+//! The client: detects local changes, uploads them and applies changes from the server.
 pub mod api;
-#[cfg(windows)]
 pub mod autostart;
 #[cfg(windows)]
-pub mod browser;
+#[path = "browser_windows.rs"]
+mod browser;
 #[cfg(windows)]
 mod cloud;
 #[cfg(windows)]
-pub mod dialogs;
-#[cfg(windows)]
+pub mod explorer;
+#[cfg(not(windows))]
+#[path = "filemenu.rs"]
 pub mod explorer;
 #[cfg(not(windows))]
 #[path = "no_cloud.rs"]
 mod cloud;
+pub mod open;
 mod pull;
 mod push;
+#[cfg(windows)]
+pub mod registry;
 pub mod remote;
 mod scan;
-#[cfg(windows)]
-pub mod setup;
+pub mod settings;
 mod transfer;
-#[cfg(windows)]
-pub mod traymenu;
 mod watch;
 
 pub use crate::net::{find_server, AccessKey};
@@ -37,14 +38,14 @@ use cloud::Cloud;
 pub use transfer::{forget, login};
 use transfer::{Net, Page};
 
-/// Systemy, na których `Plik` i `plik` to ten sam plik.
+/// Systems on which `File` and `file` are the same file.
 const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
 
 #[derive(Clone)]
 pub struct Config {
     pub server: String,
-    /// Folder na serwerze: `/` to całe drzewo, `/Dom/Zdjęcia` jego część. Foldery połączone
-    /// przed wersją 0.3 mają tu nazwę biblioteki, bez ukośnika.
+    /// A folder on the server: `/` is the whole tree, `/Home/Photos` a part of it. Folders connected before version
+    /// 0.3 have a library name here, without the slash.
     pub remote: String,
     pub device: String,
     pub key: AccessKey,
@@ -57,26 +58,26 @@ pub struct Stats {
     pub deleted_local: usize,
     pub deleted_remote: usize,
     pub conflicts: usize,
-    /// Pliki, na które na koncie nie ma już miejsca.
+    /// Files the account no longer has space for.
     pub over_quota: usize,
-    /// Zmiany w folderach udostępnionych tylko do odczytu; zostają na tym komputerze.
+    /// Changes in folders shared as read-only; they stay on this computer.
     pub read_only: usize,
-    /// Bajty treści faktycznie przesłane (po deduplikacji, przed kompresją).
+    /// Content bytes actually sent (after deduplication, before compression).
     pub bytes_up: u64,
     pub bytes_down: u64,
-    /// Bajty lokalnych plików przeczytane, żeby ustalić, co wysłać.
+    /// Bytes of local files read to find out what to upload.
     pub bytes_read: u64,
 }
 
 impl Stats {
-    /// Opis dla użytkownika; `None`, gdy nic się nie zmieniło.
+    /// A description for the user; `None` when nothing changed.
     pub fn summary(&self) -> Option<String> {
         if (Stats { over_quota: 0, read_only: 0, ..*self }) == Stats::default() {
             return None;
         }
         let mb = |b: u64| b as f64 / 1e6;
         Some(format!(
-            "wysłano {} plików ({:.1} MB), pobrano {} ({:.1} MB), usunięto lokalnie {}, na serwerze {}, konflikty {}",
+            "uploaded {} files ({:.1} MB), downloaded {} ({:.1} MB), deleted here {}, on the server {}, conflicts {}",
             self.uploaded_files, mb(self.bytes_up), self.downloaded_files, mb(self.bytes_down), self.deleted_local, self.deleted_remote, self.conflicts
         ))
     }
@@ -87,30 +88,30 @@ pub struct Client {
     cfg: Config,
     st: State,
     net: Net,
-    /// Ścieżki do ponownego sprawdzenia jeszcze w tym cyklu.
+    /// Paths to check again within this cycle.
     dirty: BTreeSet<String>,
-    /// Pliki, które właśnie się zmieniają albo są zablokowane; wracamy do nich później.
+    /// Files that are being changed or are locked; we come back to them later.
     retry: BTreeSet<String>,
-    /// Pliki, na które na serwerze brakuje miejsca; sprawdzamy je rzadziej.
+    /// Files the server has no space for; we check them less often.
     over: BTreeSet<String>,
     denied: BTreeSet<String>,
     stats: Stats,
-    /// Zmiany wypchnięte przez serwer: rewizja, od której się zaczynają, i treść.
+    /// Changes pushed by the server: the revision they start from, and the content.
     pushed: Option<(u64, Page)>,
-    /// Treść małych plików, która przyszła razem z listą zmian.
+    /// The content of small files that came with the list of changes.
     inline: HashMap<Hash, Vec<u8>>,
-    /// Serwer nie ma już bloków, które znamy ze stanu: czytaj przeniesione pliki z dysku.
+    /// The server no longer has chunks we know from the state: read moved files from the disk.
     reread: bool,
-    /// Dysk wirtualny; bez niego folder ma zawsze komplet plików.
+    /// The virtual drive; without it the folder always has all the files.
     cloud: Option<Cloud>,
     _lock: File,
 }
 
-/// Nasze dane nie mają rzucać się w oczy. W Linuksie wystarcza kropka w nazwie.
+/// Our data should not catch the eye. On Linux the dot in the name is enough.
 #[cfg(windows)]
 fn hide(dir: &Path) {
     use windows_sys::Win32::Storage::FileSystem::*;
-    let p = autostart::wide(&dir.to_string_lossy());
+    let p = registry::wide(&dir.to_string_lossy());
     unsafe {
         let a = GetFileAttributesW(p.as_ptr());
         if a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_HIDDEN == 0 {
@@ -125,26 +126,26 @@ fn state_path(root: &Path) -> PathBuf {
     root.join(META_DIR).join("state.db")
 }
 
-/// Łączy folder z całym drzewem na serwerze albo z jego częścią; brakujący folder zakłada.
+/// Connects a folder with the whole tree on the server or a part of it; creates a missing folder.
 pub fn init(root: &Path, cfg: &Config) -> Result<()> {
     if state_path(root).exists() {
-        bail!("{} jest już połączony z serwerem", root.display());
+        bail!("{} is already connected with a server", root.display());
     }
     let path = cfg.remote.replace('\\', "/");
     let path = path.trim_matches('/');
     if !path.is_empty() && (!valid_path(path) || path.split('/').any(ignored)) {
-        bail!("nieprawidłowy folder na serwerze: {path}");
+        bail!("invalid folder on the server: {path}");
     }
     let mut cfg = cfg.clone();
     cfg.remote = "/".into();
-    let mut c = transfer::connect(&cfg, None)?.0; // błędny adres lub klucz ma wyjść teraz
+    let mut c = transfer::connect(&cfg, None)?.0; // a wrong address or key should surface now
     if !path.is_empty() {
         let ends = path.match_indices('/').map(|x| x.0).chain([path.len()]);
         let dir = || Some(Content { kind: Kind::Dir, size: 0, mtime: 0, chunks: vec![] });
         let ops = ends.map(|i| Op { path: path[..i].into(), base: 0, content: dir() }).collect();
-        let Resp::Committed { results, .. } = c.call(&Req::Commit(ops))? else { bail!("nieoczekiwana odpowiedź") };
+        let Resp::Committed { results, .. } = c.call(&Req::Commit(ops))? else { bail!("unexpected answer") };
         if results.contains(&OpResult::Conflict) {
-            bail!("nie można założyć na serwerze folderu „{path}”: jest tam już plik albo folder o nazwie z inną wielkością liter");
+            bail!("the folder \"{path}\" cannot be created on the server: there already is a file, or a folder whose name differs in letter case");
         }
         cfg.remote = format!("/{path}");
     }
@@ -157,8 +158,8 @@ pub fn init(root: &Path, cfg: &Config) -> Result<()> {
     st.set("key", &cfg.key.to_bytes())
 }
 
-/// Jak `init`, ale pliki z serwera pojawią się bez treści, pobieranej dopiero przy otwarciu.
-/// Z `explorer` folder dostaje też własną pozycję z ikoną po lewej stronie Eksploratora.
+/// Like `init`, but files from the server appear without content, which is fetched when they are opened. With
+/// `explorer` the folder also gets its own entry with an icon on the left side of Explorer.
 pub fn init_virtual(root: &Path, cfg: &Config, explorer: bool) -> Result<()> {
     if half_left(root) {
         leave_virtual(root)?;
@@ -169,19 +170,20 @@ pub fn init_virtual(root: &Path, cfg: &Config, explorer: bool) -> Result<()> {
         cloud::register(&std::path::absolute(root)?, explorer)
     })();
     if r.is_err() {
-        let _ = std::fs::remove_dir_all(root.join(META_DIR)); // inaczej druga próba uznałaby folder za połączony
+        let _ = std::fs::remove_dir_all(root.join(META_DIR)); // otherwise a second attempt would take the folder for a connected one
     }
     r
 }
 
 const KEEP_ALL: &str = "keep-all";
 
-/// Czy dysk wirtualny ma trzymać na tym komputerze wszystko, także to, co dopiero się pojawi?
+/// Should the virtual drive keep everything on this computer, including what is yet to appear?
 pub fn keeps_all(root: &Path) -> bool {
     root.join(META_DIR).join(KEEP_ALL).exists()
 }
 
-/// Zmienia to ustawienie. Trwająca synchronizacja zauważy je sama. Wyłączenie niczego nie usuwa z dysku.
+/// Changes this setting. A running synchronization notices it by itself. Turning it off does not remove anything
+/// from the disk.
 pub fn set_keep_all(root: &Path, on: bool) -> Result<()> {
     let p = root.join(META_DIR).join(KEEP_ALL);
     if on {
@@ -198,20 +200,33 @@ pub fn is_virtual(root: &Path) -> bool {
     db.exists() && rusqlite::Connection::open(db).is_ok_and(has)
 }
 
-/// Klucz w bazie: trwa odłączanie dysku wirtualnego.
+/// A key in the database: disconnecting the virtual drive is in progress.
 const LEAVING: &str = "leaving";
 
-/// Kończy pracę dysku wirtualnego. Pliki pobrane na dysk zostają w folderze jako zwykłe,
-/// a z pozostałych, które są tylko na serwerze, znikają ich odpowiedniki bez treści.
+/// Disconnects a folder for good. All the files that are on this computer stay in it.
+pub fn leave(root: &Path) -> Result<()> {
+    if is_virtual(root) || half_left(root) {
+        return leave_virtual(root);
+    }
+    if !state_path(root).exists() {
+        return Ok(()); // somebody has already cleaned up
+    }
+    let cfg = Client::open_any(root)?.cfg.clone(); // nobody else may be using it now
+    forget(&cfg);
+    clear_meta(root)
+}
+
+/// Shuts the virtual drive down. Files downloaded to the disk stay in the folder as ordinary ones; of the others,
+/// which are only on the server, the entries without content disappear.
 pub fn leave_virtual(root: &Path) -> Result<()> {
     use rayon::prelude::*;
     let root = std::path::absolute(root)?;
     if half_left(&root) && State::open(&state_path(&root))?.get(LEAVING)?.as_deref() == Some(b"2") {
         return clear_meta(&root);
     }
-    // Do końca nikt inny nie może używać tego folderu.
+    // Nobody else may use this folder until the end.
     let c = match Client::open_any(&root) {
-        // Przerwane tuż po wyrejestrowaniu: Windows nie zna już tego folderu jako dysku.
+        // Interrupted right after unregistering: Windows no longer knows this folder as a drive.
         Err(e) if half_left(&root) && e.chain().any(|x| x.downcast_ref::<std::io::Error>().is_some_and(|x| x.raw_os_error() == Some(390))) => return clear_meta(&root),
         c => c?,
     };
@@ -223,7 +238,7 @@ pub fn leave_virtual(root: &Path) -> Result<()> {
                 f(&e.path())?;
             } else if m.is_dir() && !e.file_name().eq_ignore_ascii_case(META_DIR) {
                 walk(&e.path(), f)?;
-                let _ = std::fs::remove_dir(e.path()); // uda się tylko dla pustego
+                let _ = std::fs::remove_dir(e.path()); // succeeds only for an empty one
             }
             Ok(())
         })
@@ -233,11 +248,11 @@ pub fn leave_virtual(root: &Path) -> Result<()> {
         for (p, e) in &c.st.map {
             let at = c.abs(p);
             if e.kind == Kind::File && std::fs::symlink_metadata(&at).is_ok_and(|m| cloud::is_online_only(&m)) && cloud::changed(&at) {
-                bail!("{p} ma zmiany, których serwer jeszcze nie dostał; poczekaj na synchronizację");
+                bail!("{p} has changes the server has not received yet; wait for the synchronization");
             }
         }
-        // Od tej chwili braki w folderze nie znaczą, że ktoś skasował pliki. Bez tego znacznika
-        // synchronizacja po przerwanym odłączaniu usunęłaby je z serwera.
+        // From now on, missing files in the folder do not mean somebody deleted them. Without this mark, a
+        // synchronization after an interrupted disconnecting would delete them from the server.
         c.st.set(LEAVING, b"1")?;
     }
     walk(&root, &|p| Ok(patiently(|| std::fs::remove_file(p))?))?;
@@ -248,8 +263,8 @@ pub fn leave_virtual(root: &Path) -> Result<()> {
     clear_meta(&root)
 }
 
-/// Usuwa nasze dane z odłączonego już folderu. Baza idzie na końcu, bo to z niej ponowna
-/// próba wie, że zostało tylko sprzątanie.
+/// Removes our data from a folder that is already disconnected. The database goes last, because it tells the next
+/// attempt that only the cleanup is left.
 fn clear_meta(root: &Path) -> Result<()> {
     let (dir, db) = (root.join(META_DIR), state_path(root));
     let base = db.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -264,7 +279,7 @@ fn clear_meta(root: &Path) -> Result<()> {
     Ok(patiently(|| std::fs::remove_dir_all(&dir))?)
 }
 
-/// Antywirus albo indeksowanie potrafi przytrzymać plik na chwilę, więc próbujemy przez 5 s.
+/// An antivirus or indexing may hold a file for a moment, so we keep trying for 5 s.
 fn patiently(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let start = std::time::Instant::now();
     loop {
@@ -275,29 +290,34 @@ fn patiently(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> 
     }
 }
 
-/// Czy odłączanie tego folderu zostało przerwane w połowie.
+/// Whether the folder is connected with a server.
+pub fn is_connected(root: &Path) -> bool {
+    state_path(root).exists() && !half_left(root)
+}
+
+/// Whether disconnecting this folder was interrupted halfway.
 fn half_left(root: &Path) -> bool {
     let db = state_path(root);
     db.exists() && State::open(&db).and_then(|s| s.get(LEAVING)).is_ok_and(|v| v.is_some())
 }
 
-/// Adres serwera i nazwa tego urządzenia.
+/// The server address and the name of this device.
 pub fn connection(root: &Path) -> Result<(String, String)> {
     load_config(root).map(|c| (c.server, c.device))
 }
 
-/// Czyta same ustawienia, także gdy folder jest właśnie synchronizowany.
+/// Reads just the settings, also while the folder is being synchronized.
 fn load_config(root: &Path) -> Result<Config> {
     let db = rusqlite::Connection::open(state_path(root))?;
     let get = |k: &str| -> Result<Vec<u8>> {
-        db.query_row("SELECT v FROM kv WHERE k=?", [k], |r| r.get(0)).with_context(|| format!("brak ustawienia {k}"))
+        db.query_row("SELECT v FROM kv WHERE k=?", [k], |r| r.get(0)).with_context(|| format!("missing setting {k}"))
     };
     let text = |k: &str| anyhow::Ok(String::from_utf8(get(k)?)?);
     Ok(Config {
         server: text("server")?,
         remote: text("library")?,
         device: text("device")?,
-        key: AccessKey::from_bytes(&get("key")?).context("uszkodzony klucz")?,
+        key: AccessKey::from_bytes(&get("key")?).context("damaged key")?,
     })
 }
 
@@ -305,7 +325,7 @@ impl Client {
     pub fn open(root: &Path) -> Result<Client> {
         let c = Client::open_any(root)?;
         if c.st.get(LEAVING)?.is_some() {
-            bail!("odłączanie tego folderu zostało przerwane; odłącz go jeszcze raz");
+            bail!("disconnecting this folder was interrupted; disconnect it once more");
         }
         Ok(c)
     }
@@ -313,12 +333,12 @@ impl Client {
     fn open_any(root: &Path) -> Result<Client> {
         let p = state_path(root);
         if !p.exists() {
-            bail!("{} nie jest połączony z serwerem; użyj najpierw `broc init`", root.display());
+            bail!("{} is not connected with a server; use `broc init` first", root.display());
         }
         let root = std::path::absolute(root)?;
         let lock = File::create(root.join(META_DIR).join("lock"))?;
-        hide(&root.join(META_DIR)); // foldery połączone starszym programem
-        lock.try_lock().ok().context("ten folder jest już synchronizowany przez inny proces")?;
+        hide(&root.join(META_DIR)); // folders connected by an older program
+        lock.try_lock().ok().context("this folder is already being synchronized by another process")?;
         let st = State::open(&p)?;
         let cfg = load_config(&root)?;
         std::fs::create_dir_all(root.join(META_DIR).join("tmp"))?;
@@ -327,18 +347,18 @@ impl Client {
         Ok(Client { root, cfg, st, net, dirty: BTreeSet::new(), retry: BTreeSet::new(), over: BTreeSet::new(), denied: BTreeSet::new(), stats: Stats::default(), pushed: None, inline: HashMap::new(), reread: false, cloud, _lock: lock })
     }
 
-    /// Pełna synchronizacja w obie strony.
+    /// A full synchronization in both directions.
     pub fn sync(&mut self) -> Result<Stats> {
         self.cycle(true, Scope::Full)
     }
 
-    /// Ścieżki, których nie udało się teraz zsynchronizować.
+    /// Paths that could not be synchronized now.
     pub fn pending(&self) -> Vec<&str> {
         let s: BTreeSet<&str> = self.retry.iter().chain(&self.over).chain(&self.denied).chain(self.st.deferred.keys()).map(String::as_str).collect();
         s.into_iter().collect()
     }
 
-    /// Bajty faktycznie przesłane siecią: (wysłane, odebrane).
+    /// Bytes actually sent over the network: (sent, received).
     pub fn wire_bytes(&self) -> (u64, u64) {
         self.net.wire()
     }
@@ -365,7 +385,7 @@ impl Client {
             util::trace("start");
             let mut found = self.scan(&scope)?;
             let wishes = std::mem::take(&mut found.wishes);
-            util::trace("skanowanie folderu");
+            util::trace("scanning the folder");
             let conflict = self.push(found)?;
             self.fulfil(wishes);
             if !conflict {
@@ -377,32 +397,32 @@ impl Client {
                 }
                 return Ok(self.stats);
             }
-            // Ktoś nas wyprzedził: pobierz jego wersję i rozstrzygnij konflikt lokalnie.
+            // Somebody was faster: fetch their version and resolve the conflict here.
             pull = true;
             scope = Scope::Paths(BTreeSet::new());
         }
-        // Reszta drzewa jest zsynchronizowana; sporne ścieżki zgłaszamy jako oczekujące.
+        // The rest of the tree is synchronized; the disputed paths are reported as pending.
         self.retry.append(&mut self.dirty);
         Ok(self.stats)
     }
 
-    /// Nie synchronizuj z serwerem, który stracił dane lub został podmieniony:
-    /// jego puste metadane mogłyby zostać uznane za prawdę.
+    /// Do not synchronize with a server that lost its data or was replaced: its empty metadata could be taken for
+    /// the truth.
     fn check_server(&mut self, pull: bool) -> Result<()> {
         let since = (pull && self.pushed.is_none()).then_some(self.st.cursor);
         let Some((id, rev)) = self.net.hello(since)? else { return Ok(()) };
         match self.st.get("library_id")? {
             None => self.st.set("library_id", &id)?,
-            Some(old) if old != id => bail!("to nie jest ten sam folder na serwerze, z którym był połączony ten (usunięty i założony od nowa?); pliki na tym urządzeniu zostają. Aby połączyć je ponownie, usuń stąd katalog {META_DIR} i użyj broc init"),
+            Some(old) if old != id => bail!("this is not the same folder on the server that this one was connected with (deleted and created again?); the files on this device stay. To connect them again, delete the {META_DIR} directory from here and use broc init"),
             _ => {}
         }
         if rev < self.st.cursor {
-            bail!("serwer ma starsze dane niż ten folder (przywrócony z kopii?); wstrzymuję synchronizację");
+            bail!("the server has older data than this folder (restored from a backup?); synchronization is paused");
         }
         Ok(())
     }
 
-    /// Pobiera lub zwalnia treść plików zgodnie z wyborem w menu Eksploratora.
+    /// Fetches or releases the content of files according to the choice in Explorer's menu.
     fn fulfil(&mut self, wishes: Vec<(String, bool)>) {
         let Some(c) = &self.cloud else { return };
         for p in c.take_failed() {
@@ -414,23 +434,23 @@ impl Client {
             if want {
                 c.fill(self.abs(&p));
             } else if c.free(&self.abs(&p)).is_err() {
-                self.retry.insert(p); // np. plik jest właśnie otwarty
+                self.retry.insert(p); // e.g. the file is open right now
             }
         }
     }
 
-    /// Ile plików dysku wirtualnego jeszcze się pobiera na stałe.
+    /// How many files of the virtual drive are still being downloaded to stay.
     pub fn filling(&self) -> usize {
         self.cloud.as_ref().map_or(0, |c| c.filling())
     }
 
-    /// Jak `filling`, ale do użycia z innego wątku w trakcie `watch`.
+    /// Like `filling`, but usable from another thread while `watch` is running.
     pub fn filling_counter(&self) -> Box<dyn Fn() -> usize + Send + Sync> {
         self.cloud.as_ref().map_or_else(|| Box::new(|| 0usize) as Box<dyn Fn() -> usize + Send + Sync>, |c| c.counter())
     }
 
-    /// Mówi systemowi, że te pliki są zgodne z serwerem. Niepowodzenie jest niegroźne: plik
-    /// pozostanie na dysku z oznaczeniem „w trakcie synchronizacji”.
+    /// Tells the system that these files match the server. A failure is harmless: the file stays on the disk marked
+    /// as "sync pending".
     fn mark(&self, entries: &[(String, Option<Entry>)]) {
         let Some(c) = &self.cloud else { return };
         util::par_by_dir(entries, |e| &e.0, |(p, e)| match e {
@@ -464,8 +484,8 @@ fn join(root: &Path, p: &str) -> PathBuf {
     r
 }
 
-/// Czy plik na dysku jest dokładnie tym, co ostatnio zsynchronizowano? Sam rozmiar i czas
-/// nie wystarczą: pliki z jednego archiwum miewają oba takie same. `id` to jego identyfikator.
+/// Is the file on the disk exactly what was last synchronized? Size and time alone are not enough: files from one
+/// archive may have both the same. `id` is its identifier.
 fn is_clean(e: Option<&Entry>, m: &Metadata, id: impl FnOnce() -> i64) -> bool {
     e.is_some_and(|e| {
         let looks = e.kind == Kind::File && m.is_file() && e.size == m.len() && e.mtime == util::mtime_ns(m);
@@ -473,7 +493,7 @@ fn is_clean(e: Option<&Entry>, m: &Metadata, id: impl FnOnce() -> i64) -> bool {
     })
 }
 
-/// Brak pliku to `None`; każdy inny błąd jest błędem, nie „usunięciem".
+/// A missing file is `None`; any other error is an error, not a "deletion".
 fn lstat(p: &Path) -> std::io::Result<Option<Metadata>> {
     use std::io::ErrorKind::*;
     match std::fs::symlink_metadata(p) {
@@ -487,12 +507,12 @@ fn is_junk(name: &str) -> bool {
     ["thumbs.db", "desktop.ini", ".ds_store"].iter().any(|j| name.eq_ignore_ascii_case(j))
 }
 
-/// Pliki systemowe i blokady pakietu Office nie są synchronizowane.
+/// System files and Office lock files are not synchronized.
 pub(crate) fn ignored(name: &str) -> bool {
     is_junk(name) || name.starts_with("~$") || name.eq_ignore_ascii_case(META_DIR)
 }
 
-/// Czy ścieżkę da się utworzyć na tym systemie?
+/// Can this path be created on this system?
 fn creatable(p: &str) -> bool {
     !cfg!(windows) || util::windows_name(p)
 }

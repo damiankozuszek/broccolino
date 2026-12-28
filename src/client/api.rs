@@ -1,5 +1,5 @@
-//! Te same polecenia, których używa panel WWW, wydawane przez okna programu. Do panelu wpuszcza
-//! jednorazowy kod, więc hasło nie jest potrzebne.
+//! The same commands the web panel uses, issued by the windows of the desktop program. A one-time code lets it into
+//! the panel, so no password is needed.
 use super::remote::{Remote, Window};
 use super::*;
 use crate::net::{self, Link};
@@ -11,37 +11,37 @@ pub struct Api {
     cookie: String,
 }
 
-/// Wartość w adresie albo w ścieżce.
+/// A value in an address or a path.
 pub fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 impl Api {
-    /// `p` leży w połączonym folderze.
+    /// `p` lies in a connected folder.
     pub fn open(p: &Path) -> Result<Api> {
         let window = Remote::open(p)?.window()?;
         let mut a = Api { cookie: String::new(), window };
         let (head, _) = a.ask("POST", "window", Some(&json!({ "code": a.window.code })))?;
-        a.cookie = field(&head, "set-cookie").and_then(|c| c.split(';').next()).context("serwer nie wpuścił okna programu")?.into();
+        a.cookie = field(&head, "set-cookie").and_then(|c| c.split(';').next()).context("the server did not let the program window in")?.into();
         Ok(a)
     }
 
-    /// Ścieżka na serwerze: połączony bywa tylko jeden z jego folderów.
+    /// The path on the server: only one of its folders may be connected.
     pub fn path(&self, rel: &str) -> String {
         self.window.full(rel)
     }
 
-    /// Miejsce pliku z serwera na tym komputerze, względem połączonego folderu.
+    /// Where a file from the server is on this computer, relative to the connected folder.
     pub fn local<'a>(&self, path: &'a str) -> Option<&'a str> {
         self.window.local(path)
     }
 
-    /// Adres udostępnienia od innej osoby, które widać tylko w panelu.
+    /// The address of a share from another person that is visible only in the panel.
     pub fn given(&self, token: &str) -> String {
-        format!("{}/#/od/{token}", self.window.web)
+        format!("{}/#/from/{token}", self.window.web)
     }
 
-    /// Adres linku publicznego.
+    /// The address of a public link.
     pub fn link(&self, token: &str) -> String {
         format!("{}/s/{token}", self.window.web)
     }
@@ -54,22 +54,22 @@ impl Api {
         self.json(self.ask("POST", what, Some(body))?)
     }
 
-    /// Zapisuje treść wersji pliku pod `to`. Urwane pobieranie nie zostawia połowy pliku.
+    /// Saves the content of a file version as `to`. An interrupted download does not leave half a file.
     pub fn save(&self, path: &str, rev: Option<u64>, to: &Path) -> Result<()> {
         let rev = rev.map_or(String::new(), |r| format!("&rev={r}"));
         let (_, mut body) = self.ask("GET", &format!("download?path={}{rev}", encode(path)), None)?;
-        let part = to.with_file_name(format!("{}.{}.tmp", to.file_name().context("brak nazwy pliku")?.to_string_lossy(), util::to_hex(&util::random::<4>())));
+        let part = to.with_file_name(format!("{}.{}.tmp", to.file_name().context("no file name")?.to_string_lossy(), util::to_hex(&util::random::<4>())));
         let r = std::fs::File::create(&part).and_then(|mut f| std::io::copy(&mut body, &mut f)).and_then(|_| std::fs::rename(&part, to));
         if r.is_err() {
             let _ = std::fs::remove_file(&part);
         }
-        r.context("nie udało się zapisać pliku")
+        r.context("the file could not be saved")
     }
 
     fn json(&self, (_, mut body): (String, Body)) -> Result<Value> {
         let mut b = Vec::new();
         body.read_to_end(&mut b)?;
-        serde_json::from_slice(&b).context("niezrozumiała odpowiedź serwera")
+        serde_json::from_slice(&b).context("the server's answer makes no sense")
     }
 
     fn ask(&self, method: &str, what: &str, body: Option<&Value>) -> Result<(String, Body)> {
@@ -84,8 +84,8 @@ impl Api {
         let code = head.split(' ').nth(1).unwrap_or("");
         if code != "200" {
             let v = self.json((String::new(), body)).unwrap_or_default();
-            let text = v["error"].as_str().map_or(format!("błąd serwera {code}"), String::from);
-            bail!("{text}{}", if code == "404" { "; jeśli plik jest nowy, poczekaj, aż się zsynchronizuje" } else { "" });
+            let text = v["error"].as_str().map_or(format!("server error {code}"), String::from);
+            bail!("{text}{}", if code == "404" { "; if the file is new, wait until it is synchronized" } else { "" });
         }
         Ok((head, body))
     }
@@ -97,7 +97,7 @@ fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 
 enum Left {
     Bytes(u64),
-    /// Ile zostało z bieżącego kawałka; pośrednik może tak przysłać odpowiedź bez podanej długości.
+    /// How much of the current piece is left; a proxy may send an answer this way, without a length.
     Chunk(u64),
     Unknown,
     End,
@@ -131,7 +131,7 @@ impl<S: Read> Read for Body<S> {
             Left::Chunk(l) => {
                 *l -= n as u64;
                 if *l == 0 {
-                    self.s.read_line(&mut String::new())?; // pusty wiersz po kawałku
+                    self.s.read_line(&mut String::new())?; // the empty line after a piece
                 }
             }
             _ => {}

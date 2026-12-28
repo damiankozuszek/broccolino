@@ -1,6 +1,6 @@
-//! WebDAV: własne pliki konta jako dysk sieciowy, bez instalowania programu. Loguje się osobnym
-//! hasłem dostępu, które może pozwalać tylko na odczyt. Każda zmiana to zwykły commit, więc
-//! usunięte pliki trafiają do kosza, a poprzednie wersje zostają w historii.
+//! WebDAV: the account's own files as a network drive, without installing the program. It signs in with a separate
+//! access password, which may allow only reading. Every change is an ordinary commit, so deleted files go to the
+//! trash and previous versions stay in the history.
 use super::files::{image, Scope};
 use super::web::{attachment, common, decode, find, header, refuse, Blocks, Panel, Refuse};
 use super::*;
@@ -16,7 +16,7 @@ pub(super) const ROOT: &str = "/dav";
 const METHODS: &str = "OPTIONS, PROPFIND, PROPPATCH, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, LOCK, UNLOCK";
 const MAX_LOCKS: usize = 10_000;
 
-/// Blokada założona przez program, który właśnie edytuje plik. Dotyczy tylko WebDAV.
+/// A lock made by a program that is editing the file. It concerns only WebDAV.
 pub(super) struct Lock {
     space: String,
     path: String,
@@ -55,7 +55,7 @@ impl Answer {
     }
 }
 
-/// Miejsce wskazane adresem. Istniejące pliki znajdujemy bez względu na wielkość liter, tak jak Windows.
+/// The place an address points to. Existing files are found regardless of letter case, like in Windows.
 struct Target {
     path: String,
     entry: Option<(u64, Content)>,
@@ -71,9 +71,9 @@ fn split(p: &str) -> (&str, &str) {
     p.rsplit_once('/').unwrap_or(("", p))
 }
 
-/// Ścieżka pliku z adresu `/dav/…`.
+/// The file path from an address `/dav/…`.
 fn relative(url: &str) -> Res<String> {
-    let bad = || Refuse(400, "nieprawidłowy adres".into());
+    let bad = || Refuse(400, "invalid address".into());
     let rest = url.strip_prefix(ROOT).filter(|r| r.is_empty() || r.starts_with('/')).ok_or_else(bad)?;
     let p = decode(rest).ok_or_else(bad)?;
     let p = p.trim_matches('/');
@@ -92,7 +92,7 @@ fn href(path: &str, dir: bool) -> String {
 }
 
 fn escape(s: &str) -> String {
-    // Znaków sterujących XML nie dopuszcza nawet zapisanych kodem.
+    // XML does not allow control characters even written as codes.
     s.chars().filter(|c| !c.is_control()).fold(String::new(), |mut o, c| {
         match c {
             '&' => o.push_str("&amp;"),
@@ -105,7 +105,7 @@ fn escape(s: &str) -> String {
     })
 }
 
-/// Znacznik treści: ten sam dla tej samej zawartości.
+/// The content tag: the same for the same content.
 fn etag(c: &Content) -> String {
     let mut h = blake3::Hasher::new();
     for x in &c.chunks {
@@ -119,7 +119,7 @@ fn http_date(ns: i64) -> Option<String> {
     Some(t.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
 }
 
-/// Zakres z nagłówka `Range`; `Err` oznacza zakres poza plikiem, a `None` brak zrozumiałego.
+/// The range from the `Range` header; `Err` means a range outside the file, and `None` no intelligible one.
 fn range(h: &str, size: u64) -> std::result::Result<Option<(u64, u64)>, ()> {
     let Some((a, b)) = h.strip_prefix("bytes=").filter(|r| !r.contains(',')).and_then(|r| r.split_once('-')) else { return Ok(None) };
     let (a, b) = (a.trim().parse::<u64>().ok(), b.trim().parse::<u64>().ok());
@@ -132,7 +132,7 @@ fn range(h: &str, size: u64) -> std::result::Result<Option<(u64, u64)>, ()> {
     if r.0 < r.1 { Ok(Some(r)) } else { Err(()) }
 }
 
-/// Właściwości z żądania PROPPATCH jako (przestrzeń nazw, nazwa).
+/// Properties from a PROPPATCH request as (namespace, name).
 fn asked_props(xml: &str) -> Vec<(String, String)> {
     let space = |tag: &str, prefix: &str| {
         let key = if prefix.is_empty() { "xmlns=".to_string() } else { format!("xmlns:{prefix}=") };
@@ -142,7 +142,7 @@ fn asked_props(xml: &str) -> Vec<(String, String)> {
             Some(rest[1..].split(q).next()?.to_string())
         })
     };
-    // `depth`: ile znaczników jest otwartych wewnątrz `prop`.
+    // `depth`: how many tags are open inside `prop`.
     let (mut out, mut depth) = (Vec::new(), None::<usize>);
     for t in xml.split('<').skip(1) {
         let Some(tag) = t.split('>').next().filter(|t| !t.starts_with(['?', '!'])) else { continue };
@@ -183,21 +183,23 @@ impl Panel {
         rq.respond(Response::new(r.code.into(), r.head, r.body, usize::try_from(r.size).ok(), None).with_chunked_threshold(usize::MAX)).inspect_err(|_| self.sh.cut(at))
     }
 
-    /// Windows pyta o możliwości serwera także poza katalogiem WebDAV.
+    /// Windows asks about the server's abilities outside the WebDAV directory too.
     pub(super) fn dav_options(&self, rq: Request) -> std::io::Result<()> {
         let a = Answer::empty(200).with("DAV", "1, 2").with("MS-Author-Via", "DAV").with("Allow", METHODS);
         rq.respond(Response::new(a.code.into(), a.head, a.body, Some(0), None))
     }
 
-    /// Kto pyta i co mu wolno. Ciasteczko panelu tu nie wystarcza, więc obca strona nic tą drogą nie zrobi.
+    /// Who is asking and what they may do. The panel cookie is not enough here, so a foreign site can do nothing
+    /// this way.
     fn dav_scope(&self, rq: &Request) -> Res<Scope> {
-        let ask = || Refuse(401, "podaj e-mail i hasło dostępu utworzone w panelu, na stronie „Konto”".into());
+        let ask = || Refuse(401, "enter the e-mail and an access password created in the panel, on the \"Account\" page".into());
         let given = find(rq, "Authorization").ok_or_else(ask)?;
         let pair = given.split_once(' ').filter(|x| x.0.eq_ignore_ascii_case("basic")).and_then(|x| base64::engine::general_purpose::STANDARD.decode(x.1.trim()).ok());
         let pair = pair.and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
         let (email, password) = pair.split_once(':').unwrap_or_default();
         let Some((user, access)) = self.sh.accounts.dav_user(email, password)? else {
-            // Hasła losuje serwer, więc zgadywanie nie ma szans; przerwa tylko studzi źle ustawione programy.
+            // The server draws the passwords at random, so guessing has no chance; the pause only cools down badly
+            // configured programs.
             std::thread::sleep(Duration::from_millis(500));
             return Err(ask());
         };
@@ -220,22 +222,22 @@ impl Panel {
 
     fn there(&self, s: &Scope, rel: &str) -> Res<(String, u64, Content)> {
         let t = self.target(s, rel)?;
-        t.entry.map(|(rev, c)| (t.path, rev, c)).ok_or(Refuse(404, "nie ma takiego pliku".into()))
+        t.entry.map(|(rev, c)| (t.path, rev, c)).ok_or(Refuse(404, "there is no such file".into()))
     }
 
-    /// Czy w tym miejscu wolno utworzyć coś nowego?
+    /// May something new be created in this place?
     fn may_create(&self, s: &Scope, path: &str) -> Res<()> {
         let (dir, name) = split(path);
         if name.is_empty() || name.len() > 250 || !util::windows_name(name) || crate::client::ignored(name) {
-            return refuse(403, "takiej nazwy nie da się użyć");
+            return refuse(403, "this name cannot be used");
         }
         if !dir.is_empty() && !s.space.meta.is_dir(dir)? {
-            return refuse(409, "nie ma folderu nadrzędnego");
+            return refuse(409, "the parent folder does not exist");
         }
         s.need(&self.sh, dir, may::UPLOAD).map(|_| ())
     }
 
-    /// Odmawia, gdy inny program trzyma blokadę. `deep`: zmiana obejmuje też zawartość folderu.
+    /// Refuses when another program holds a lock. `deep`: the change also covers the contents of the folder.
     fn unlocked_for(&self, rq: &Request, s: &Scope, path: &str, deep: bool) -> Res<()> {
         let mine = [find(rq, "If"), find(rq, "Lock-Token")].map(Option::unwrap_or_default).concat();
         let p = path.to_lowercase();
@@ -245,7 +247,7 @@ impl Panel {
             let q = l.path.to_lowercase();
             (p == q || l.deep && within(&p, &q) || deep && within(&q, &p)) && !mine.contains(&l.token)
         });
-        if hit { refuse(423, "ten plik edytuje teraz inny program") } else { Ok(()) }
+        if hit { refuse(423, "another program is editing this file now") } else { Ok(()) }
     }
 
     fn drop_locks(&self, s: &Scope, path: &str) {
@@ -254,10 +256,10 @@ impl Panel {
 
     fn dav_commit(&self, s: &Scope, ops: &[Op]) -> Res<()> {
         match self.sh.commit(&s.space, &Mount::default(), &s.device(), ops, s.own_room()?)? {
-            Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "nie masz do tego uprawnień"),
-            Resp::Committed { results, .. } if results.contains(&OpResult::Full) => refuse(507, "brakuje miejsca na serwerze"),
+            Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "you are not allowed to do that"),
+            Resp::Committed { results, .. } if results.contains(&OpResult::Full) => refuse(507, "there is not enough space on the server"),
             Resp::Committed { results, .. } if !results.contains(&OpResult::Conflict) => Ok(()),
-            _ => refuse(409, "coś się tu właśnie zmieniło; spróbuj ponownie"),
+            _ => refuse(409, "something has just changed here; try again"),
         }
     }
 
@@ -267,7 +269,7 @@ impl Panel {
         let s = self.dav_scope(rq)?;
         let rel = relative(&url)?;
         if s.perms & may::EDIT == 0 && !matches!(method.as_str(), "OPTIONS" | "PROPFIND" | "GET" | "HEAD") {
-            return refuse(403, "to hasło pozwala tylko na odczyt");
+            return refuse(403, "this password allows only reading");
         }
         match method.as_str() {
             "OPTIONS" => Ok(Answer::empty(200).with("DAV", "1, 2").with("MS-Author-Via", "DAV").with("Allow", METHODS)),
@@ -277,11 +279,11 @@ impl Panel {
             "PUT" => self.dav_put(rq, &s, &rel),
             "MKCOL" => {
                 if rq.body_length().is_some_and(|n| n > 0) {
-                    return refuse(415, "folder tworzy się bez treści");
+                    return refuse(415, "a folder is created without content");
                 }
                 let t = self.target(&s, &rel)?;
                 if t.entry.is_some() {
-                    return refuse(405, "jest tu już coś o tej nazwie");
+                    return refuse(405, "something with this name is already here");
                 }
                 self.may_create(&s, &t.path)?;
                 self.unlocked_for(rq, &s, &t.path, false)?;
@@ -291,9 +293,9 @@ impl Panel {
             "DELETE" => {
                 let (path, ..) = self.there(&s, &rel)?;
                 s.need(&self.sh, &path, may::EDIT)?;
-                // Usunięcie cudzego folderu oznaczałoby rezygnację z niego; to robi się w panelu.
+                // Deleting somebody else's folder would mean giving it up; that is done in the panel.
                 if path.is_empty() || self.sh.rooms(&s.space, &Mount::default())?.iter().any(|z| z.0 == path) {
-                    return refuse(403, "tego folderu nie można tu usunąć");
+                    return refuse(403, "this folder cannot be deleted here");
                 }
                 self.unlocked_for(rq, &s, &path, true)?;
                 self.dav_commit(&s, &s.space.meta.delete_ops(&path)?)?;
@@ -306,7 +308,7 @@ impl Panel {
                 let (given, mut g) = (find(rq, "Lock-Token").unwrap_or(""), self.locks.lock().unwrap());
                 let before = g.len();
                 g.retain(|l| l.space != s.space.name || !given.contains(&l.token));
-                if g.len() < before { Ok(Answer::empty(204)) } else { refuse(409, "nie ma takiej blokady") }
+                if g.len() < before { Ok(Answer::empty(204)) } else { refuse(409, "there is no such lock") }
             }
             _ => Ok(Answer::empty(405).with("Allow", METHODS)),
         }
@@ -341,7 +343,7 @@ impl Panel {
         let (path, _, c) = self.there(s, rel)?;
         let depth = find(rq, "Depth").unwrap_or("infinity");
         if depth != "0" && depth != "1" {
-            // Całe drzewo naraz potrafi mieć setki tysięcy plików.
+            // The whole tree at once may have hundreds of thousands of files.
             return Ok(Answer::xml(403, "<D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>"));
         }
         let mut o = String::from("<D:multistatus xmlns:D=\"DAV:\">");
@@ -355,8 +357,8 @@ impl Panel {
         Ok(Answer::xml(207, &o))
     }
 
-    /// Dodatkowych właściwości nie przechowujemy. Windows ustawia nimi daty po każdym zapisie
-    /// i bez zgody zgłasza błąd, więc te przyjmujemy bez skutku.
+    /// We do not store extra properties. Windows uses them to set dates after every write and reports an error if
+    /// refused, so we accept those without any effect.
     fn dav_props(&self, rq: &mut Request, s: &Scope, rel: &str) -> Res<Answer> {
         let (path, _, c) = self.there(s, rel)?;
         self.unlocked_for(rq, s, &path, false)?;
@@ -376,12 +378,12 @@ impl Panel {
     fn dav_get(&self, rq: &Request, s: &Scope, rel: &str) -> Res<Answer> {
         let (path, _, c) = self.there(s, rel)?;
         if c.kind == Kind::Dir {
-            return Ok(Answer::new(405, "text/plain; charset=utf-8", "To adres dysku sieciowego WebDAV. Podaj go w programie, który obsługuje takie dyski.".into()).with("Allow", METHODS));
+            return Ok(Answer::new(405, "text/plain; charset=utf-8", "This is the address of a WebDAV network drive. Enter it in a program that supports such drives.".into()).with("Allow", METHODS));
         }
         s.need(&self.sh, &path, may::DOWNLOAD)?;
         let tag = etag(&c);
         let mut a = Answer::empty(200).with("ETag", &tag).with("Accept-Ranges", "bytes");
-        // Zawsze jako pobieranie: strona HTML z dysku nie może działać pod adresem panelu.
+        // Always as a download: an HTML page from the drive must not work under the panel's address.
         a = a.with("Content-Type", image(&path).unwrap_or("application/octet-stream")).with("Content-Disposition", &attachment(split(&path).1));
         if let Some(t) = http_date(c.mtime) {
             a = a.with("Last-Modified", &t);
@@ -409,7 +411,7 @@ impl Panel {
     fn dav_put(&self, rq: &mut Request, s: &Scope, rel: &str) -> Res<Answer> {
         let t = self.target(s, rel)?;
         if t.dir() {
-            return refuse(405, "w tym miejscu jest folder");
+            return refuse(405, "there is a folder in this place");
         }
         match &t.entry {
             Some(_) => {
@@ -421,20 +423,20 @@ impl Panel {
         let tag = t.entry.as_ref().map(|e| etag(&e.1));
         let ok = |h: &str| h.trim() == "*" && tag.is_some() || tag.as_ref().is_some_and(|t| h.contains(t));
         if find(rq, "If-Match").is_some_and(|h| !ok(h)) || find(rq, "If-None-Match").is_some_and(ok) {
-            return refuse(412, "ten plik zmienił się w międzyczasie");
+            return refuse(412, "this file has changed in the meantime");
         }
         let (base, old) = t.entry.as_ref().map_or((0, 0), |e| (e.0, e.1.size));
         let room = s.room(&self.sh, &t.path)?.map_or(1 << 42, |r| r.saturating_add(old));
-        let full = || Refuse(507, "brakuje miejsca na serwerze".into());
+        let full = || Refuse(507, "there is not enough space on the server".into());
         let expected = rq.body_length().map(|n| n as u64);
         if expected.is_some_and(|n| n > room) {
             return Err(full());
         }
         let time = find(rq, "X-OC-Mtime").and_then(|t| t.split('.').next()?.parse::<i64>().ok()).filter(|t| (0..=crate::accounts::now() + 86400).contains(t));
         let mut c = self.sh.receive_file(&s.space, rq.as_reader(), room)?.ok_or_else(full)?;
-        // Zerwane wysyłanie nie może zapisać połowy pliku.
+        // An interrupted upload must not save half a file.
         if expected.is_some_and(|n| n != c.size) {
-            return refuse(400, "wysyłanie zostało przerwane");
+            return refuse(400, "the upload was interrupted");
         }
         if let Some(t) = time {
             c.mtime = t * 1_000_000_000;
@@ -449,17 +451,17 @@ impl Panel {
         let meta = &s.space.meta;
         let (from, _, c) = self.there(s, rel)?;
         let given = find(rq, "Destination").unwrap_or("");
-        // Za serwerem pośredniczącym nazwa i protokół mogą się różnić, liczy się sama ścieżka.
+        // Behind a proxy the name and the protocol may differ, only the path counts.
         let path = given.split_once("://").map_or(given, |x| x.1.find('/').map_or("", |i| &x.1[i..]));
         let want = relative(path)?;
         let mut t = self.target(s, &want)?;
         if t.path.to_lowercase() == from.to_lowercase() {
-            // Zmiana samej wielkości liter.
+            // A change of letter case only.
             let (dir, name) = (split(&from).0, split(&want).1);
             t = Target { path: if dir.is_empty() { name.into() } else { format!("{dir}/{name}") }, entry: None };
         }
         if from.is_empty() || t.path == from || within(&t.path, &from) || within(&from, &t.path) {
-            return refuse(403, "w to miejsce nie można tego przenieść");
+            return refuse(403, "it cannot be moved to this place");
         }
         if moving {
             self.unlocked_for(rq, s, &from, true)?;
@@ -467,11 +469,11 @@ impl Panel {
         let mut ops = Vec::new();
         if t.entry.is_some() {
             if find(rq, "Overwrite").is_some_and(|o| o.eq_ignore_ascii_case("F")) {
-                return refuse(412, "jest tu już coś o tej nazwie");
+                return refuse(412, "something with this name is already here");
             }
             s.need(&self.sh, &t.path, may::EDIT)?;
             if self.sh.rooms(&s.space, &Mount::default())?.iter().any(|z| within(&z.0, &t.path)) {
-                return refuse(403, "tego folderu nie można zastąpić");
+                return refuse(403, "this folder cannot be replaced");
             }
             ops.extend(meta.delete_ops(&t.path)?);
         }
@@ -493,10 +495,10 @@ impl Panel {
         rq.as_reader().take(1 << 20).read_to_end(&mut body)?;
         let done = |code, l: &Lock| Ok(Answer::xml(code, &format!("<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>{}</D:lockdiscovery></D:prop>", active_lock(l))).with("Lock-Token", &format!("<{}>", l.token)));
         if body.is_empty() {
-            // Przedłużenie wcześniejszej blokady.
+            // An extension of an earlier lock.
             let given = find(rq, "If").unwrap_or("");
             let mut g = self.locks.lock().unwrap();
-            let Some(l) = g.iter_mut().find(|l| l.space == s.space.name && l.until > Instant::now() && given.contains(&l.token)) else { return refuse(412, "ta blokada już wygasła") };
+            let Some(l) = g.iter_mut().find(|l| l.space == s.space.name && l.until > Instant::now() && given.contains(&l.token)) else { return refuse(412, "this lock has expired") };
             l.until = until;
             return done(200, l);
         }
@@ -518,7 +520,7 @@ impl Panel {
         let a = done(if fresh { 201 } else { 200 }, &l);
         let mut g = self.locks.lock().unwrap();
         if g.len() >= MAX_LOCKS {
-            return refuse(503, "za dużo blokad naraz");
+            return refuse(503, "too many locks at once");
         }
         g.push(l);
         a

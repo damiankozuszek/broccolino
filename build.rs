@@ -1,5 +1,5 @@
-//! Dokleja do programów dla Windows ikonę i manifest. Plik .res to prosta lista zasobów,
-//! więc składamy go sami, bez dodatkowych narzędzi.
+//! Embeds the icon and the manifest in the Windows programs. A .res file is a plain list of resources, so we
+//! assemble it ourselves without extra tools.
 use std::path::Path;
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -29,7 +29,7 @@ fn main() {
     let ico = std::fs::read("installer/broccolino.ico").unwrap();
     let mut res = Vec::new();
     add(&mut res, 0, 0, &[]);
-    // Nagłówek grupy różni się od nagłówka .ico tylko tym, że zamiast miejsca w pliku ma numer.
+    // The group header differs from the .ico header only in holding a number instead of a position in the file.
     let mut group = ico[..6].to_vec();
     for (i, e) in ico[6..].chunks(16).take(ico[4] as usize).enumerate() {
         let u32_at = |n: usize| u32::from_le_bytes(e[n..n + 4].try_into().unwrap()) as usize;

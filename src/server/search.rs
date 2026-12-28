@@ -1,5 +1,5 @@
-//! Wyszukiwanie po nazwach i w treści plików tekstowych. Bez indeksu: czyta pliki przy każdym
-//! pytaniu, równolegle i najwyżej przez `TIME`, więc wynik jest zawsze aktualny.
+//! Searching in names and in the content of text files. Without an index: it reads the files on every question, in
+//! parallel and for at most `TIME`, so the result is always up to date.
 use super::files::Scope;
 use super::web::{refuse, Blocks, Panel, Reply};
 use super::*;
@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 const MAX_NAMES: usize = 300;
 const MAX_TEXTS: usize = 200;
-/// Dłuższych plików nie przeszukujemy; to ta sama granica co w edytorze.
+/// Longer files are not searched; it is the same limit as in the editor.
 const MAX_FILE: u64 = 8 << 20;
 const TIME: Duration = Duration::from_secs(10);
 const TEXT: &str = " md markdown mdown mkd txt log csv tsv json yaml yml toml ini conf cfg env xml html htm svg css js jsx ts tsx mjs py rs sh ps1 bat cmd sql c h cpp hpp cs java kt go php rb lua lsp tex srt vtt ics vcf eml ";
@@ -19,7 +19,7 @@ fn base(p: &str) -> &str {
     p.rsplit('/').next().unwrap()
 }
 
-/// Pliki, które serwer umie przeczytać. Bez rozszerzenia bywają `README` czy `Makefile`.
+/// Files the server can read. `README` or `Makefile` have no extension.
 fn readable(path: &str) -> bool {
     match base(path).rsplit_once('.') {
         Some((_, x)) => TEXT.contains(&format!(" {} ", x.to_ascii_lowercase())),
@@ -38,12 +38,13 @@ fn text(b: Vec<u8>) -> Option<String> {
     Some(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-/// Pierwszy wiersz z szukanym tekstem: numer i fragment podzielony na to, co przed trafieniem, trafienie i resztę.
+/// The first line with the text searched for: the number and a fragment split into what comes before the hit, the
+/// hit and the rest.
 fn hit(text: &str, want: &str) -> Option<(usize, [String; 3])> {
     for (i, line) in text.lines().enumerate() {
         let low = fold(line);
         let Some(at) = low.find(want) else { continue };
-        // `fold` zamienia znak na znak, więc miejsce liczone w znakach jest to samo.
+        // `fold` replaces a character with a character, so a place counted in characters is the same.
         let (from, len) = (low[..at].chars().count(), want.chars().count());
         let start = from.saturating_sub(50);
         let mut c = line.chars().skip(start);
@@ -65,7 +66,7 @@ impl Panel {
     pub(super) fn search(&self, s: &Scope, q: &str, inside: bool) -> Reply {
         let q = fold(q.trim());
         if q.chars().count() < 2 || q.len() > 400 {
-            return refuse(400, "wpisz co najmniej 2 znaki");
+            return refuse(400, "enter at least 2 characters");
         }
         if inside { self.search_text(s, &q) } else { self.search_names(s, &q) }
     }
@@ -76,7 +77,7 @@ impl Panel {
             let n = fold(base(p));
             words.iter().all(|w| n.contains(w))
         })?;
-        // Najpierw nazwy zaczynające się od szukanego tekstu, potem krótsze ścieżki.
+        // First the names that start with the text, then shorter paths.
         v.sort_by_cached_key(|(p, _)| (!fold(base(p)).starts_with(q), p.matches('/').count(), p.to_lowercase()));
         let more = v.len() > MAX_NAMES;
         v.truncate(MAX_NAMES);
@@ -93,12 +94,12 @@ impl Panel {
     }
 
     fn search_text(&self, s: &Scope, q: &str) -> Reply {
-        // Po kolei: kilka takich przeglądów naraz tylko spowolniłoby synchronizację.
+        // One at a time: several such searches at once would only slow the synchronization down.
         let _one = self.searching.lock().unwrap_or_else(|e| e.into_inner());
         let start = Instant::now();
         let mut v = s.space.meta.select(readable)?;
         v.retain(|x| x.1.kind == Kind::File && x.1.size > 0 && x.1.size <= MAX_FILE);
-        v.sort_by_key(|x| std::cmp::Reverse(x.1.mtime)); // gdy zabraknie czasu, najświeższe są już sprawdzone
+        v.sort_by_key(|x| std::cmp::Reverse(x.1.mtime)); // when time runs out, the newest ones have been checked already
         self.sh.store.touch(v.iter().flat_map(|x| &x.1.chunks).map(|c| &c.hash));
         let (cut, found) = (AtomicBool::new(false), AtomicUsize::new(0));
         let mut out: Vec<(usize, Value)> = v.par_iter().enumerate().filter_map(|(i, (p, c))| {
@@ -124,7 +125,7 @@ mod tests {
 
     #[test]
     fn finds_lines() {
-        let (n, [a, b, c]) = hit("pierwszy\nZażółć GĘŚLĄ jaźń", &fold("gęślą J")).unwrap();
+        let (n, [a, b, c]) = hit("first\nZażółć GĘŚLĄ jaźń", &fold("gęślą J")).unwrap();
         assert_eq!((n, a.as_str(), b.as_str(), c.as_str()), (2, "Zażółć ", "GĘŚLĄ j", "aźń"));
         assert!(hit("ala", "ola").is_none());
         let (_, [a, _, c]) = hit(&format!("{}X{}", "ą".repeat(80), "b".repeat(200)), "x").unwrap();

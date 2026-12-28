@@ -1,17 +1,17 @@
-# Serwer Broccolino
+# The Broccolino server
 FROM rust:1.100-slim-trixie AS build
 WORKDIR /build
 ENV CARGO_TARGET_DIR=/build/target
-# Najpierw same zależności: ta warstwa zostaje w pamięci podręcznej między aktualizacjami.
+# The dependencies alone first: this layer stays in the cache between updates.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src/bin && touch src/lib.rs \
  && echo 'fn main() {}' | tee src/bin/server.rs src/bin/tray.rs > src/bin/client.rs \
- && cargo build --release --locked --bins
+ && cargo build --release --locked --no-default-features --bins
 COPY src src
 ARG VERSION=
-# Pliki z archiwum są starsze niż atrapy powyżej; bez `touch` cargo uznałby je za zbudowane.
+# The real files are older than the stand-ins above; without `touch` cargo would take them for built.
 RUN find src -name '*.rs' -exec touch {} + \
- && BROC_BUILD="$VERSION" cargo build --release --locked --bins
+ && BROC_BUILD="$VERSION" cargo build --release --locked --no-default-features --bins
 
 FROM debian:trixie-slim AS server
 LABEL org.opencontainers.image.source=https://github.com/damiankozuszek/broccolino

@@ -1,5 +1,5 @@
-//! Pliki w panelu: własne drzewo zalogowanej osoby albo to, co obejmuje link. Obie drogi mają te
-//! same czynności, a różnią się tylko tym, gdzie leżą pliki i co wolno z nimi zrobić (`Scope`).
+//! Files in the panel: the own tree of the signed-in person, or what a link covers. Both ways have the same actions
+//! and differ only in where the files are and what may be done with them (`Scope`).
 use super::web::{attachment, common, find, header, refuse, Blocks, Panel, Refuse, Reply};
 use super::*;
 use crate::accounts::{self, may, Link};
@@ -9,29 +9,29 @@ use tiny_http::{Header, Request};
 
 pub(super) type Res<T> = std::result::Result<T, Refuse>;
 
-/// Tyle treści naraz dostaje edytor; więcej czyta kawałkami.
+/// The editor gets this much content at once; it reads more in pieces.
 const TEXT_MAX: u64 = 8 << 20;
-/// Jak długo można pobierać raz przygotowany wybór.
+/// How long a selection prepared once can be downloaded.
 const PICK_TIME: Duration = Duration::from_secs(3600);
 
-/// Skąd bierzemy pliki i co wolno z nimi zrobić.
+/// Where the files come from and what may be done with them.
 pub(super) struct Scope {
-    /// W czyim drzewie leżą pliki.
+    /// Whose tree the files are in.
     pub owner: User,
     pub space: Arc<Space>,
-    /// Kto ogląda, jeśli jest zalogowany.
+    /// Who is looking, if signed in.
     pub user: Option<User>,
     pub link: Option<Link>,
     pub perms: i64,
-    /// Link do jednego folderu pokazuje od razu jego zawartość.
+    /// A link to a single folder shows its contents right away.
     pub folder: Option<String>,
-    /// W pozostałych linkach: nazwa na liście i prawdziwe miejsce.
+    /// In other links: the name on the list and the real place.
     pub roots: Vec<(String, String)>,
-    /// Podpis w historii, jeśli to nie panel.
+    /// The signature in the history, if it is not the panel.
     pub via: Option<String>,
 }
 
-/// Wybrane pliki, zebrane przed pobieraniem, bo setki nazw nie zmieszczą się w adresie.
+/// Selected files collected before a download, because hundreds of names would not fit in an address.
 pub(super) struct Pick {
     link: String,
     user: Option<i64>,
@@ -43,7 +43,7 @@ fn base(p: &str) -> &str {
     p.rsplit('/').next().unwrap()
 }
 
-/// Nadaje różne nazwy plikom z różnych folderów.
+/// Gives different names to files from different folders.
 fn unique(paths: &[String]) -> Vec<(String, String)> {
     let mut used = HashSet::new();
     paths.iter().map(|p| {
@@ -52,7 +52,7 @@ fn unique(paths: &[String]) -> Vec<(String, String)> {
     }).collect()
 }
 
-/// `plik.txt`, `plik (2).txt`, `plik (3).txt`…
+/// `file.txt`, `file (2).txt`, `file (3).txt`…
 fn numbered(name: &str, i: u32) -> String {
     match name.rsplit_once('.').filter(|x| !x.0.is_empty()) {
         _ if i < 2 => name.into(),
@@ -61,7 +61,7 @@ fn numbered(name: &str, i: u32) -> String {
     }
 }
 
-/// Obrazy, które przeglądarka może pokazać. SVG to dokument, który może zawierać skrypty, więc go tu nie ma.
+/// Images a browser may show. SVG is a document that can contain scripts, so it is not here.
 pub(super) fn image(name: &str) -> Option<&'static str> {
     Some(match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
         "png" | "apng" => "image/png",
@@ -75,14 +75,14 @@ pub(super) fn image(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Odpowiedź z treścią pliku zamiast JSON.
+/// An answer with the content of a file instead of JSON.
 pub(super) struct File {
     pub head: Vec<Header>,
     pub size: u64,
     pub body: Box<dyn Read + Send>,
 }
 
-/// Ścieżki z żądania: `paths` albo pojedyncza `path`.
+/// Paths from a request: `paths` or a single `path`.
 fn paths(body: &Value) -> Vec<String> {
     match body["paths"].as_array() {
         Some(v) => v.iter().filter_map(|p| Some(p.as_str()?.to_string())).collect(),
@@ -91,7 +91,7 @@ fn paths(body: &Value) -> Vec<String> {
 }
 
 impl Scope {
-    /// Prawdziwe miejsce ścieżki widocznej w panelu.
+    /// The real place of a path seen in the panel.
     fn real(&self, rel: &str) -> Option<String> {
         if !rel.is_empty() && !valid_path(rel) {
             return None;
@@ -107,32 +107,32 @@ impl Scope {
         Some(rest.map_or(p.clone(), |r| format!("{p}/{r}")))
     }
 
-    /// Co wolno w tym miejscu. Prawa osoby, która udostępnia dalej, sprawdzamy przy każdym użyciu,
-    /// więc odebranie ich jej działa od razu także na jej linki.
+    /// What is allowed in this place. The rights of a person who shares further are checked on every use, so taking
+    /// them away works at once on their links too.
     fn may(&self, sh: &Shared, real: &str) -> i64 {
         let r = sh.rights(self.owner.id, real);
         if self.link.is_some() && r & may::SHARE == 0 { 0 } else { r & self.perms }
     }
 
     pub(super) fn need(&self, sh: &Shared, rel: &str, perm: i64) -> Res<String> {
-        let Some(p) = self.real(rel) else { return refuse(404, "nie ma takiego pliku") };
-        if self.may(sh, &p) & perm != perm { refuse(403, "nie masz do tego uprawnień") } else { Ok(p) }
+        let Some(p) = self.real(rel) else { return refuse(404, "there is no such file") };
+        if self.may(sh, &p) & perm != perm { refuse(403, "you are not allowed to do that") } else { Ok(p) }
     }
 
     pub(super) fn token(&self) -> String {
         self.link.as_ref().map_or(String::new(), |l| l.token.clone())
     }
 
-    /// Podpis zmian w historii plików.
+    /// The signature of changes in the file history.
     pub(super) fn device(&self) -> String {
         match (&self.link, &self.user) {
-            (None, _) => self.via.clone().unwrap_or("Panel WWW".into()),
-            (Some(l), Some(u)) if l.guest.is_some() => format!("Panel WWW · {}", u.name),
-            _ => "Link publiczny".into(),
+            (None, _) => self.via.clone().unwrap_or("Web panel".into()),
+            (Some(l), Some(u)) if l.guest.is_some() => format!("Web panel · {}", u.name),
+            _ => "Public link".into(),
         }
     }
 
-    /// Wolne miejsce tam, gdzie trafi plik.
+    /// Free space where the file will go.
     pub(super) fn room(&self, sh: &Shared, real: &str) -> Result<Option<u64>> {
         if let Some(z) = sh.rooms(&self.space, &Mount::default())?.into_iter().find(|z| within(real, &z.0)) {
             return Ok(z.2);
@@ -145,7 +145,7 @@ impl Scope {
     }
 }
 
-/// Odpowiedź po zapisaniu pliku: rewizja i ścieżka widziana przez pytającego.
+/// The answer after saving a file: the revision and the path as seen by the one who asks.
 fn saved(rel: &str, rev: u64, name: &str) -> Reply {
     let dir = rel.rsplit_once('/').map_or("", |x| x.0);
     Ok(json!({ "rev": rev, "path": if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") } }))
@@ -164,13 +164,13 @@ impl Panel {
         l.password.is_none() || got.is_some_and(|g| blake3::hash(g.as_bytes()) == blake3::hash(value.as_bytes()))
     }
 
-    /// Działający link i to, na co pozwala razem z linkami, z których powstał.
+    /// A working link and what it allows together with the links it was made from.
     fn live_link(&self, token: &str, user: Option<&User>) -> Res<(Link, i64)> {
         let acc = &self.sh.accounts;
-        let gone = || Refuse(410, "ten link już nie działa".into());
+        let gone = || Refuse(410, "this link no longer works".into());
         let l = acc.link_by_token(token)?.ok_or_else(gone)?;
         if l.guest.is_some() && l.guest != user.map(|u| u.id) {
-            return if user.is_none() { refuse(401, "zaloguj się") } else { Err(gone()) };
+            return if user.is_none() { refuse(401, "sign in") } else { Err(gone()) };
         }
         let (mut perms, mut cur) = (l.perms, l.clone());
         loop {
@@ -189,14 +189,14 @@ impl Panel {
     pub(super) fn scope(&self, rq: &Request, token: &str) -> Res<Scope> {
         let user = self.user(rq)?;
         if token.is_empty() {
-            let Some(u) = user else { return refuse(401, "zaloguj się") };
+            let Some(u) = user else { return refuse(401, "sign in") };
             return Ok(Scope { space: self.sh.space(&u.space)?, owner: u.clone(), user: Some(u), link: None, perms: may::ALL, folder: None, roots: vec![], via: None });
         }
         let (l, perms) = self.live_link(token, user.as_ref())?;
         if !self.unlocked(rq, &l) {
-            return refuse(423, "ten link wymaga hasła");
+            return refuse(423, "this link requires a password");
         }
-        let owner = self.sh.accounts.get(l.owner)?.context("nie ma konta")?;
+        let owner = self.sh.accounts.get(l.owner)?.context("no account")?;
         let space = self.sh.space(&owner.space)?;
         let mut there = Vec::new();
         for p in &l.paths {
@@ -205,7 +205,7 @@ impl Panel {
             }
         }
         if there.is_empty() {
-            return refuse(410, "tych plików już tu nie ma");
+            return refuse(410, "these files are no longer here");
         }
         let folder = if l.paths.len() == 1 && space.meta.is_dir(&there[0])? { there.pop() } else { None };
         Ok(Scope { owner, space, user, link: Some(l), perms, folder, roots: unique(&there), via: None })
@@ -216,11 +216,11 @@ impl Panel {
     }
 
     fn link_json(&self, l: &Link, me: &User) -> Result<Value> {
-        let meta = &self.sh.space(&self.sh.accounts.get(l.owner)?.context("nie ma konta")?.space)?.meta;
+        let meta = &self.sh.space(&self.sh.accounts.get(l.owner)?.context("no account")?.space)?.meta;
         let mut items = Vec::new();
         for p in &l.paths {
             let c = meta.content(p, None)?;
-            // Cudzych ścieżek nie zdradzamy, wystarczy sama nazwa.
+            // We do not reveal other people's paths, the name alone is enough.
             let path = (l.owner == me.id).then_some(p);
             items.push(json!({ "name": base(p), "path": path, "dir": c.as_ref().is_some_and(|c| c.kind == Kind::Dir), "gone": c.is_none() }));
         }
@@ -237,7 +237,7 @@ impl Panel {
         let mut out = Vec::new();
         for m in g.iter().filter(|m| m.user == user.id) {
             let mut v = json!({ "id": m.share, "path": m.path, "mine": m.owner, "perms": m.perms });
-            // Osoba, która udostępnia dalej, widzi tylko tych, których sama dodała.
+            // A person who shares further sees only those they added.
             let guests = g.iter().filter(|x| x.share == m.share && !x.owner && x.user != user.id && (m.owner || x.maker == user.id)).map(|x| {
                 let mut p = self.person(x.user)?;
                 p["perms"] = json!(x.perms);
@@ -256,7 +256,7 @@ impl Panel {
         Ok(self.sh.accounts.links_of(user.id)?.iter().map(|l| self.link_json(l, user)).collect::<Result<Vec<_>>>()?.into())
     }
 
-    /// Co widzi osoba, która otworzyła link.
+    /// What a person who opened a link sees.
     pub(super) fn link_info(&self, rq: &Request, token: &str) -> Reply {
         let user = self.user(rq)?;
         let (l, _) = self.live_link(token, user.as_ref())?;
@@ -266,7 +266,7 @@ impl Panel {
         let s = self.scope(rq, token)?;
         let first = s.folder.as_ref().unwrap_or_else(|| &s.roots[0].1);
         let perms = s.may(&self.sh, first);
-        let title = if s.folder.is_some() || s.roots.len() == 1 { base(first).to_string() } else { "Udostępnione pliki".into() };
+        let title = if s.folder.is_some() || s.roots.len() == 1 { base(first).to_string() } else { web::lang(rq).tr("Shared files") };
         Ok(json!({ "title": title, "folder": s.folder.is_some(), "count": s.roots.len(), "perms": perms, "from": self.person(l.maker)?["name"], "guest": l.guest.is_some(), "until": l.until }))
     }
 
@@ -283,7 +283,7 @@ impl Panel {
                 extra.push(header("Set-Cookie", &format!("{name}={value}; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax{secure}")));
                 Ok(json!({}))
             }
-            Ok(None) => refuse(403, "nieprawidłowe hasło"),
+            Ok(None) => refuse(403, "wrong password"),
             Err(e) => refuse(429, &format!("{e:#}")),
         }
     }
@@ -300,7 +300,7 @@ impl Panel {
             v
         } else {
             let real = s.need(&self.sh, rel, may::VIEW)?;
-            let Some(items) = meta.list(&real)? else { return refuse(404, "nie ma takiego folderu") };
+            let Some(items) = meta.list(&real)? else { return refuse(404, "there is no such folder") };
             items.into_iter().map(|(n, c)| (n.clone(), if real.is_empty() { n } else { format!("{real}/{n}") }, c)).collect()
         };
         let totals = if items.iter().any(|x| x.2.kind == Kind::Dir) { s.space.totals()? } else { Default::default() };
@@ -314,10 +314,10 @@ impl Panel {
         }).collect())
     }
 
-    /// Treść do pokazania w panelu: obraz albo tekst dla edytora.
+    /// Content to show in the panel: an image, or text for the editor.
     pub(super) fn view(&self, s: &Scope, rel: &str, part: Option<(u64, u64)>) -> Res<File> {
         let p = s.need(&self.sh, rel, may::VIEW)?;
-        let Some((rev, c)) = s.space.meta.entry(&p)?.filter(|e| e.1.kind == Kind::File) else { return refuse(404, "nie ma takiego pliku") };
+        let Some((rev, c)) = s.space.meta.entry(&p)?.filter(|e| e.1.kind == Kind::File) else { return refuse(404, "there is no such file") };
         let mut head = common();
         head.push(header("X-Rev", &rev.to_string()));
         if let Some((from, len)) = part {
@@ -330,22 +330,22 @@ impl Panel {
         }
         match image(&p) {
             Some(t) => head.push(header("Content-Type", t)),
-            // Nigdy typ zgadnięty z treści: cudzy HTML nie może działać jako część panelu.
-            None if c.size > TEXT_MAX => return refuse(413, "ten plik jest za duży, żeby go tu otworzyć"),
+            // Never a type guessed from the content: somebody else's HTML must not work as a part of the panel.
+            None if c.size > TEXT_MAX => return refuse(413, "this file is too large to be opened here"),
             None => head.push(header("Content-Type", "application/octet-stream")),
         }
         self.hold(std::iter::once(&c))?;
         Ok(File { head, size: c.size, body: Box::new(Blocks::new(self.sh.clone(), c.chunks)) })
     }
 
-    /// Czyszczenie nie zabierze bloków w trakcie pobierania.
+    /// The cleanup will not take the chunks away during the download.
     pub(super) fn hold<'a>(&self, all: impl Iterator<Item = &'a Content> + Clone) -> Res<()> {
         let hashes = || all.clone().flat_map(|c| &c.chunks).map(|c| &c.hash);
         self.sh.store.touch(hashes());
-        if hashes().all(|h| self.sh.store.has(h)) { Ok(()) } else { refuse(410, "serwer nie ma już danych tej wersji") }
+        if hashes().all(|h| self.sh.store.has(h)) { Ok(()) } else { refuse(410, "the server no longer has the data of this version") }
     }
 
-    /// Jeden plik bez zmian, a folder albo kilka pozycji jako archiwum ZIP.
+    /// One file unchanged, and a folder or several items as a ZIP archive.
     pub(super) fn download(&self, s: &Scope, rels: &[String], rev: Option<u64>) -> Res<File> {
         let meta = &s.space.meta;
         let whole = s.link.is_some() && s.folder.is_none() && rels.iter().any(|r| r.is_empty());
@@ -354,16 +354,16 @@ impl Panel {
             real.extend(s.roots.iter().map(|r| r.1.clone()));
         } else {
             for r in rels {
-                real.push(s.real(r).filter(|p| !p.is_empty()).ok_or(Refuse(404, "nie ma takiego pliku".into()))?);
+                real.push(s.real(r).filter(|p| !p.is_empty()).ok_or(Refuse(404, "there is no such file".into()))?);
             }
         }
         if real.iter().any(|p| s.may(&self.sh, p) & may::DOWNLOAD == 0) {
-            return refuse(403, "osoba, która to udostępnia, nie pozwoliła pobierać plików");
+            return refuse(403, "the person who shares this did not allow downloading");
         }
         let mut head = common();
         head.push(header("Content-Type", "application/octet-stream"));
         if let [one] = &real[..] {
-            let Some(c) = meta.content(one, rev)? else { return refuse(404, "nie ma takiego pliku") };
+            let Some(c) = meta.content(one, rev)? else { return refuse(404, "there is no such file") };
             if c.kind == Kind::File {
                 self.hold(std::iter::once(&c))?;
                 head.push(header("Content-Disposition", &attachment(base(one))));
@@ -381,7 +381,7 @@ impl Panel {
             all.extend(meta.tree(&p)?.into_iter().map(|(r, c)| (format!("{name}/{r}{}", if c.kind == Kind::Dir { "/" } else { "" }), c)));
         }
         if all.is_empty() {
-            return refuse(404, "tych plików już tu nie ma");
+            return refuse(404, "these files are no longer here");
         }
         self.hold(all.iter().map(|x| &x.1))?;
         let name = if let [one] = &real[..] { base(one) } else { "Broccolino" };
@@ -395,7 +395,7 @@ impl Panel {
         let mut g = self.picks.lock().unwrap();
         g.retain(|_, p| p.made.elapsed() < PICK_TIME);
         if g.len() > 1000 || paths.is_empty() {
-            return refuse(429, "nie można teraz przygotować pobierania; spróbuj później");
+            return refuse(429, "the download cannot be prepared now; try again later");
         }
         g.insert(id.clone(), Pick { link: s.token(), user: s.user.as_ref().map(|u| u.id), paths, made: Instant::now() });
         Ok(json!({ "pick": id }))
@@ -405,20 +405,20 @@ impl Panel {
         let g = self.picks.lock().unwrap();
         match g.get(id).filter(|p| p.link == s.token() && p.user == s.user.as_ref().map(|u| u.id)) {
             Some(p) => Ok(p.paths.clone()),
-            None => refuse(410, "to pobieranie już wygasło; zaznacz pliki jeszcze raz"),
+            None => refuse(410, "this download has expired; select the files again"),
         }
     }
 
-    /// Sprawdza nazwę, którą ktoś wpisał: musi dać się zapisać także w Windows.
+    /// Checks a name somebody typed: it must be possible to save it in Windows too.
     pub(super) fn new_name(&self, s: &Scope, rel: &str) -> Res<(String, String)> {
         let name = base(rel);
         if name.is_empty() || name.len() > 250 || !valid_path(rel) || !util::windows_name(name) || crate::client::ignored(name) {
-            return refuse(400, "takiej nazwy nie da się użyć");
+            return refuse(400, "this name cannot be used");
         }
         let dir = rel.rsplit_once('/').map_or("", |x| x.0);
         let dir = s.need(&self.sh, dir, may::UPLOAD)?;
         if !dir.is_empty() && !s.space.meta.is_dir(&dir)? {
-            return refuse(404, "nie ma już tego folderu");
+            return refuse(404, "this folder is no longer there");
         }
         Ok((dir, name.into()))
     }
@@ -426,15 +426,15 @@ impl Panel {
     fn commit_one(&self, s: &Scope, op: Op) -> Res<OpResult> {
         match self.sh.commit(&s.space, &Mount::default(), &s.device(), &[op], s.own_room()?)? {
             Resp::Committed { results, .. } => match results[0] {
-                OpResult::Full => refuse(413, "brakuje miejsca na serwerze"),
-                OpResult::Denied => refuse(403, "nie masz do tego uprawnień"),
+                OpResult::Full => refuse(413, "there is not enough space on the server"),
+                OpResult::Denied => refuse(403, "you are not allowed to do that"),
                 r => Ok(r),
             },
-            _ => refuse(409, "nie udało się zapisać; spróbuj ponownie"),
+            _ => refuse(409, "it could not be saved; try again"),
         }
     }
 
-    /// Zapisuje treść żądania: z `base` jako nową wersję pliku, bez niej jako nowy plik.
+    /// Saves the content of a request: with `base` as a new version of a file, without it as a new file.
     pub(super) fn put(&self, rq: &mut Request, s: &Scope, args: &HashMap<String, String>) -> Reply {
         let rel = args.get("path").map_or("", String::as_str);
         let once = args.get("once").map(|id| Panel::once(s, id));
@@ -449,28 +449,28 @@ impl Panel {
             }
             Some(_) => {
                 let p = s.need(&self.sh, rel, may::EDIT)?;
-                let Some(c) = s.space.meta.content(&p, None)?.filter(|c| c.kind == Kind::File) else { return refuse(409, "tego pliku już nie ma") };
+                let Some(c) = s.space.meta.content(&p, None)?.filter(|c| c.kind == Kind::File) else { return refuse(409, "this file is no longer there") };
                 let (dir, name) = p.rsplit_once('/').unwrap_or(("", &p));
                 (dir.to_string(), name.to_string(), c.size)
             }
         };
         let place = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
         let room = s.room(&self.sh, &place(&name))?.map_or(1 << 42, |r| r.saturating_add(old));
-        let full = || Refuse(413, "brakuje miejsca na serwerze".into());
+        let full = || Refuse(413, "there is not enough space on the server".into());
         if rq.body_length().is_some_and(|n| n as u64 > room) {
             return Err(full());
         }
         let expected = rq.body_length();
         let mut c = self.sh.receive_file(&s.space, rq.as_reader(), room)?.ok_or_else(full)?;
-        // Zerwane wysyłanie nie może zapisać połowy pliku.
+        // An interrupted upload must not save half a file.
         if expected.is_some_and(|n| n as u64 != c.size) {
-            return refuse(400, "wysyłanie zostało przerwane");
+            return refuse(400, "the upload was interrupted");
         }
         c.mtime = self.mtime(args.get("time").and_then(|t| t.parse().ok()));
         if let Some(base) = base {
             return match self.commit_one(s, Op { path: place(&name), base, content: Some(c) })? {
                 OpResult::Accepted(rev) => saved(rel, rev, &name),
-                _ => refuse(409, "ten plik zmienił się w międzyczasie"),
+                _ => refuse(409, "this file has changed in the meantime"),
             };
         }
         let v = self.save_new(s, rel, c)?;
@@ -480,7 +480,7 @@ impl Panel {
         Ok(v)
     }
 
-    /// Czas pliku podany przez przeglądarkę, o ile ma sens; inaczej teraz.
+    /// The file time given by the browser, if it makes sense; otherwise now.
     pub(super) fn mtime(&self, t: Option<i64>) -> i64 {
         match t.filter(|t| (0..=accounts::now() + 86400).contains(t)) {
             Some(t) => t * 1_000_000_000,
@@ -488,7 +488,7 @@ impl Panel {
         }
     }
 
-    /// Zapisuje nowy plik; zajęta nazwa dostaje numer.
+    /// Saves a new file; a taken name gets a number.
     pub(super) fn save_new(&self, s: &Scope, rel: &str, c: Content) -> Reply {
         let (dir, name) = self.new_name(s, rel)?;
         let place = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
@@ -497,40 +497,40 @@ impl Panel {
             if s.space.meta.entry(&place(&n))?.is_some() {
                 continue;
             }
-            // Konflikt oznacza tu nazwę różniącą się wielkością liter.
+            // A conflict here means a name that differs in letter case.
             if let OpResult::Accepted(rev) = self.commit_one(s, Op { path: place(&n), base: 0, content: Some(c.clone()) })? {
                 return saved(rel, rev, &n);
             }
         }
-        refuse(409, "jest tu już za dużo plików o tej nazwie")
+        refuse(409, "there are too many files with this name here already")
     }
 
     pub(super) fn mkdir(&self, s: &Scope, rel: &str) -> Reply {
         let (dir, name) = self.new_name(s, rel)?;
         let path = if dir.is_empty() { name } else { format!("{dir}/{name}") };
         if s.space.meta.content(&path, None)?.is_some() {
-            return refuse(409, "jest tu już coś o tej nazwie");
+            return refuse(409, "something with this name is already here");
         }
         let content = Some(Content { kind: Kind::Dir, size: 0, mtime: 0, chunks: vec![] });
         match self.commit_one(s, Op { path, base: 0, content })? {
             OpResult::Accepted(_) => Ok(json!({})),
-            _ => refuse(409, "jest tu już coś o tej nazwie"),
+            _ => refuse(409, "something with this name is already here"),
         }
     }
 
-    /// Zmiany, które przeniosą albo skopiują pliki i foldery w nowe miejsca; wszystkie do tego samego
-    /// folderu. Usunięcie i zapis w jednym commicie sprawiają, że historia idzie za plikiem.
+    /// Changes that move or copy files and folders to new places, all into the same folder. A deletion and a write
+    /// in one commit make the history follow the file.
     pub(super) fn relocate(&self, s: &Scope, items: &[(String, Content, String)], moving: bool, deep: bool) -> Res<Vec<Op>> {
         let meta = &s.space.meta;
         let zones = self.sh.rooms(&s.space, &Mount::default())?;
         let zone = |p: &str| zones.iter().find(|z| within(p, &z.0)).map(|z| z.0.as_str());
         let (mut ops, mut new, mut need) = (Vec::new(), Vec::new(), 0);
         for (from, c, to) in items {
-            // Cudzy folder w całości: to zmiana jego miejsca u mnie, a nie treści.
+            // Somebody else's folder as a whole: it changes its place in my tree, not the content.
             let whole = zones.iter().any(|z| z.0 == *from);
             let right = if moving { may::EDIT } else { may::VIEW | may::DOWNLOAD };
             if !(moving && whole) && s.may(&self.sh, from) & right != right {
-                return refuse(403, "nie masz do tego uprawnień");
+                return refuse(403, "you are not allowed to do that");
             }
             let first = new.len();
             new.push((to.clone(), c.clone()));
@@ -544,60 +544,60 @@ impl Panel {
                 ops.extend(meta.delete_ops(from)?);
             }
         }
-        // Sprawdzamy z góry: gdyby zabrakło miejsca w połowie, część plików zostałaby tylko w koszu.
+        // Checked beforehand: if space ran out halfway, some of the files would remain only in the trash.
         if need > 0 && s.room(&self.sh, &items[0].2)?.is_some_and(|r| r < need) {
-            return refuse(507, "brakuje miejsca na serwerze");
+            return refuse(507, "there is not enough space on the server");
         }
         ops.extend(new.into_iter().map(|(path, c)| Op { path, base: 0, content: Some(c) }));
         Ok(ops)
     }
 
-    /// Miejsce czegoś, co ma zmienić położenie. Udostępnionych przez link pozycji głównych nie ruszamy.
+    /// The place of something that is to be moved. Top-level items shared through a link are not touched.
     fn taken(&self, s: &Scope, rel: &str) -> Res<(String, Content)> {
         let p = s.need(&self.sh, rel, 0)?;
         if p.is_empty() || s.link.as_ref().is_some_and(|l| l.paths.contains(&p)) {
-            return refuse(400, "tego nie można stąd przenieść");
+            return refuse(400, "this cannot be moved from here");
         }
-        let Some(c) = s.space.meta.content(&p, None)? else { return refuse(404, "tego już tu nie ma") };
+        let Some(c) = s.space.meta.content(&p, None)? else { return refuse(404, "this is no longer here") };
         Ok((p, c))
     }
 
     fn apply_moves(&self, s: &Scope, items: &[(String, Content, String)], moving: bool) -> Res<()> {
         let ops = self.relocate(s, items, moving, true)?;
         match self.sh.commit(&s.space, &Mount::default(), &s.device(), &ops, s.own_room()?)? {
-            Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "nie masz do tego uprawnień"),
-            Resp::Committed { results, .. } if results.contains(&OpResult::Full) => refuse(507, "brakuje miejsca na serwerze"),
+            Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "you are not allowed to do that"),
+            Resp::Committed { results, .. } if results.contains(&OpResult::Full) => refuse(507, "there is not enough space on the server"),
             Resp::Committed { results, .. } if !results.contains(&OpResult::Conflict) => Ok(()),
-            _ => refuse(409, "coś się tu właśnie zmieniło; sprawdź zawartość i spróbuj ponownie"),
+            _ => refuse(409, "something has just changed here; check the contents and try again"),
         }
     }
 
-    /// Przenosi albo kopiuje do folderu. Niczego nie zastępuje: zajęta nazwa dostaje dopisek „(2)”.
+    /// Moves or copies into a folder. It replaces nothing: a taken name gets "(2)" added.
     pub(super) fn paste(&self, s: &Scope, rels: &[String], to: &str, moving: bool) -> Reply {
         let dir = s.need(&self.sh, to, may::UPLOAD)?;
         if !dir.is_empty() && !s.space.meta.is_dir(&dir)? {
-            return refuse(404, "nie ma już tego folderu");
+            return refuse(404, "this folder is no longer there");
         }
         let (mut items, mut done, mut used) = (Vec::new(), Vec::new(), HashSet::new());
         for r in rels {
-            // Zaznaczony folder i coś w jego środku to jedno przeniesienie.
+            // A selected folder and something inside it are one move.
             if rels.iter().any(|q| q != r && within(r, q)) {
                 continue;
             }
             let (from, c) = self.taken(s, r)?;
             if within(&dir, &from) {
-                return refuse(400, "folderu nie można umieścić w nim samym");
+                return refuse(400, "a folder cannot be put inside itself");
             }
             let at = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
             if moving && at(base(&from)) == from {
-                continue; // już tu jest
+                continue; // already here
             }
             let name = (1..1000).map(|i| numbered(base(&from), i)).find_map(|n| match s.space.meta.find(&at(&n)) {
                 Ok(None) if used.insert(n.to_lowercase()) => Some(Ok(n)),
                 Ok(_) => None,
                 Err(e) => Some(Err(e)),
             });
-            let Some(name) = name.transpose()? else { return refuse(409, "jest tu już za dużo plików o tej nazwie") };
+            let Some(name) = name.transpose()? else { return refuse(409, "there are too many files with this name here already") };
             done.push(json!([r, if to.is_empty() { name.clone() } else { format!("{to}/{name}") }]));
             items.push((from, c, at(&name)));
         }
@@ -610,13 +610,13 @@ impl Panel {
     pub(super) fn rename(&self, s: &Scope, rel: &str, name: &str) -> Reply {
         let (from, c) = self.taken(s, rel)?;
         if name.is_empty() || name.len() > 250 || name.contains('/') || !valid_path(name) || !util::windows_name(name) || crate::client::ignored(name) {
-            return refuse(400, "takiej nazwy nie da się użyć");
+            return refuse(400, "this name cannot be used");
         }
         let near = |p: &str| p.rsplit_once('/').map_or(name.to_string(), |x| format!("{}/{name}", x.0));
         let to = near(&from);
         if to != from {
             if s.space.meta.find(&to)?.is_some_and(|f| f.0 != from) {
-                return refuse(409, "jest tu już coś o tej nazwie");
+                return refuse(409, "something with this name is already here");
             }
             self.apply_moves(s, &[(from, c, to)], true)?;
         }
@@ -628,11 +628,11 @@ impl Panel {
         for r in rels {
             let p = s.need(&self.sh, r, if s.link.is_some() { may::EDIT } else { 0 })?;
             if p.is_empty() || s.link.as_ref().is_some_and(|l| l.paths.contains(&p)) {
-                return refuse(400, "wskaż plik lub folder do usunięcia");
+                return refuse(400, "choose a file or folder to delete");
             }
             real.push(p);
         }
-        // Zaznaczony folder i coś w jego środku to jedno usunięcie.
+        // A selected folder and something inside it are one deletion.
         real.sort();
         real.dedup();
         let tops: Vec<&String> = real.iter().filter(|p| !real.iter().any(|q| q != *p && within(p, q))).collect();
@@ -641,43 +641,43 @@ impl Panel {
             ops.extend(s.space.meta.delete_ops(p)?);
         }
         match self.sh.commit(&s.space, &Mount::default(), &s.device(), &ops, None)? {
-            Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "nie masz prawa usuwać tych plików"),
+            Resp::Committed { results, .. } if results.contains(&OpResult::Denied) => refuse(403, "you are not allowed to delete these files"),
             Resp::Committed { results, .. } if !results.contains(&OpResult::Conflict) => Ok(json!({ "count": tops.len() })),
-            _ => refuse(409, "coś się tu właśnie zmieniło; sprawdź zawartość i spróbuj ponownie"),
+            _ => refuse(409, "something has just changed here; check the contents and try again"),
         }
     }
 
-    /// Prawdziwe miejsca plików do udostępnienia, sprawdzone razem z prawem do tego.
+    /// The real places of the files to share, checked together with the right to do so.
     fn to_share(&self, s: &Scope, rels: &[String], perms: i64) -> Res<Vec<String>> {
         if perms & (may::VIEW | may::UPLOAD) == 0 {
-            return refuse(400, "zaznacz, na co chcesz pozwolić");
+            return refuse(400, "select what you want to allow");
         }
         if rels.is_empty() || rels.len() > 1000 {
-            return refuse(400, "wskaż od 1 do 1000 pozycji do udostępnienia");
+            return refuse(400, "choose from 1 to 1000 items to share");
         }
         let mut out = Vec::new();
         for r in rels {
             let p = s.need(&self.sh, r, may::SHARE)?;
             if p.is_empty() || s.space.meta.content(&p, None)?.is_none() {
-                return refuse(404, "nie ma już tego, co chcesz udostępnić");
+                return refuse(404, "what you want to share is no longer there");
             }
             if perms & !s.may(&self.sh, &p) != 0 {
-                return refuse(409, "nie możesz dać więcej uprawnień, niż masz");
+                return refuse(409, "you cannot give more rights than you have");
             }
             out.push(p);
         }
         Ok(out)
     }
 
-    /// Udostępnia osobie. Foldery, które wolno pobierać, pojawiają się w jej drzewie i na jej
-    /// komputerach; pozostałe rzeczy ogląda w panelu.
+    /// Shares with a person. Folders that may be downloaded appear in their tree and on their computers; they see
+    /// other things in the panel.
     pub(super) fn share_with(&self, s: &Scope, me: &User, guest: &User, rels: &[String], perms: i64) -> Reply {
         let perms = may::tidy(perms);
         if guest.id == me.id {
-            return refuse(409, "to Twój własny adres");
+            return refuse(409, "this is your own address");
         }
         if guest.id == s.owner.id {
-            return refuse(409, "ta osoba jest właścicielem tych plików");
+            return refuse(409, "this person owns these files");
         }
         let acc = &self.sh.accounts;
         let mut rest = Vec::new();
@@ -685,7 +685,7 @@ impl Panel {
             let full = perms & (may::VIEW | may::DOWNLOAD) == may::VIEW | may::DOWNLOAD;
             if s.link.is_none() && full && s.space.meta.is_dir(&p)? {
                 self.sh.share(me, &p, guest, perms).map_err(|e| Refuse(409, format!("{e:#}")))?;
-                // Ten sam folder mógł być dotąd tylko do oglądania w panelu.
+                // The same folder may so far have been view-only, in the panel.
                 for l in acc.links_of(me.id)?.iter().filter(|l| l.maker == me.id && l.guest == Some(guest.id) && l.paths == [p.clone()]) {
                     acc.remove_link(l.id)?;
                 }
@@ -710,24 +710,24 @@ impl Panel {
             return Ok(None);
         }
         if text.chars().count() > 200 {
-            return refuse(400, "hasło może mieć najwyżej 200 znaków");
+            return refuse(400, "the password can have at most 200 characters");
         }
         let salt = util::random::<16>();
         Ok(Some((salt, accounts::stretch(text, &salt, accounts::ITERATIONS))))
     }
 
-    /// Zakłada link publiczny albo zmienia istniejący (`id`).
+    /// Creates a public link or changes an existing one (`id`).
     pub(super) fn save_public(&self, s: &Scope, me: &User, body: &Value) -> Reply {
-        // Kto ma link, i tak może go przekazać; osobne prawo do tego nic by nie znaczyło.
+        // Whoever has the link can pass it on anyway; a separate right for that would mean nothing.
         let perms = may::tidy(body["perms"].as_i64().unwrap_or(0)) & !may::SHARE;
         let password = body["password"].as_str().map(Self::password).transpose()?;
         let until = body["until"].as_i64();
         let acc = &self.sh.accounts;
         let l = match body["id"].as_i64() {
             Some(id) => {
-                let Some(l) = acc.link(id)?.filter(|l| l.maker == me.id && l.guest.is_none()) else { return refuse(404, "tego linku już nie ma") };
+                let Some(l) = acc.link(id)?.filter(|l| l.maker == me.id && l.guest.is_none()) else { return refuse(404, "this link is no longer there") };
                 if perms & (may::VIEW | may::UPLOAD) == 0 {
-                    return refuse(400, "zaznacz, na co chcesz pozwolić");
+                    return refuse(400, "select what you want to allow");
                 }
                 Link { perms, until, password: password.unwrap_or(l.password), ..l }
             }
@@ -740,15 +740,16 @@ impl Panel {
     }
 
     pub(super) fn unlink(&self, me: &User, id: i64) -> Reply {
-        let Some(l) = self.sh.accounts.link(id)?.filter(|l| [Some(l.owner), Some(l.maker), l.guest].contains(&Some(me.id))) else { return refuse(404, "tego linku już nie ma") };
+        let Some(l) = self.sh.accounts.link(id)?.filter(|l| [Some(l.owner), Some(l.maker), l.guest].contains(&Some(me.id))) else { return refuse(404, "this link is no longer there") };
         self.sh.accounts.remove_link(l.id)?;
         Ok(json!({}))
     }
 
-    /// Bezpośredni adres pliku z linku: `/s/TOKEN/open/nazwa` pokazuje obraz, a `/s/TOKEN/get/nazwa` pobiera.
+    /// The direct address of a file from a link: `/s/TOKEN/open/name` shows an image, and `/s/TOKEN/get/name`
+    /// downloads.
     pub(super) fn direct(&self, rq: &Request, token: &str, get: bool, rel: &str) -> Res<File> {
         let s = self.scope(rq, token)?;
-        // Przy jednym pliku nazwa w adresie jest tylko dla czytelnika, więc jego zmiana nazwy nic nie psuje.
+        // With a single file the name in the address is only for the reader, so renaming it breaks nothing.
         let single = s.folder.is_none() && s.roots.len() == 1;
         let known = s.real(rel).filter(|_| !single).map(|p| s.space.meta.content(&p, None)).transpose()?.flatten().is_some();
         if get {
@@ -756,22 +757,22 @@ impl Panel {
         }
         let rel = if single { s.roots[0].0.clone() } else { rel.into() };
         if image(&rel).is_none() && !s.real(&rel).is_some_and(|p| image(&p).is_some()) {
-            return refuse(404, "to nie jest obraz");
+            return refuse(404, "this is not an image");
         }
         self.view(&s, &rel, None)
     }
 
-    /// Czynności na plikach wspólne dla własnego drzewa i linków. `None`: to nie jest żadna z nich.
+    /// Actions on files shared by the own tree and links. `None`: this is not one of them.
     pub(super) fn file_api(&self, rq: &Request, post: bool, path: &str, token: &str, at: &str, args: &HashMap<String, String>, body: &Value) -> Res<Option<Value>> {
         let known = matches!((post, path), (false, "/api/list" | "/api/search" | "/api/tracks") | (true, "/api/pick" | "/api/upload" | "/api/upload_done" | "/api/upload_cancel" | "/api/track_stop" | "/api/mkdir" | "/api/paste" | "/api/rename" | "/api/delete" | "/api/share" | "/api/link"));
         if !known {
             return Ok(None);
         }
         let s = self.scope(rq, token)?;
-        let me = || s.user.clone().ok_or(Refuse(401, "zaloguj się".into()));
+        let me = || s.user.clone().ok_or(Refuse(401, "sign in".into()));
         Ok(Some(match path {
             "/api/list" => self.list(&s, at)?,
-            "/api/search" if s.link.is_some() => return refuse(400, "tu nie da się szukać"),
+            "/api/search" if s.link.is_some() => return refuse(400, "searching is not possible here"),
             "/api/search" => self.search(&s, args.get("q").map_or("", String::as_str), args.contains_key("inside"))?,
             "/api/pick" => self.pick(&s, paths(body))?,
             "/api/upload" => self.upload_start(&s, at, body)?,
@@ -790,7 +791,7 @@ impl Panel {
                     Some(id) => self.sh.accounts.get(id)?,
                     None => self.sh.accounts.by_email(body["email"].as_str().unwrap_or(""))?,
                 };
-                let Some(guest) = guest else { return refuse(404, "na tym serwerze nie ma takiej osoby") };
+                let Some(guest) = guest else { return refuse(404, "there is no such person on this server") };
                 self.share_with(&s, &me, &guest, &paths(body), body["perms"].as_i64().unwrap_or(0))?
             }
         }))
@@ -804,7 +805,7 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(numbered("a.tar.gz", 2), "a.tar (2).gz");
-        assert_eq!((numbered(".ukryty", 3), numbered("x.y", 1)), (".ukryty (3)".into(), "x.y".into()));
+        assert_eq!((numbered(".hidden", 3), numbered("x.y", 1)), (".hidden (3)".into(), "x.y".into()));
         let v = unique(&["a/x.png".into(), "b/X.png".into()]);
         assert_eq!((v[0].0.as_str(), v[1].0.as_str()), ("x.png", "X (2).png"));
         assert!(image("a.PNG").is_some() && image("a.svg").is_none() && image("a.html").is_none());

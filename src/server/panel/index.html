@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="pl">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,6 +7,7 @@
 <title>Broccolino</title>
 <link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/app.css">
+<script src="/lang.js"></script>
 <script src="/theme.js"></script>
 </head>
 <body>
@@ -31,11 +32,11 @@
 </svg>
 <header id="top" hidden>
   <a class="brand" href="#/"><span id="mark" aria-hidden="true"></span>broccolino</a>
-  <button id="me" type="button" aria-haspopup="menu" aria-label="Konto"></button>
+  <button id="me" type="button" aria-haspopup="menu"></button>
 </header>
 <main id="main" tabindex="-1"></main>
-<div id="picked" role="toolbar" aria-label="Zaznaczone" hidden></div>
-<section id="transfers" aria-label="Wysyłanie i pobieranie" hidden></section>
+<div id="picked" role="toolbar" hidden></div>
+<section id="transfers" hidden></section>
 <div id="menu" popover role="menu"></div>
 <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
 <div id="ghost" aria-hidden="true"></div>
@@ -63,7 +64,7 @@
               <i class="c5">&#x27;---.   __   .---&#x27;</i>
                  <i class="c5">_|  |  |  |_</i>
                 <i class="c5">(____|  |____)</i></pre></template>
-<noscript>Panel wymaga włączonej obsługi JavaScript.</noscript>
+<noscript>The panel needs JavaScript.</noscript>
 <script src="/broccoli.js"></script>
 <script src="/app.js"></script>
 <script src="/share.js"></script>

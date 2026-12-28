@@ -1,7 +1,7 @@
-//! Dysk wirtualny na mechanizmie Cloud Files wbudowanym w Windows (tym samym, co w OneDrive).
-//! Każdy plik z serwera jest na dysku od razu: nazwa, rozmiar i data są prawdziwe, a treść
-//! system pobiera przez nas przy otwarciu. O tym, co ma zostać lokalnie, decyduje użytkownik
-//! w menu Eksploratora („Zawsze zachowuj na tym urządzeniu”, „Zwolnij miejsce”).
+//! A virtual drive on the Cloud Files mechanism built into Windows (the same one OneDrive uses). Every file from
+//! the server is on the disk right away: the name, size and date are real, and the system fetches the content
+//! through us when the file is opened. The user decides what stays on this computer in the Explorer menu ("Always
+//! keep on this device", "Free up space").
 use super::transfer::Net;
 use super::*;
 use std::collections::HashSet;
@@ -16,11 +16,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::CloudFilters::*;
 use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
 
 const PAGE: u64 = 4096;
-/// Tyle treści pobieramy naraz; kolejna porcja leci, gdy poprzednia trafia na dysk.
+/// This much content is fetched at once; the next batch flies while the previous one goes to the disk.
 const WINDOW: u64 = 16 << 20;
-/// Pliki pobierane jednocześnie na życzenie „zawsze na tym urządzeniu”.
+/// Files downloaded at the same time because of "always keep on this device".
 const FILLERS: usize = 4;
 const MAX_IDENTITY: usize = CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH as usize;
 const PROVIDER: &str = "Broccolino";
@@ -34,17 +35,17 @@ fn ok(hr: i32) -> std::io::Result<()> {
     if hr >= 0 {
         return Ok(());
     }
-    // Zwykłe błędy Windows są opakowane w HRESULT; odpakowane mają czytelny opis.
+    // Ordinary Windows errors are wrapped in an HRESULT; unwrapped they have a readable description.
     let code = if (hr as u32) >> 16 == 0x8007 { hr & 0xffff } else { hr };
     Err(std::io::Error::from_raw_os_error(code))
 }
 
-/// Treść nie leży (w całości) na tym dysku.
+/// The content is not (entirely) on this disk.
 pub fn is_online_only(m: &Metadata) -> bool {
     m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
 }
 
-/// Życzenie użytkownika: `Some(true)` zawsze lokalnie, `Some(false)` zwolnij miejsce.
+/// The user's wish: `Some(true)` always on this computer, `Some(false)` free up space.
 fn pin(m: &Metadata) -> Option<bool> {
     match m.file_attributes() {
         a if a & FILE_ATTRIBUTE_PINNED != 0 => Some(true),
@@ -53,13 +54,14 @@ fn pin(m: &Metadata) -> Option<bool> {
     }
 }
 
-/// Czy trzeba pobrać (`true`) albo zwolnić (`false`) treść pliku? `keep`: domyślnie trzymamy wszystko.
+/// Does the content of the file have to be fetched (`true`) or released (`false`)? `keep`: we keep everything by
+/// default.
 pub fn wish(m: &Metadata, keep: bool) -> Option<bool> {
     pin(m).or(keep.then_some(true)).filter(|&want| m.len() > 0 && want == is_online_only(m))
 }
 
-/// Opis treści zapisany w samym pliku. Lista bloków dużego pliku się tam nie mieści, więc
-/// zastępuje ją skrót, a lista trafia do bazy.
+/// A description of the content stored in the file itself. The chunk list of a large file does not fit there, so
+/// its hash takes its place and the list goes to the database.
 fn identity(chunks: &[ChunkRef]) -> (Vec<u8>, bool) {
     let mut v = vec![1];
     v.extend(postcard::to_stdvec(chunks).unwrap());
@@ -84,7 +86,7 @@ struct Info {
     in_sync: bool,
 }
 
-/// `None`, gdy to zwykły plik, o którym Windows nie wie nic więcej.
+/// `None` when it is an ordinary file Windows knows nothing more about.
 fn info(f: &File) -> Option<Info> {
     let mut b = vec![0u64; (size_of::<CF_PLACEHOLDER_STANDARD_INFO>() + MAX_IDENTITY) / 8 + 1];
     let mut n = 0;
@@ -97,7 +99,7 @@ fn info(f: &File) -> Option<Info> {
 }
 
 struct Inner {
-    /// Trzymaj na dysku wszystko, czego użytkownik wyraźnie nie zwolnił.
+    /// Keep on the disk everything the user has not explicitly released.
     keep: AtomicBool,
     cfg: Config,
     db: Mutex<rusqlite::Connection>,
@@ -120,7 +122,7 @@ pub struct Cloud {
     inner: Arc<Inner>,
 }
 
-/// Jedno żądanie systemu o treść pliku.
+/// One request from the system for the content of a file.
 struct Transfer {
     key: CF_CONNECTION_KEY,
     transfer: i64,
@@ -150,16 +152,16 @@ impl Transfer {
 }
 
 impl Inner {
-    /// Bloki pliku na podstawie opisu, który w nim zapisaliśmy.
+    /// The chunks of a file from the description we stored in it.
     fn chunks(&self, identity: &[u8]) -> Result<Vec<ChunkRef>> {
         match identity.split_first() {
             Some((1, b)) => Ok(postcard::from_bytes(b)?),
             Some((2, id)) => {
                 let db = self.db.lock().unwrap();
-                let b: Vec<u8> = db.query_row("SELECT chunks FROM contents WHERE id=?", [id], |r| r.get(0)).context("nieznana treść pliku")?;
+                let b: Vec<u8> = db.query_row("SELECT chunks FROM contents WHERE id=?", [id], |r| r.get(0)).context("unknown file content")?;
                 Ok(postcard::from_bytes(&b)?)
             }
-            _ => bail!("nieznany opis pliku"),
+            _ => bail!("unknown file description"),
         }
     }
 
@@ -172,12 +174,12 @@ impl Inner {
         Ok(id)
     }
 
-    /// Dostarcza systemowi fragment pliku. Bloki przychodzą w dowolnej kolejności, a system
-    /// przyjmuje je wyrównane do 4 KB, więc składamy je w porcjach i oddajemy po kolei.
+    /// Delivers a part of a file to the system. Chunks arrive in any order while the system takes them aligned to 4
+    /// KB, so we assemble them in batches and hand them over in sequence.
     fn deliver(&self, t: &Transfer, identity: &[u8], from: u64, to: u64, size: u64) -> Result<()> {
         let chunks = self.chunks(identity)?;
         if chunks.iter().map(|c| c.len as u64).sum::<u64>() != size {
-            bail!("opis pliku nie pasuje do jego rozmiaru");
+            bail!("the file description does not match its size");
         }
         let (from, to) = (from / PAGE * PAGE, to.div_ceil(PAGE).saturating_mul(PAGE).min(size));
         let mut net = self.nets.lock().unwrap().pop().unwrap_or_else(|| Net::new(self.cfg.clone()));
@@ -187,7 +189,7 @@ impl Inner {
             let writer = s.spawn(move || -> Result<()> {
                 for (at, b) in rx {
                     t.send(STATUS_SUCCESS, b.as_ptr(), at, b.len() as u64)?;
-                    // Pasek postępu w Eksploratorze; bez znaczenia, jeśli się nie uda.
+                    // The progress bar in Explorer; it does not matter if this fails.
                     unsafe { CfReportProviderProgress(t.key, t.transfer, size as i64, (at + b.len() as u64) as i64) };
                     t.done.store((at + b.len() as u64) as i64, Relaxed);
                 }
@@ -222,7 +224,7 @@ impl Inner {
                 net.download(&want, |h, raw| {
                     let mut b = buf.lock().unwrap();
                     for &p in &places[&h] {
-                        b.get_mut(p..p + raw.len()).context("blok innej długości")?.copy_from_slice(raw);
+                        b.get_mut(p..p + raw.len()).context("a chunk of a different length")?.copy_from_slice(raw);
                     }
                     Ok(())
                 })?;
@@ -232,7 +234,7 @@ impl Inner {
                 let ready = if end >= to { to - at } else { rest.len() as u64 / PAGE * PAGE };
                 let tail = rest.split_off(ready as usize);
                 if ready > 0 && tx.send((at, std::mem::replace(&mut rest, tail))).is_err() {
-                    break; // błąd zapisu zwróci wątek piszący
+                    break; // the writing thread will report the write error
                 }
                 at += ready;
             }
@@ -257,7 +259,7 @@ impl Inner {
             let r = hydrate(&p);
             let mut g = self.fill.lock().unwrap();
             g.active.remove(&p);
-            // Plik mógł w międzyczasie zniknąć albo stracić przypięcie; wtedy nie ma czego powtarzać.
+            // The file may have disappeared or lost its pin in the meantime; then there is nothing to retry.
             if r.is_err() && std::fs::symlink_metadata(&p).is_ok_and(|m| wish(&m, self.keep.load(Relaxed)) == Some(true)) {
                 g.failed.push(p);
             }
@@ -282,23 +284,23 @@ unsafe extern "system" fn on_fetch(info: *const CF_CALLBACK_INFO, params: *const
     let t = Transfer { key: i.ConnectionKey, transfer: i.TransferKey, request: i.RequestKey, done: AtomicI64::new(from as i64) };
     std::thread::spawn(move || {
         let Err(e) = inner.deliver(&t, &id, from, to, size) else { return };
-        // Nikt już nie czeka: plik zamknięto albo jest już w całości na dysku. Zgłoszenie awarii
-        // mogłoby wtedy trafić do kogoś, kto właśnie otworzył go na nowo.
+        // Nobody is waiting any more: the file was closed or is entirely on the disk. Reporting a failure could
+        // then hit somebody who has just opened it again.
         let over = [ERROR_CLOUD_FILE_REQUEST_CANCELED, ERROR_NOT_A_CLOUD_FILE].map(|x| Some(x as i32));
         if !e.downcast_ref::<std::io::Error>().is_some_and(|e| over.contains(&e.raw_os_error())) {
-            // Program, który czeka na plik, ma dostać błąd od razu, a nie po minucie ciszy.
+            // A program waiting for a file should get an error right away, not after a minute of silence.
             let at = t.done.load(Relaxed) as u64 / PAGE * PAGE;
             let _ = t.send(STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, null(), at, to.min(size).saturating_sub(at).max(1));
         }
     });
 }
 
-/// Czy plik, którego treści nie ma w całości na dysku, został tu zmieniony.
+/// Whether a file whose content is not entirely on the disk was changed here.
 pub fn changed(p: &Path) -> bool {
     open(p, FILE_READ_ATTRIBUTES).is_ok_and(|f| info(&f).is_some_and(|i| i.modified > 0))
 }
 
-/// Nazwa, pod którą Eksplorator zna ten folder: program, użytkownik Windows i miejsce.
+/// The name under which Explorer knows this folder: the program, the Windows user and the place.
 fn explorer_id(root: &Path) -> Result<windows::core::HSTRING> {
     use windows_sys::Win32::Security::{Authorization::ConvertSidToStringSidW, *};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -325,7 +327,7 @@ fn chunk_id(b: &[u8]) -> String {
     util::to_hex(&crate::chunk::hash(b)[..8])
 }
 
-/// Pozycja po lewej stronie Eksploratora, kolumna stanu i polecenia w menu plików.
+/// The entry on the left side of Explorer, the status column and the commands in the file menu.
 fn register_in_explorer(root: &Path) -> Result<()> {
     use windows::core::HSTRING;
     use windows::Security::Cryptography::CryptographicBuffer;
@@ -349,10 +351,10 @@ fn register_in_explorer(root: &Path) -> Result<()> {
     Ok(StorageProviderSyncRootManager::Register(&i)?)
 }
 
-/// Zgłasza folder systemowi jako dysk wirtualny.
+/// Registers the folder with the system as a virtual drive.
 pub fn register(root: &Path, explorer: bool) -> Result<()> {
     if explorer {
-        return register_in_explorer(root).context("Windows nie przyjął folderu jako dysku wirtualnego");
+        return register_in_explorer(root).context("Windows did not accept the folder as a virtual drive");
     }
     let (path, name, version) = (wide(root), wide(Path::new(PROVIDER)), wide(Path::new(crate::VERSION)));
     let id = blake3::hash(root.as_os_str().as_encoded_bytes());
@@ -371,18 +373,24 @@ pub fn register(root: &Path, explorer: bool) -> Result<()> {
         };
         let flags = CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT;
         let first = CfRegisterSyncRoot(path.as_ptr(), &r, &p, flags & !CF_REGISTER_FLAG_UPDATE);
-        ok(first).or_else(|_| ok(CfRegisterSyncRoot(path.as_ptr(), &r, &p, flags))).context("Windows nie przyjął folderu jako dysku wirtualnego")
+        ok(first).or_else(|_| ok(CfRegisterSyncRoot(path.as_ptr(), &r, &p, flags))).context("Windows did not accept the folder as a virtual drive")
     }
 }
 
 pub fn unregister(root: &Path) -> Result<()> {
     use windows::Storage::Provider::StorageProviderSyncRootManager as Explorer;
     let id = explorer_id(root)?;
-    // Pytanie, czy wpis istnieje, bywa zawodne, więc od razu próbujemy go usunąć.
+    // Asking whether the entry exists is unreliable, so we just try to remove it.
     let entry = Explorer::Unregister(&id);
     let folder = ok(unsafe { CfUnregisterSyncRoot(wide(root).as_ptr()) });
     if entry.is_err() {
         folder?;
+    }
+    // Windows forgets about its copy of the entry for 32-bit programs, where a dead folder would stay.
+    const COPIES: &str = "Software\\Classes\\WOW6432Node\\CLSID";
+    let own = |n: &String| registry::text(HKEY_CURRENT_USER, &format!("{COPIES}\\{n}\\Instance\\InitPropertyBag"), "TargetFolderPath").is_some_and(|p| Path::new(&p) == root);
+    for n in registry::names(HKEY_CURRENT_USER, COPIES).iter().filter(|n| own(n)) {
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, registry::wide(&format!("{COPIES}\\{n}")).as_ptr()) };
     }
     Ok(())
 }
@@ -393,7 +401,7 @@ impl Cloud {
         extern "system" {
             fn RtlSetProcessPlaceholderCompatibilityMode(mode: i8) -> i8;
         }
-        // Bez tego Windows ukrywa przed nami, które pliki są tylko na serwerze.
+        // Without this Windows hides from us which files are only on the server.
         unsafe { RtlSetProcessPlaceholderCompatibilityMode(2) };
         let db = rusqlite::Connection::open(state_path(root))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS contents(id BLOB PRIMARY KEY, chunks BLOB NOT NULL) WITHOUT ROWID;")?;
@@ -410,10 +418,10 @@ impl Cloud {
             CF_CALLBACK_REGISTRATION { Type: CF_CALLBACK_TYPE_NONE, Callback: None },
         ];
         let mut key = 0;
-        // Nasze własne czytanie pliku, którego tu nie ma, ma się nie udać, zamiast po cichu go pobrać.
+        // Our own reading of a file that is not here must fail instead of silently downloading it.
         let flags = CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION;
         let r = unsafe { CfConnectSyncRoot(wide(root).as_ptr(), table.as_ptr(), Arc::as_ptr(&inner).cast::<c_void>(), flags, &mut key) };
-        ok(r).context("nie można uruchomić dysku wirtualnego")?;
+        ok(r).context("the virtual drive could not be started")?;
         for _ in 0..FILLERS {
             let i = inner.clone();
             std::thread::spawn(move || i.fill_loop());
@@ -421,15 +429,15 @@ impl Cloud {
         Ok(Cloud { root: root.into(), key, inner })
     }
 
-    /// Bloki pliku, którego treści nie ma na dysku. `None`: ktoś zmienił go, zanim się pobrał.
+    /// The chunks of a file whose content is not on the disk. `None`: somebody changed it before it was downloaded.
     pub fn known_chunks(&self, p: &Path, size: u64) -> Option<Vec<ChunkRef>> {
         let i = info(&open(p, FILE_READ_ATTRIBUTES).ok()?)?;
         let c = self.inner.chunks(&i.identity).ok()?;
         (i.modified == 0 && c.iter().map(|c| c.len as u64).sum::<u64>() == size).then_some(c)
     }
 
-    /// Czy nowa wersja tego pliku ma od razu trafić na dysk z treścią? Tak, gdy poprzednia tu
-    /// jest albo użytkownik chce mieć ten plik lub jego folder zawsze pod ręką.
+    /// Should a new version of this file go to the disk with its content right away? Yes, when the previous one is
+    /// here or the user wants to always have this file or its folder at hand.
     pub fn wants_content(&self, path: &str) -> (bool, Option<bool>) {
         let at = |p: &str| lstat(&join(&self.root, p)).ok().flatten();
         let old = at(path).filter(|m| m.is_file());
@@ -441,14 +449,14 @@ impl Cloud {
         let keep = self.inner.keep.load(Relaxed);
         match above {
             Some(true) => (true, Some(true)),
-            // Bez tego oznaczenia skanowanie uznałoby, że plik trzeba pobrać jak całą resztę.
+            // Without this mark the scan would decide that the file has to be downloaded like all the rest.
             Some(false) if keep => (false, Some(false)),
             None if keep => (true, None),
             _ => (old.is_some_and(|m| m.len() > 0 && !is_online_only(&m)), None),
         }
     }
 
-    /// Tworzy w folderze pliki bez treści.
+    /// Creates files without content in a folder.
     pub fn create(&self, dir: &Path, items: &[(String, &Content)]) -> Result<()> {
         let names: Vec<Vec<u16>> = items.iter().map(|i| wide(Path::new(&i.0))).collect();
         let ids: Vec<Vec<u8>> = items.iter().map(|i| self.inner.identity(&i.1.chunks)).collect::<Result<_>>()?;
@@ -468,19 +476,19 @@ impl Cloud {
                 p
             })
             .collect();
-        // Gdy w jednym wywołaniu po dłuższym opisie następuje krótszy, Windows uszkadza ten drugi
-        // plik (błąd 363), więc w każdym wywołaniu wszystkie opisy mają równą długość.
+        // When a shorter description follows a longer one in a single call, Windows damages the second file (error
+        // 363), so all descriptions within one call have the same length.
         v.sort_by_key(|p| p.FileIdentityLength);
         for part in v.chunk_by_mut(|a, b| a.FileIdentityLength == b.FileIdentityLength).flat_map(|g| g.chunks_mut(1000)) {
             let mut done = 0;
             let r = unsafe { CfCreatePlaceholders(wide(dir).as_ptr(), part.as_mut_ptr(), part.len() as u32, CF_CREATE_FLAG_NONE, &mut done) };
-            ok(r).and_then(|_| part.iter().try_for_each(|p| ok(p.Result))).context("nie można utworzyć pliku na dysku wirtualnym")?;
+            ok(r).and_then(|_| part.iter().try_for_each(|p| ok(p.Result))).context("the file could not be created on the virtual drive")?;
         }
         Ok(())
     }
 
-    /// Zapamiętuje w pliku, jaka treść z serwera mu odpowiada, i oznacza go jako zsynchronizowany.
-    /// Tylko taki plik wolno później opróżnić, więc zmiana w trakcie musi to unieważnić.
+    /// Records in the file which content from the server it corresponds to and marks it as synchronized. Only such
+    /// a file may be emptied later, so a change in the meantime has to invalidate it.
     pub fn mark(&self, p: &Path, chunks: &[ChunkRef], size: u64, mtime: Option<i64>) -> Result<()> {
         let f = open(p, WRITE_DAC | FILE_READ_ATTRIBUTES)?;
         let id = self.inner.identity(chunks)?;
@@ -497,7 +505,7 @@ impl Cloud {
             })?;
             let m = f.metadata()?;
             if m.len() != size || mtime.is_some_and(|t| t != util::mtime_ns(&m)) {
-                bail!("plik zmienił się w trakcie");
+                bail!("the file changed in the meantime");
             }
             Ok(ok(CfSetInSyncState(h, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, &mut usn))?)
         }
@@ -521,15 +529,17 @@ impl Cloud {
         Ok(ok(unsafe { CfSetPinState(f.as_raw_handle(), state, CF_SET_PIN_FLAG_NONE, null_mut()) })?)
     }
 
-    /// Usuwa treść z dysku. System odmówi, jeśli plik ma niewysłane zmiany albo jest używany.
+    /// Removes the content from the disk. The system refuses if the file has changes that were not uploaded or is
+    /// in use.
     pub fn free(&self, p: &Path) -> Result<()> {
         unsafe {
             let mut h = null_mut();
             ok(CfOpenFileWithOplock(wide(p).as_ptr(), CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS, &mut h))?;
             let f = CfGetWin32HandleFromProtectedHandle(h);
             let mut r = ok(CfDehydratePlaceholder(f, 0, -1, CF_DEHYDRATE_FLAG_NONE, null_mut()));
-            // Życzenie spełnione, więc zdejmujemy je, póki nikt inny nie ma dostępu do pliku. Inaczej
-            // otwarty później znikałby z dysku zaraz po pobraniu. Gdy trzymamy wszystko, zostaje jako wyjątek.
+            // The wish is fulfilled, so we take it off while nobody else has access to the file. Otherwise a file
+            // opened later would vanish from the disk right after being downloaded. When we keep everything, it
+            // stays as an exception.
             if r.is_ok() && !self.inner.keep.load(Relaxed) {
                 r = ok(CfSetPinState(f, CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAG_NONE, null_mut()));
             }
@@ -538,7 +548,7 @@ impl Cloud {
         }
     }
 
-    /// Pobiera treść w tle.
+    /// Downloads content in the background.
     pub fn fill(&self, p: PathBuf) {
         let mut f = self.inner.fill.lock().unwrap();
         if !f.active.contains(&p) && f.queue.insert(p) {
@@ -546,12 +556,12 @@ impl Cloud {
         }
     }
 
-    /// Pliki, których nie udało się pobrać; oddaje je i zapomina.
+    /// Files that could not be downloaded; returns them and forgets them.
     pub fn take_failed(&self) -> Vec<PathBuf> {
         std::mem::take(&mut self.inner.fill.lock().unwrap().failed)
     }
 
-    /// Czy domyślnie trzymać na dysku wszystko?
+    /// Whether to keep everything on the disk by default.
     pub fn keep_all(&self, on: bool) {
         self.inner.keep.store(on, Relaxed);
     }
@@ -564,7 +574,7 @@ impl Cloud {
         }))
     }
 
-    /// Ile plików czeka na pobranie albo właśnie się pobiera.
+    /// How many files are waiting to be downloaded or being downloaded now.
     pub fn filling(&self) -> usize {
         let f = self.inner.fill.lock().unwrap();
         f.queue.len() + f.active.len()

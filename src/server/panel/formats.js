@@ -1,16 +1,16 @@
 "use strict";
-// Rozpoznawanie zawartości plików: kodowanie tekstu, podgląd bajtów oraz to, co jest w środku archiwów i dokumentów.
+// Recognizing the content of files: text encoding, viewing bytes, and what is inside archives and documents.
 
-// ---- kodowanie ----
+// ---- encoding ----
 
-/** Przeglądarka nie zna kodowania z czasów DOS-u, a polskie pliki .bat i .txt bywają w nim do dziś. */
+/** The browser does not know the encoding from the DOS era, and Polish .bat and .txt files sometimes still use it. */
 const DOS = "ÇüéâäůćçłëŐőîŹÄĆÉĹĺôöĽľŚśÖÜŤťŁ×čáíóúĄąŽžĘę¬źČş«»░▒▓│┤ÁÂĚŞ╣║╗╝Żż┐└┴┬├─┼Ăă╚╔╩╦╠═╬¤đĐĎËďŇÍÎě┘┌█▄ŢŮ▀ÓßÔŃńňŠšŔÚŕŰýÝţ´­˝˛ˇ˘§÷¸°¨˙űŘř■ ";
-const CHARSETS = [["utf-8", "UTF-8"], ["utf-8-bom", "UTF-8 ze znacznikiem BOM"], ["utf-16le", "UTF-16 LE"], ["utf-16be", "UTF-16 BE"], ["windows-1250", "Windows-1250 (polskie Windows)"], ["iso-8859-2", "ISO-8859-2"], ["cp852", "CP852 (DOS)"], ["windows-1252", "Windows-1252 (zachodnie)"], ["windows-1251", "Windows-1251 (cyrylica)"], ["koi8-r", "KOI8-R (cyrylica)"], ["shift_jis", "Shift JIS (japońskie)"], ["gb18030", "GB18030 (chińskie)"]];
-/** W tych można tylko czytać: przeglądarka nie potrafi w nich zapisać. */
+const CHARSETS = [["utf-8", "UTF-8"], ["utf-8-bom", T("UTF-8 with BOM")], ["utf-16le", "UTF-16 LE"], ["utf-16be", "UTF-16 BE"], ["windows-1250", T("Windows-1250 (Central European)")], ["iso-8859-2", "ISO-8859-2"], ["cp852", "CP852 (DOS)"], ["windows-1252", T("Windows-1252 (Western)")], ["windows-1251", T("Windows-1251 (Cyrillic)")], ["koi8-r", T("KOI8-R (Cyrillic)")], ["shift_jis", T("Shift JIS (Japanese)")], ["gb18030", T("GB18030 (Chinese)")]];
+/** These can only be read: the browser cannot write them. */
 const READ_ONLY = ["shift_jis", "gb18030"];
 
 const starts = (b, ...v) => v.every((x, i) => b[i] === x);
-/** Znaki pojedynczych bajtów 128–255. */
+/** The characters of the single bytes 128–255. */
 const upper = cs => cs === "cp852" ? DOS : new TextDecoder(cs).decode(Uint8Array.from({ length: 128 }, (_, i) => i + 128));
 
 function decodeAs(b, cs) {
@@ -22,7 +22,7 @@ function decodeAs(b, cs) {
   return new TextDecoder(cs === "utf-8-bom" ? "utf-8" : cs).decode(b);
 }
 
-/** Zwraca bajty albo zgłasza znak, którego w tym kodowaniu nie ma. */
+/** Returns the bytes, or reports a character that does not exist in this encoding. */
 function encodeAs(text, cs) {
   if (cs === "utf-8") return new TextEncoder().encode(text);
   if (cs === "utf-8-bom") return new TextEncoder().encode("\ufeff" + text);
@@ -35,14 +35,14 @@ function encodeAs(text, cs) {
   const map = new Map([...upper(cs)].map((c, i) => [c, i + 128])), out = new Uint8Array(text.length);
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i), n = c < 128 ? c : map.get(text[i]);
-    if (n === undefined) throw Object.assign(new Error("Znaku „" + String.fromCodePoint(text.codePointAt(i)) + "” z wiersza " + text.slice(0, i).split("\n").length + " nie da się zapisać w kodowaniu " + charsetName(cs) + "."), { charset: true });
+    if (n === undefined) throw Object.assign(new Error(T("The character “{}” in line {} cannot be saved in the {} encoding.", String.fromCodePoint(text.codePointAt(i)), text.slice(0, i).split("\n").length, charsetName(cs))), { charset: true });
     out[i] = n;
   }
   return out;
 }
 const charsetName = cs => CHARSETS.find(c => c[0] === cs)[1].split(" (")[0];
 
-/** Zgaduje kodowanie. `null` oznacza, że to nie jest tekst. */
+/** Guesses the encoding. `null` means that this is not text. */
 function guessCharset(b, partial) {
   if (starts(b, 0xef, 0xbb, 0xbf)) return "utf-8-bom";
   if (starts(b, 0xff, 0xfe)) return "utf-16le";
@@ -55,7 +55,7 @@ function guessCharset(b, partial) {
     else if (s[i] > 127) high++;
   }
   if (odd + even) {
-    // Tekst łaciński w UTF-16 bez znacznika ma zera prawie wyłącznie w jednej połowie bajtów.
+    // Latin text in UTF-16 without a mark has zeros almost only in one half of the bytes.
     const half = s.length / 2;
     if (s.length > 3 && odd > half * 0.7 && even < half * 0.05) return "utf-16le";
     if (s.length > 3 && even > half * 0.7 && odd < half * 0.05) return "utf-16be";
@@ -64,7 +64,7 @@ function guessCharset(b, partial) {
   if (strange > s.length * 0.05) return null;
   if (!high) { if (b.length === s.length) return "utf-8"; }
   try { new TextDecoder("utf-8", { fatal: true }).decode(b, { stream: !!partial }); return "utf-8"; } catch { /* starsze kodowanie */ }
-  if (high > s.length * 0.5 && s.length > 200) return null; // skompresowane albo zaszyfrowane
+  if (high > s.length * 0.5 && s.length > 200) return null; // compressed or encrypted
   const score = cs => {
     let n = 0;
     for (const c of decodeAs(s, cs)) if (c > "\x7f") n += "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ".includes(c) ? 3 : /[\p{L}„”–—…°§€«»’]/u.test(c) ? 0 : -2;
@@ -73,26 +73,26 @@ function guessCharset(b, partial) {
   return ["windows-1250", "iso-8859-2", "cp852"].map(c => [score(c), c]).reduce((a, x) => x[0] > a[0] ? x : a)[1];
 }
 
-// ---- czytanie po kawałku ----
+// ---- reading piece by piece ----
 
-/** Plik na serwerze, z którego można wziąć dowolny kawałek. */
+/** A file on the server of which any piece can be taken. */
 class Remote {
   constructor(path) { this.path = path; }
   async read(from, len) {
     let r;
-    try { r = await fetch(viewUrl(this.path) + "&from=" + from + "&len=" + len); } catch { throw new ApiError(0, "Serwer nie odpowiada. Sprawdź połączenie i spróbuj ponownie."); }
+    try { r = await fetch(viewUrl(this.path) + "&from=" + from + "&len=" + len); } catch { throw new ApiError(0, T("The server is not responding. Check your connection and try again.")); }
     if (r.status === 401) signedOut();
-    if (!r.ok) throw new ApiError(r.status, (await r.json().catch(() => ({}))).error || "Błąd serwera " + r.status);
+    if (!r.ok) throw new ApiError(r.status, (await r.json().catch(() => ({}))).error || T("Server error {}", r.status));
     this.size = Number(r.headers.get("X-Size"));
     this.rev = Number(r.headers.get("X-Rev"));
     return new Uint8Array(await r.arrayBuffer());
   }
-  /** Większy kawałek w kilku żądaniach. */
+  /** A larger piece in several requests. */
   async all(from, len) {
     const out = new Uint8Array(len);
     for (let n = 0; n < len;) {
       const b = await this.read(from + n, len - n);
-      if (!b.length) throw new Error("Plik zmienił się w trakcie czytania. Otwórz go jeszcze raz.");
+      if (!b.length) throw new Error(T("The file changed while it was being read. Open it again."));
       out.set(b, n);
       n += b.length;
     }
@@ -100,7 +100,7 @@ class Remote {
   }
 }
 
-/** Rozpakowuje dane, ale nie więcej niż `max` bajtów: mały plik może kryć ogromną zawartość. */
+/** Unpacks data, but no more than `max` bytes: a small file may hide enormous content. */
 async function inflate(bytes, how, max) {
   const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(how)).getReader(), parts = [];
   let n = 0;
@@ -109,7 +109,7 @@ async function inflate(bytes, how, max) {
     if (done) break;
     parts.push(value);
     n += value.length;
-    if (n > max) { reader.cancel(); throw new Error("Po rozpakowaniu ten plik jest za duży, żeby go tu pokazać."); }
+    if (n > max) { reader.cancel(); throw new Error(T("Unpacked, this file is too large to show here.")); }
   }
   const out = new Uint8Array(n);
   n = 0;
@@ -117,14 +117,14 @@ async function inflate(bytes, how, max) {
   return out;
 }
 
-/** Spis plików z archiwum ZIP. Czyta tylko jego koniec, więc rozmiar archiwum nie ma znaczenia. */
+/** The list of files in a ZIP archive. It reads only the end, so the size of the archive does not matter. */
 async function zipList(file) {
   const tail = await file.all(Math.max(0, file.size - 66000), Math.min(file.size, 66000)), d = new DataView(tail.buffer);
   let e = tail.length - 22;
   while (e >= 0 && d.getUint32(e, true) !== 0x06054b50) e--;
-  if (e < 0) throw new Error("To archiwum jest uszkodzone albo niepełne.");
+  if (e < 0) throw new Error(T("This archive is damaged or incomplete."));
   const len = d.getUint32(e + 12, true), at = d.getUint32(e + 16, true);
-  if (at === 0xffffffff || len > 32 << 20 || at + len > file.size) throw new Error("Tego archiwum nie da się tu pokazać.");
+  if (at === 0xffffffff || len > 32 << 20 || at + len > file.size) throw new Error(T("This archive cannot be shown here."));
   const b = await file.all(at, len), v = new DataView(b.buffer), out = [];
   for (let i = 0; i + 46 <= b.length && v.getUint32(i, true) === 0x02014b50;) {
     const n = v.getUint16(i + 28, true), raw = b.subarray(i + 46, i + 46 + n);
@@ -136,15 +136,15 @@ async function zipList(file) {
   return out;
 }
 async function zipRead(file, x, max = WHOLE) {
-  if (x.secret) throw new Error("Ten plik jest zaszyfrowany hasłem.");
-  if (![0, 8].includes(x.method)) throw new Error("Tego sposobu kompresji przeglądarka nie zna.");
-  if (Math.max(x.size, x.packed) > max) throw new Error("Ten plik jest za duży, żeby go tu otworzyć.");
+  if (x.secret) throw new Error(T("This file is encrypted with a password."));
+  if (![0, 8].includes(x.method)) throw new Error(T("The browser does not know this kind of compression."));
+  if (Math.max(x.size, x.packed) > max) throw new Error(T("This file is too large to open here."));
   const h = new DataView((await file.all(x.at, 30)).buffer);
   const data = await file.all(x.at + 30 + h.getUint16(26, true) + h.getUint16(28, true), x.packed);
   return x.method ? inflate(data, "deflate-raw", max) : data;
 }
 
-/** Sam tekst z dokumentu Worda albo LibreOffice. */
+/** Just the text of a Word or LibreOffice document. */
 function documentText(xml) {
   const d = new DOMParser().parseFromString(xml, "text/xml"), out = [];
   const walk = (n, line) => {
@@ -155,12 +155,12 @@ function documentText(xml) {
     }
   };
   const body = [...d.getElementsByTagName("*")].find(n => n.localName === "body");
-  if (!body) throw new Error("Nie udało się odczytać tego dokumentu.");
+  if (!body) throw new Error(T("This document could not be read."));
   walk(body, []);
   return out.join("\n") + "\n";
 }
 
-// ---- bajty ----
+// ---- bytes ----
 
 const HEX_PAGE = 16384;
 function hexText(b, from) {
@@ -171,7 +171,7 @@ function hexText(b, from) {
   }
   return out.join("\n");
 }
-/** Podgląd bajtów strona po stronie. */
+/** Viewing bytes page by page. */
 function hexView(file, line) {
   const pages = Math.max(1, Math.ceil(file.size / HEX_PAGE)), box = el("pre", { class: "hex card", tabindex: "0" }), info = el("span", { class: "soft small" });
   let n = 0;
@@ -179,11 +179,11 @@ function hexView(file, line) {
     n = Math.min(pages - 1, Math.max(0, to));
     box.textContent = hexText(await file.all(n * HEX_PAGE, Math.min(HEX_PAGE, file.size - n * HEX_PAGE)), n * HEX_PAGE);
     box.scrollTop = 0;
-    info.textContent = "strona " + (n + 1) + " z " + pages + " · " + size(file.size);
+    info.textContent = T("page {} of {} · {}", (n + 1), pages, size(file.size));
     back.disabled = !n;
     next.disabled = n === pages - 1;
   };
-  const step = (label, by) => el("button", { type: "button", class: "quiet", onclick: () => show(n + by).catch(failed) }, label), back = step("‹ poprzednia", -1), next = step("następna ›", 1);
+  const step = (label, by) => el("button", { type: "button", class: "quiet", onclick: () => show(n + by).catch(failed) }, label), back = step(T("‹ previous page"), -1), next = step(T("next page ›"), 1);
   show(0).catch(failed);
   return [line(), box, el("div", { class: "steps" }, back, info, next)];
 }

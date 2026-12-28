@@ -1,4 +1,4 @@
-//! Metadane serwera: jedno drzewo plików, historia wersji i licznik rewizji.
+//! Server metadata: one tree of files, the history of versions and the revision counter.
 use crate::proto::*;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -13,24 +13,24 @@ pub struct Meta {
 
 struct Inner {
     c: Connection,
-    /// Ostatnia rewizja wewnątrz folderów, z którymi łączyły się urządzenia. Zmienia się razem
-    /// z bazą, pod tą samą blokadą, więc klient nigdy nie przeoczy cudzej zmiany.
+    /// The last revision inside the folders devices connected with. It changes together with the database, under
+    /// the same lock, so a client never misses somebody else's change.
     last: HashMap<String, u64>,
-    /// Rozmiar bieżących plików i rozmiar kosza, jeśli są już policzone.
+    /// The size of current files and of the trash, if already computed.
     live: Option<u64>,
     trash: Option<u64>,
-    /// Foldery udostępnione przez innych; zajmują miejsce u właściciela, nie tutaj.
+    /// Folders shared by others; they take up the owner's space, not space here.
     guest: Vec<String>,
 }
 
-/// Folder na serwerze, z którym łączy się urządzenie; pusta ścieżka to całe drzewo.
+/// The folder on the server a device connects with; an empty path is the whole tree.
 #[derive(Clone, Debug, Default)]
 pub struct Mount {
     pub path: String,
     pub id: [u8; 16],
-    /// Dawne biblioteki miały własne liczniki rewizji. Ich klienci nadal widzą tamte numery.
+    /// Former libraries had their own revision counters. Their clients still see those numbers.
     pub offset: u64,
-    /// Rewizja, w której folder powstał: usunięty i założony od nowa to już inny folder.
+    /// The revision in which the folder was created: deleted and created again, it is a different folder.
     born: u64,
 }
 
@@ -39,80 +39,81 @@ impl Mount {
         if self.path.is_empty() { p.into() } else { format!("{}/{p}", self.path) }
     }
 
-    /// Ścieżka widziana z tego folderu; spoza niego zaczyna się od `/`.
+    /// The path as seen from this folder; one outside it starts with `/`.
     pub fn relative(&self, p: &str) -> String {
         let inner = if self.path.is_empty() { Some(p) } else { p.strip_prefix(&self.path).and_then(|x| x.strip_prefix('/')) };
         inner.map_or_else(|| format!("/{p}"), Into::into)
     }
 }
 
-/// Granice ścieżek leżących wewnątrz folderu; '0' następuje zaraz po '/'.
+/// The bounds of paths inside the folder; '0' comes right after '/'.
 fn inside(dir: &str) -> (String, String) {
     if dir.is_empty() { (String::new(), "\u{10FFFF}".repeat(4)) } else { (format!("{dir}/"), format!("{dir}0")) }
 }
 
-/// Czy ścieżka leży w tym folderze albo nim jest?
+/// Does the path lie in this folder, or is it the folder itself?
 pub fn within(p: &str, dir: &str) -> bool {
     dir.is_empty() || p.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
-/// Cudzy, udostępniony folder: inne prawa i cudzy limit miejsca.
+/// Somebody else's shared folder: different rights and the owner's space limit.
 pub struct Zone {
-    /// Obecne miejsce i ewentualnie to, dokąd folder właśnie się przenosi.
+    /// The current place and possibly the one the folder is just moving to.
     pub paths: Vec<String>,
-    /// Zmieniać i usuwać to, co jest.
+    /// Change and delete what is there.
     pub edit: bool,
-    /// Dodawać nowe pliki i foldery.
+    /// Add new files and folders.
     pub add: bool,
     pub room: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct Rules {
-    /// Ile jeszcze wolno zająć; `None`: bez limitu.
+    /// How much more may be used; `None`: no limit.
     pub room: Option<u64>,
     pub zones: Vec<Zone>,
-    /// Zmiana już uzgodniona gdzie indziej: nie sprawdzaj, na jakiej wersji powstała.
+    /// A change already agreed elsewhere: do not check which version it was based on.
     pub force: bool,
 }
 
-// Dlaczego wersja przestała być aktualna (kolumna `how`).
+// Why a version stopped being the current one (the `how` column).
 const REPLACED: i64 = 1;
 const DELETED: i64 = 2;
 const MOVED: i64 = 3;
 
-/// Układ bazy, zapisany w `user_version`. Zwiększaj przy każdej zmianie tabel.
+/// The database layout, stored in `user_version`. Increase it with every change of the tables.
 const SCHEMA: i64 = 2;
 
-/// Kopia bazy sprzed zmiany układu: `meta.db.uklad0` i tak dalej. Samej zmiany nie da się cofnąć.
+/// A copy of the database from before a layout change: `meta.db.layout0` and so on. The change itself cannot be
+/// undone.
 fn backup(c: &Connection, p: &Path, version: i64) -> Result<()> {
-    let to = p.with_extension(format!("db.uklad{version}"));
-    let tmp = p.with_extension("db.kopia");
+    let to = p.with_extension(format!("db.layout{version}"));
+    let tmp = p.with_extension("db.copy");
     let _ = std::fs::remove_file(&tmp);
-    c.execute("VACUUM INTO ?", [tmp.to_str().context("ścieżka spoza Unicode")?])?;
+    c.execute("VACUUM INTO ?", [tmp.to_str().context("the path is not valid Unicode")?])?;
     std::fs::File::options().write(true).open(&tmp)?.sync_all()?;
     std::fs::rename(&tmp, &to)?;
-    println!("zmiana układu bazy; kopia poprzedniej: {}", to.display());
+    println!("database layout changed; a copy of the previous one: {}", to.display());
     Ok(())
 }
 
-/// Zmiana pliku pokazywana w panelu.
+/// A file change shown in the panel.
 pub struct Recent {
     pub path: String,
     pub time: i64,
     pub device: String,
-    /// `None` oznacza usunięcie.
+    /// `None` means a deletion.
     pub size: Option<u64>,
-    /// Poprzednia nazwa, jeśli plik został przeniesiony.
+    /// The previous name, if the file was moved.
     pub from: Option<String>,
 }
 
-/// Podsumowanie folderu w panelu, razem z podfolderami.
+/// A folder summary in the panel, subfolders included.
 #[derive(Clone, Copy, Default)]
 pub struct Total {
     pub files: u64,
     pub bytes: u64,
-    /// Data modyfikacji najnowszego pliku, a dla pustego folderu data jego powstania (sekundy).
+    /// The modification date of the newest file, or for an empty folder the date it was created (seconds).
     pub time: i64,
 }
 
@@ -133,8 +134,8 @@ const TABLES: &str = "
     CREATE TABLE mounts(
         name TEXT PRIMARY KEY, path TEXT NOT NULL, uid BLOB NOT NULL, offset INTEGER NOT NULL, born INTEGER NOT NULL) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;";
-// history: until - kiedy wersja przestała być aktualna, how - dlaczego, src - rewizja sprzed zmiany nazwy.
-// mounts: całe drzewo (pusta nazwa) i foldery znane klientom sprzed 0.3 pod nazwą biblioteki.
+// history: until - when the version stopped being current, how - why, src - the revision before a rename. mounts:
+// the whole tree (an empty name) and the folders known to clients from before 0.3 by a library name.
 const INDEXES: &str = "
     CREATE UNIQUE INDEX entries_rev ON entries(rev);
     CREATE INDEX entries_fold ON entries(fold) WHERE content IS NOT NULL;
@@ -142,7 +143,7 @@ const INDEXES: &str = "
     CREATE INDEX history_trash ON history(path) WHERE how=2;
     PRAGMA user_version=2;";
 
-/// Układ 0 -> 1: historia zapamiętuje, kiedy i dlaczego wersja przestała być aktualna.
+/// Layout 0 -> 1: the history remembers when and why a version stopped being current.
 const ADD_TRASH: &str = "BEGIN;
      ALTER TABLE history ADD COLUMN until INTEGER;
      ALTER TABLE history ADD COLUMN how INTEGER NOT NULL DEFAULT 0;
@@ -156,8 +157,8 @@ const ADD_TRASH: &str = "BEGIN;
      PRAGMA user_version=1;
      COMMIT;";
 
-/// Układ 1 -> 2: biblioteki stają się zwykłymi folderami jednego drzewa. Rewizje każdej
-/// przesuwają się o stałą, dlatego dotychczasowi klienci pracują dalej bez ponownego łączenia.
+/// Layout 1 -> 2: libraries become ordinary folders of one tree. The revisions of each move by a constant, which is
+/// why existing clients keep working without connecting again.
 fn merge_libraries(c: &mut Connection) -> Result<()> {
     let tx = c.transaction()?;
     tx.execute_batch(
@@ -177,7 +178,7 @@ fn merge_libraries(c: &mut Connection) -> Result<()> {
         let path = (1..).map(|i| if i == 1 { clean.clone() } else { format!("{clean} ({i})") }).find(|p| used.insert(p.to_lowercase())).unwrap();
         let shift = top + 1;
         tx.execute("INSERT INTO entries VALUES(?, ?, ?, ?)", params![path, shift, dir, path.to_lowercase()])?;
-        tx.execute("INSERT INTO history(rev, path, content, device, time) VALUES(?, ?, ?, 'serwer', ?)", params![shift, path, dir, now])?;
+        tx.execute("INSERT INTO history(rev, path, content, device, time) VALUES(?, ?, ?, 'server', ?)", params![shift, path, dir, now])?;
         tx.execute(
             "INSERT INTO entries SELECT ?2 || '/' || path, rev + ?3, content, ?4 || '/' || fold FROM old_entries WHERE lib=?1 ORDER BY path",
             params![lib, path, shift, path.to_lowercase()],
@@ -201,7 +202,7 @@ fn finish_layout(tx: &Connection, rev: u64) -> Result<()> {
     Ok(tx.execute_batch(INDEXES)?)
 }
 
-/// Dawna nazwa biblioteki mogła być dowolna; folder musi dać się utworzyć na każdym systemie.
+/// A former library name could be anything; a folder must be possible to create on every system.
 pub fn folder_name(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let s = s.trim_end_matches(['.', ' ']);
@@ -211,7 +212,7 @@ pub fn folder_name(name: &str) -> String {
 const DIR: Content = Content { kind: Kind::Dir, size: 0, mtime: 0, chunks: vec![] };
 
 impl Inner {
-    /// Ostatnia rewizja wewnątrz folderu założonego w rewizji `born`, razem z usunięciami.
+    /// The last revision inside the folder created in revision `born`, deletions included.
     fn last(&mut self, dir: &str, born: u64) -> Result<u64> {
         if let Some(r) = self.last.get(dir) {
             return Ok(*r);
@@ -223,7 +224,7 @@ impl Inner {
         Ok(r)
     }
 
-    /// Zajęte miejsce: bieżące pliki i kosz, bez poprzednich wersji.
+    /// Space used: current files and the trash, without previous versions.
     fn used(&mut self) -> Result<u64> {
         fn sum(c: &Connection, q: &str, guest: &[String]) -> Result<u64> {
             let (mut q, mut n) = (c.prepare_cached(q)?, 0);
@@ -246,7 +247,7 @@ impl Inner {
     }
 }
 
-/// Usunięcie folderu, z którym łączy się urządzenie, nie może skasować na nim plików.
+/// Deleting the folder a device is connected with must not delete the files on that device.
 fn check_mount(c: &Connection, m: &Mount) -> Result<()> {
     if m.path.is_empty() || living_dir(c, &m.path)? == Some(m.born) {
         return Ok(());
@@ -255,10 +256,10 @@ fn check_mount(c: &Connection, m: &Mount) -> Result<()> {
 }
 
 fn gone(path: &str) -> anyhow::Error {
-    anyhow::anyhow!("na serwerze nie ma już folderu „{path}” (usunięty, przeniesiony albo założony od nowa); pliki na tym urządzeniu zostają. Aby połączyć je ponownie, usuń z ich folderu katalog {META_DIR} i użyj broc init")
+    anyhow::anyhow!("the folder \"{path}\" is no longer on the server (deleted, moved or created again); the files on this device stay. To connect them again, delete the {META_DIR} directory from their folder and use broc init")
 }
 
-/// Rewizja istniejącego katalogu.
+/// The revision of an existing directory.
 fn living_dir(c: &Connection, path: &str) -> Result<Option<u64>> {
     let q = format!("SELECT rev FROM entries WHERE path=? AND content IS NOT NULL AND NOT {IS_FILE}");
     Ok(c.prepare_cached(&q)?.query_row([path], |r| r.get(0)).optional()?)
@@ -269,7 +270,7 @@ impl Meta {
         let mut c = Connection::open(p)?;
         let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > SCHEMA {
-            bail!("dane pochodzą z nowszej wersji serwera (układ {version}, ten program zna {SCHEMA})");
+            bail!("the data comes from a newer version of the server (layout {version}, this program knows {SCHEMA})");
         }
         let fresh = !c.prepare("SELECT 1 FROM sqlite_master")?.exists([])?;
         if version < SCHEMA && !fresh {
@@ -289,15 +290,16 @@ impl Meta {
             }
             if version < 2 {
                 merge_libraries(&mut c)?;
-                // Od razu, żeby kosztu przepisania całej bazy nie poniosła pierwsza zmiana pliku.
+                // Right away, so that the first change of a file does not bear the cost of rewriting the whole
+                // database.
                 c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             }
         }
         Ok(Meta { db: Mutex::new(Inner { c, last: HashMap::new(), live: None, trash: None, guest: Vec::new() }), file: p.into() })
     }
 
-    /// Folder, z którym chce się połączyć urządzenie, i jego ostatnia rewizja. `/` to całe
-    /// drzewo, `/a/b` to istniejący folder, a inna nazwa to dawna biblioteka.
+    /// The folder a device wants to connect with, and its last revision. `/` is the whole tree, `/a/b` an existing
+    /// folder, and any other name a former library.
     pub fn mount(&self, name: &str) -> Result<(Mount, u64)> {
         let mut g = self.db.lock().unwrap();
         let old = name != "/" && g.c.prepare_cached("SELECT 1 FROM mounts WHERE name=?")?.exists([name])?;
@@ -322,7 +324,7 @@ impl Meta {
         Ok((m, rev))
     }
 
-    /// Ostatnia rewizja wewnątrz folderu.
+    /// The last revision inside the folder.
     pub fn last(&self, dir: &str) -> Result<u64> {
         self.db.lock().unwrap().last(dir, 0)
     }
@@ -330,10 +332,11 @@ impl Meta {
     pub fn changes(&self, m: &Mount, since: u64) -> Result<(Vec<Change>, bool)> {
         let g = self.db.lock().unwrap();
         check_mount(&g.c, m)?;
-        // Indeks rewizji zawiera też ścieżkę, więc obce foldery odpadają bez sięgania do tabeli.
+        // The revision index also contains the path, so other folders are skipped without reading the table.
         let mut q = g.c.prepare_cached("SELECT path, rev, content FROM entries INDEXED BY entries_rev WHERE rev>? AND path>=? AND path<? ORDER BY rev")?;
         let (a, b) = inside(&m.path);
-        // Zawartość jest zawsze nowsza niż sam folder, więc nowe urządzenie nie przegląda całej historii.
+        // The contents are always newer than the folder itself, so a new device does not go through the whole
+        // history.
         let mut rows = q.query(params![since.max(m.born), a, b])?;
         let (mut out, mut bytes) = (Vec::new(), 0);
         while let Some(r) = rows.next()? {
@@ -348,33 +351,33 @@ impl Meta {
         Ok((out, false))
     }
 
-    /// Czy po rewizji `since` inne urządzenie zmieniło coś w tym folderze?
+    /// Has another device changed anything in this folder after revision `since`?
     pub fn foreign(&self, dir: &str, since: u64, device: &str) -> Result<bool> {
         let g = self.db.lock().unwrap();
-        // „+”: szukaj po rewizji, nie po ścieżce
+        // "+": search by revision, not by path
         let mut q = g.c.prepare_cached("SELECT 1 FROM history WHERE rev>? AND device<>? AND +path>=? AND +path<? LIMIT 1")?;
         let (a, b) = inside(dir);
         Ok(q.exists(params![since, device, a, b])?)
     }
 
-    /// Stosuje zmiany w jednej transakcji. Każda jest przyjmowana tylko wtedy,
-    /// gdy klient znał aktualną wersję ścieżki; inaczej wraca `Conflict`.
+    /// Applies changes in one transaction. Each is accepted only if the client knew the current version of the
+    /// path; otherwise it gets `Conflict`.
     ///
-    /// Niezmienniki drzewa: każdy wpis leży w istniejącym katalogu, a dwie
-    /// ścieżki nigdy nie różnią się samą wielkością liter (Windows, macOS).
+    /// Invariants of the tree: every entry lies in an existing directory, and two paths never differ only in letter
+    /// case (Windows, macOS).
     ///
-    /// Ścieżki są pełne, a `before` i `after` to ostatnie rewizje wewnątrz `m`.
+    /// The paths are full, and `before` and `after` are the last revisions inside `m`.
     pub fn commit(&self, m: &Mount, device: &str, ops: &[Op]) -> Result<Committed> {
         self.commit_within(m, device, ops, Rules::default())
     }
 
-    /// Jak `commit`, ale plik, na który zabrakłoby miejsca, dostaje `Full`, a zmiana w folderze
-    /// tylko do odczytu `Denied`.
+    /// Like `commit`, but a file there would be no space for gets `Full`, and a change in a read-only folder
+    /// `Denied`.
     pub fn commit_within(&self, m: &Mount, device: &str, ops: &[Op], rules: Rules) -> Result<Committed> {
         let Rules { mut room, mut zones, force } = rules;
         for op in ops {
             if !valid_path(&op.path) {
-                bail!("niedozwolona ścieżka: {:?}", op.path);
+                bail!("path not allowed: {:?}", op.path);
             }
         }
         let mut g = self.db.lock().unwrap();
@@ -392,7 +395,7 @@ impl Meta {
                 "SELECT 1 FROM entries WHERE path>? AND path<? AND content IS NOT NULL LIMIT 1",
             )?;
             let mut twin = tx.prepare_cached(
-                // bez INDEXED BY planista przegląda całe drzewo
+                // without INDEXED BY the planner goes through the whole tree
                 "SELECT 1 FROM entries INDEXED BY entries_fold WHERE fold=? AND path<>? AND content IS NOT NULL LIMIT 1",
             )?;
             let mut put = tx.prepare_cached("INSERT OR REPLACE INTO entries(path, rev, content, fold) VALUES(?,?,?,?)")?;
@@ -400,15 +403,15 @@ impl Meta {
                 "INSERT INTO history(rev, path, content, device, time, src) VALUES(?,?,?,?,?,?)",
             )?;
             let mut retire = tx.prepare_cached("UPDATE history SET until=?, how=? WHERE rev=?")?;
-            // Usunięte w tym commicie: ta sama treść dodana gdzie indziej to zmiana nazwy.
-            // Między swoim a cudzym folderem to jednak usunięcie i nowy plik.
+            // Deleted in this commit: the same content added elsewhere is a rename. Between one's own and somebody
+            // else's folder, however, it is a deletion and a new file.
             let mut removed: HashMap<(Option<usize>, Vec<ChunkRef>), Vec<u64>> = HashMap::new();
             let mut current = |path: &str| -> Result<Option<(u64, Option<Content>)>> {
                 let row: Option<(u64, Option<Vec<u8>>)> =
                     get.query_row([path], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
                 row.map(|(r, b)| Ok((r, b.map(|b| postcard::from_bytes(&b)).transpose()?))).transpose()
             };
-            let mut dirs: HashSet<&str> = HashSet::new(); // potwierdzone istniejące katalogi
+            let mut dirs: HashSet<&str> = HashSet::new(); // directories confirmed to exist
 
             for op in ops {
                 let (cur_rev, cur) = current(&op.path)?.unwrap_or((0, None));
@@ -418,7 +421,7 @@ impl Meta {
                     _ => false,
                 };
                 if already {
-                    // np. ponowienie commitu, którego odpowiedź zginęła
+                    // e.g. a repeated commit whose answer got lost
                     results.push(OpResult::Accepted(cur_rev));
                     continue;
                 }
@@ -430,7 +433,7 @@ impl Meta {
                 let mut ok = force || cur.is_none() || cur_rev == op.base;
                 let is_dir = matches!(&op.content, Some(c) if c.kind == Kind::Dir);
                 if ok && !is_dir {
-                    // plik (lub usunięcie) nie może zastąpić niepustego katalogu
+                    // a file (or a deletion) cannot replace a directory that is not empty
                     ok = !kids.exists(params![format!("{}/", op.path), format!("{}0", op.path)])?;
                 }
                 if ok && op.content.is_some() {
@@ -449,7 +452,7 @@ impl Meta {
                 }
                 let new = op.content.as_ref().map_or(0, |c| c.size);
                 let old = cur.as_ref().map_or(0, |c| c.size);
-                // Przeniesienie nie zajmuje miejsca, a usunięty plik nadal je zajmuje w koszu.
+                // A move takes no space, and a deleted file still takes it in the trash.
                 let moving = cur.is_none() && op.content.as_ref().is_some_and(|c| removed.get(&(zone, c.chunks.clone())).is_some_and(|v| !v.is_empty()));
                 let room = zone.map_or(&mut room, |z| &mut zones[z].room);
                 if let Some(room) = room.as_mut().filter(|_| op.content.is_some() && !is_dir && !moving) {
@@ -472,7 +475,7 @@ impl Meta {
                 put.execute(params![op.path, rev, blob, op.path.to_lowercase()])?;
                 let mut src = 0;
                 if let Some(old) = cur {
-                    // Plik, w którego miejscu powstał folder, jest usunięty, a nie zmieniony.
+                    // A file replaced by a folder is deleted, not changed.
                     let gone = op.content.is_none() || (is_dir && old.kind == Kind::File);
                     let how = if gone { DELETED } else { REPLACED };
                     retire.execute(params![now, how, cur_rev])?;
@@ -504,10 +507,10 @@ impl Meta {
         Ok(Committed { before, after: last[&m.path], results })
     }
 
-    /// Wersje pliku od najnowszej, wraz z tymi sprzed zmian nazwy.
+    /// Versions of a file, newest first, including those from before renames.
     pub fn versions(&self, path: &str) -> Result<Vec<Version>> {
         let c = &self.db.lock().unwrap().c;
-        // bez INDEXED BY planista przegląda całą historię
+        // without INDEXED BY the planner goes through the whole history
         let mut q = c.prepare_cached(&format!("{VERSION} INDEXED BY history_path WHERE path=? AND rev<=? AND {IS_FILE}"))?;
         let mut origin = c.prepare_cached("SELECT path FROM history WHERE rev=?")?;
         let (mut out, mut seen) = (Vec::new(), HashSet::new());
@@ -528,9 +531,9 @@ impl Meta {
         Ok(out)
     }
 
-    /// Ostatnie wersje usuniętych plików, których nikt nie utworzył od nowa. Katalogów nie
-    /// wymienia: wynikają ze ścieżek, a po zmianie nazwy zostawałyby tu puste. Plik, w którego
-    /// miejscu jest teraz folder, też jest w koszu. `dir` to folder, do którego się ograniczamy.
+    /// The last versions of deleted files that nobody created again. Directories are not listed: they follow from
+    /// the paths, and after a rename they would remain here empty. A file replaced by a folder is in the trash too.
+    /// `dir` is the folder we limit ourselves to.
     pub fn trash(&self, dir: &str) -> Result<Vec<Version>> {
         let c = &self.db.lock().unwrap().c;
         let mut q = c.prepare_cached(&format!(
@@ -540,14 +543,15 @@ impl Meta {
         Ok(rows.into_iter().map(|r| r.0).collect())
     }
 
-    /// Układa zmiany przywracające wersję `rev` albo zawartość kosza pod `path`.
-    /// Brakujące katalogi nadrzędne są odtwarzane.
+    /// Prepares the changes that restore version `rev`, or the contents of the trash under `path`. Missing parent
+    /// directories are recreated.
     pub fn restore_ops(&self, path: &str, rev: Option<u64>) -> Result<Vec<Op>> {
         let from: Vec<(String, u64)> = match rev {
-            // Numer musi należeć do historii tego pliku, inaczej pomyłka wstawiłaby tu obcą treść.
+            // The number must belong to the history of this file, otherwise a mistake would put foreign content
+            // here.
             Some(rev) => {
                 if !self.versions(path)?.iter().any(|v| v.rev == rev) {
-                    bail!("ten plik nie ma wersji {rev}");
+                    bail!("this file has no version {rev}");
                 }
                 vec![(path.to_string(), rev)]
             }
@@ -564,11 +568,11 @@ impl Meta {
         let mut dirs = BTreeSet::new();
         for (p, rev) in from {
             let blob: Option<Vec<u8>> = content.query_row([rev], |r| r.get(0)).optional()?;
-            let ct: Content = postcard::from_bytes(&blob.with_context(|| format!("nie ma już wersji {rev}"))?)?;
+            let ct: Content = postcard::from_bytes(&blob.with_context(|| format!("version {rev} is no longer there"))?)?;
             dirs.extend(p.match_indices('/').map(|(i, _)| p[..i].to_string()));
             ops.push(Op { path: p, base: 0, content: Some(ct) });
         }
-        // Jeśli w koszu jest i dawny plik, i nowszy folder o tej nazwie, wraca folder.
+        // If the trash has both an old file and a newer folder of this name, the folder comes back.
         ops.retain(|o| !dirs.contains(&o.path));
         ops.extend(dirs.into_iter().map(|path| Op { path, base: 0, content: Some(DIR) }));
         let mut out = Vec::new();
@@ -579,16 +583,16 @@ impl Meta {
             let cur: Option<Content> = cur.map(|b| postcard::from_bytes(&b)).transpose()?;
             let ct = op.content.as_ref().unwrap();
             if cur.is_some_and(|x| x.same(ct.kind, &ct.chunks)) {
-                continue; // już tak jest
+                continue; // it already is so
             }
             op.base = rev;
             out.push(op);
         }
-        out.sort_by(|a, b| a.path.cmp(&b.path)); // rodzice przed dziećmi
+        out.sort_by(|a, b| a.path.cmp(&b.path)); // parents before children
         Ok(out)
     }
 
-    /// Znajduje ścieżkę zapisaną z inną wielkością liter.
+    /// Finds a path stored with different letter case.
     pub fn resolve(&self, path: &str) -> Result<String> {
         let c = &self.db.lock().unwrap().c;
         if c.prepare_cached("SELECT 1 FROM entries WHERE path=?")?.exists([path])? {
@@ -600,19 +604,21 @@ impl Meta {
         Ok(found.unwrap_or_else(|| path.into()))
     }
 
-    /// Trwale zapomina całą historię plików z tego folderu, które są w koszu, także sprzed zmian nazwy.
+    /// Permanently forgets the whole history of the files from this folder that are in the trash, also from before
+    /// renames.
     pub fn empty_trash(&self, dir: &str) -> Result<u64> {
         let paths: Vec<String> = self.trash(dir)?.into_iter().map(|v| v.path).collect();
         let mut g = self.db.lock().unwrap();
         let tx = g.c.transaction()?;
         {
-            // bez INDEXED BY każdy plik to przegląd całej historii: przy 10 000 plików serwer stał ponad minutę
+            // without INDEXED BY every file means going through the whole history: with 10,000 files the server
+            // stood still for over a minute
             let del = format!("DELETE FROM history INDEXED BY history_path WHERE path=?1 AND {IS_FILE}");
             let mut here = tx.prepare_cached(&format!(
-                // Warunek powtórzony: ktoś mógł właśnie coś przywrócić.
+                // The condition is repeated: somebody may have just restored something.
                 "{del} AND NOT EXISTS(SELECT 1 FROM entries WHERE path=?1 AND {IS_FILE}) RETURNING src"
             ))?;
-            // Pod dawną nazwą może już być inny plik; jego wersje są nowsze niż `src`.
+            // A different file may already be under the old name; its versions are newer than `src`.
             let mut earlier = tx.prepare_cached(&format!("{del} AND rev<=?2 AND until IS NOT NULL RETURNING src"))?;
             let mut origin = tx.prepare_cached("SELECT path FROM history WHERE rev=?")?;
             for p in &paths {
@@ -635,7 +641,7 @@ impl Meta {
         Ok(paths.len() as u64)
     }
 
-    /// Zwalnia pliki bazy przed ich usunięciem, nawet jeśli ktoś trzyma jeszcze ten obiekt.
+    /// Releases the database files before they are deleted, even if somebody still holds this object.
     pub fn close(&self) -> Result<()> {
         self.db.lock().unwrap().c = Connection::open_in_memory()?;
         Ok(())
@@ -658,12 +664,12 @@ impl Meta {
         }
         let r = self.commit_within(&Mount::default(), device, &[Op { path: path.into(), base: 0, content: Some(DIR) }], Rules { force: true, ..Default::default() })?;
         if !matches!(r.results[0], OpResult::Accepted(_)) {
-            bail!("nie udało się utworzyć folderu „{path}”");
+            bail!("the folder \"{path}\" could not be created");
         }
         Ok(())
     }
 
-    /// Wszystko, co zmieniło się w folderze po rewizji `since`, w kolejności zmian.
+    /// Everything that changed in the folder after revision `since`, in the order of the changes.
     pub fn changed(&self, dir: &str, since: u64) -> Result<Vec<(String, Option<Content>)>> {
         let g = self.db.lock().unwrap();
         let mut q = g.c.prepare_cached("SELECT path, content FROM entries INDEXED BY entries_rev WHERE rev>? AND path>=? AND path<? ORDER BY rev")?;
@@ -677,7 +683,7 @@ impl Meta {
         Ok(out)
     }
 
-    /// Cała bieżąca zawartość folderu, ze ścieżkami względem niego.
+    /// The whole current content of the folder, with paths relative to it.
     pub fn tree(&self, dir: &str) -> Result<BTreeMap<String, Content>> {
         let g = self.db.lock().unwrap();
         let mut q = g.c.prepare_cached("SELECT path, content FROM entries WHERE path>=? AND path<? AND content IS NOT NULL")?;
@@ -690,7 +696,7 @@ impl Meta {
         Ok(out)
     }
 
-    /// Wymazuje kosz tego folderu, a z `all` całą historię nieistniejących już plików.
+    /// Erases the trash of this folder, and with `all` the whole history of files that no longer exist.
     pub fn forget(&self, dir: &str, all: bool) -> Result<()> {
         let mut g = self.db.lock().unwrap();
         let (a, b) = inside(dir);
@@ -703,16 +709,16 @@ impl Meta {
         Ok(())
     }
 
-    /// Układa zmiany usuwające plik albo folder z całą zawartością. Wszystko trafia do kosza.
+    /// Prepares the changes that delete a file or a folder with all its contents. Everything goes to the trash.
     pub fn delete_ops(&self, path: &str) -> Result<Vec<Op>> {
         let c = &self.db.lock().unwrap().c;
         let mut q = c.prepare_cached("SELECT path, rev FROM entries WHERE (path=?1 OR (path>=?2 AND path<?3)) AND content IS NOT NULL ORDER BY path DESC")?;
         let (a, b) = inside(path);
         let rows = q.query_map([path, &a, &b], |r| Ok(Op { path: r.get(0)?, base: r.get(1)?, content: None }))?;
-        Ok(rows.collect::<Result<_, _>>()?) // dzieci przed rodzicami
+        Ok(rows.collect::<Result<_, _>>()?) // children before parents
     }
 
-    /// Podsumowanie każdego folderu. Czyta osobnym połączeniem, bo przegląda całe drzewo.
+    /// A summary of every folder. Uses a separate connection for reading, because it goes through the whole tree.
     pub fn totals(&self) -> Result<HashMap<String, Total>> {
         let c = Connection::open(&self.file)?;
         let mut q = c.prepare("SELECT path, rev, content FROM entries WHERE content IS NOT NULL")?;
@@ -744,8 +750,8 @@ impl Meta {
         Ok(out)
     }
 
-    /// Bezpośrednia zawartość folderu (pusta ścieżka to całe drzewo), bez przeglądania
-    /// podfolderów. `None`: nie ma takiego folderu.
+    /// The direct contents of a folder (an empty path is the whole tree), without going through subfolders. `None`:
+    /// there is no such folder.
     pub fn list(&self, dir: &str) -> Result<Option<Vec<(String, Content)>>> {
         if !dir.is_empty() && !self.content(dir, None)?.is_some_and(|c| c.kind == Kind::Dir) {
             return Ok(None);
@@ -759,7 +765,7 @@ impl Meta {
             let Some((path, blob)) = row else { break };
             let Some(name) = path.strip_prefix(&inside) else { break };
             from = match name.split_once('/') {
-                // Wnętrze podfolderu pomijamy jednym skokiem; '0' następuje zaraz po '/'.
+                // The inside of a subfolder is skipped in one jump; '0' comes right after '/'.
                 Some((sub, _)) => format!("{inside}{sub}0"),
                 None => {
                     out.push((name.to_string(), postcard::from_bytes(&blob)?));
@@ -770,7 +776,7 @@ impl Meta {
         Ok(Some(out))
     }
 
-    /// Rewizja i treść istniejącej ścieżki.
+    /// The revision and the content of an existing path.
     pub fn entry(&self, path: &str) -> Result<Option<(u64, Content)>> {
         let c = &self.db.lock().unwrap().c;
         let row: Option<(u64, Vec<u8>)> =
@@ -778,7 +784,7 @@ impl Meta {
         row.map(|(rev, b)| Ok((rev, postcard::from_bytes(&b)?))).transpose()
     }
 
-    /// Istniejąca ścieżka bez względu na wielkość liter, w zapisie z serwera.
+    /// An existing path regardless of letter case, spelled as on the server.
     pub fn find(&self, path: &str) -> Result<Option<(String, u64, Content)>> {
         let c = &self.db.lock().unwrap().c;
         let row: Option<(String, u64, Vec<u8>)> = c
@@ -788,7 +794,8 @@ impl Meta {
         row.map(|(p, rev, b)| Ok((p, rev, postcard::from_bytes(&b)?))).transpose()
     }
 
-    /// Pliki i foldery, których ścieżka spełnia warunek. Czyta osobnym połączeniem, bo przegląda całe drzewo.
+    /// Files and folders whose path matches a condition. Uses a separate connection for reading, because it goes
+    /// through the whole tree.
     pub fn select(&self, want: impl Fn(&str) -> bool) -> Result<Vec<(String, Content)>> {
         let c = Connection::open(&self.file)?;
         let mut q = c.prepare("SELECT path, content FROM entries WHERE content IS NOT NULL")?;
@@ -802,7 +809,7 @@ impl Meta {
         Ok(out)
     }
 
-    /// Bieżąca treść ścieżki albo jej wersja z historii.
+    /// The current content of a path or its version from the history.
     pub fn content(&self, path: &str, rev: Option<u64>) -> Result<Option<Content>> {
         if let Some(rev) = rev {
             if !self.versions(path)?.iter().any(|v| v.rev == rev) {
@@ -817,8 +824,8 @@ impl Meta {
         Ok(blob.flatten().map(|b| postcard::from_bytes(&b)).transpose()?)
     }
 
-    /// Ostatnie zmiany plików w folderze od najnowszej. Czyta osobnym połączeniem: w dawno
-    /// nieruszanym folderze trzeba przejrzeć całą historię.
+    /// The latest changes of files in a folder, newest first. Uses a separate connection for reading: in a folder
+    /// untouched for long the whole history has to be searched.
     pub fn recent(&self, dir: &str, n: usize) -> Result<Vec<Recent>> {
         let c = Connection::open(&self.file)?;
         let mut q = c.prepare(&format!(
@@ -826,7 +833,7 @@ impl Meta {
              FROM history h WHERE +path>=?1 AND +path<?2 AND (content IS NULL OR {IS_FILE}) ORDER BY rev DESC LIMIT ?3"
         ))?;
         let (a, b) = inside(dir);
-        // Usunięcie, które jest połową zmiany nazwy, tylko by myliło.
+        // A deletion that is half of a rename would only confuse.
         let mut moved = c.prepare("SELECT 1 FROM history INDEXED BY history_path WHERE path=? AND how=3 AND until=?")?;
         let mut rows = q.query(params![a, b, n as i64 * 2])?;
         let mut out = Vec::new();
@@ -850,12 +857,12 @@ impl Meta {
         Ok(out)
     }
 
-    /// Zajęte miejsce: bieżące pliki i kosz, bez poprzednich wersji.
+    /// Space used: current files and the trash, without previous versions.
     pub fn used(&self) -> Result<u64> {
         self.db.lock().unwrap().used()
     }
 
-    /// Zapomina wersje, których czas przechowywania minął. Zwraca ich liczbę.
+    /// Forgets versions whose time is up. Returns how many.
     pub fn prune(&self, now: i64, keep_deleted: u64, keep_versions: u64) -> Result<usize> {
         let (d, v) = (now - keep_deleted as i64, now - keep_versions as i64);
         let mut g = self.db.lock().unwrap();
@@ -869,12 +876,12 @@ impl Meta {
         Ok(n)
     }
 
-    /// Bloki potrzebne aktualnym plikom i zachowanym wersjom. Czyta osobnym
-    /// połączeniem, więc nie wstrzymuje synchronizacji.
+    /// Chunks needed by current files and kept versions. Uses a separate connection for reading, so it does not
+    /// hold up the synchronization.
     pub fn live_blocks(&self) -> Result<HashSet<Hash>> {
         let c = Connection::open(&self.file)?;
         let mut out = HashSet::new();
-        // Jedno zapytanie to jeden spójny obraz bazy.
+        // One query is one consistent picture of the database.
         let mut q = c.prepare(
             "SELECT content FROM entries WHERE content IS NOT NULL UNION ALL SELECT content FROM history WHERE content IS NOT NULL",
         )?;
@@ -886,8 +893,8 @@ impl Meta {
         Ok(out)
     }
 
-    /// Chroni przed przestawionym zegarem: po skoku o ponad tydzień (także po długim
-    /// postoju serwera) jedno czyszczenie historii jest pomijane.
+    /// Protects against a clock that was changed: after a jump of more than a week (also after the server was off
+    /// for long) one cleanup of the history is skipped.
     pub fn clock_is_sane(&self, now: i64) -> Result<bool> {
         let c = &self.db.lock().unwrap().c;
         let last: Option<i64> = c.query_row("SELECT v FROM kv WHERE k='clean'", [], |r| r.get(0)).optional()?;
@@ -896,8 +903,8 @@ impl Meta {
     }
 }
 
-/// Folder pod nazwą dawnej biblioteki. Nieznana nazwa to klient sprzed 0.3, który łączy się
-/// pierwszy raz: dostaje folder główny o tej nazwie.
+/// The folder named like a former library. An unknown name is a client from before 0.3 that connects for the first
+/// time: it gets a top-level folder of that name.
 fn old_library(g: &mut Inner, name: &str) -> Result<Mount> {
     let known = g.c.query_row("SELECT path, uid, offset, born FROM mounts WHERE name=?", [name], |r| {
         Ok(Mount { path: r.get(0)?, id: r.get(1)?, offset: r.get(2)?, born: r.get(3)? })
@@ -916,27 +923,27 @@ fn old_library(g: &mut Inner, name: &str) -> Result<Mount> {
         .optional()?;
     let tx = g.c.transaction()?;
     let (path, born) = match there {
-        Some((p, _, true)) => bail!("na serwerze jest już plik o nazwie „{p}”"),
+        Some((p, _, true)) => bail!("there already is a file named \"{p}\" on the server"),
         Some((p, rev, false)) => (p, rev),
         None => {
             let rev: u64 = tx.query_row("UPDATE kv SET v=v+1 WHERE k='rev' RETURNING v", [], |r| r.get(0))?;
             let dir = postcard::to_stdvec(&DIR)?;
             tx.execute("INSERT OR REPLACE INTO entries VALUES(?, ?, ?, ?)", params![wanted, rev, dir, wanted.to_lowercase()])?;
             let now = chrono::Utc::now().timestamp();
-            tx.execute("INSERT INTO history(rev, path, content, device, time) VALUES(?, ?, ?, 'serwer', ?)", params![rev, wanted, dir, now])?;
+            tx.execute("INSERT INTO history(rev, path, content, device, time) VALUES(?, ?, ?, 'server', ?)", params![rev, wanted, dir, now])?;
             (wanted, rev)
         }
     };
     let m = Mount { path, id: crate::util::random(), offset: 0, born };
     tx.execute("INSERT INTO mounts VALUES(?, ?, ?, 0, ?)", params![name, m.path, m.id, born])?;
     tx.commit()?;
-    g.last.remove(""); // jedyny folder, w którym właśnie coś przybyło
+    g.last.remove(""); // the only folder in which something has just appeared
     Ok(m)
 }
 
-/// Zapisany wpis jest plikiem: `Content` zaczyna się od `kind`. NULL (usunięcie) też nie spełnia warunku.
+/// The saved entry is a file: `Content` starts with `kind`. NULL (a deletion) does not match either.
 const IS_FILE: &str = "substr(content, 1, 1)=x'00'";
-/// Ostatnia wersja usuniętego pliku (`h` to wiersz historii), którego nikt nie utworzył od nowa.
+/// The last version of a deleted file (`h` is a row of the history) that nobody created again.
 const IN_TRASH: &str = "how=2 AND substr(content, 1, 1)=x'00' AND NOT EXISTS(
         SELECT 1 FROM entries WHERE path=h.path AND substr(content, 1, 1)=x'00')
     AND rev=(SELECT MAX(rev) FROM history INDEXED BY history_trash WHERE path=h.path AND how=2 AND substr(content, 1, 1)=x'00')";
@@ -979,19 +986,19 @@ mod tests {
         let all = Mount::default();
         let c = |p: &str, base, content| m.commit(&all, "t", &[Op { path: p.into(), base, content }]).unwrap().results[0];
         assert_eq!(c("a", 0, file(1)), Accepted(1));
-        assert_eq!(c("a", 0, file(1)), Accepted(1), "ponowienie jest bezpieczne");
+        assert_eq!(c("a", 0, file(1)), Accepted(1), "repeating is safe");
         assert_eq!(c("a", 0, file(2)), Conflict);
         assert_eq!(c("a", 1, file(2)), Accepted(2));
-        assert_eq!(c("a", 1, None), Conflict, "usunięcie nie wygrywa z nowszą edycją");
-        assert_eq!(c("a/b", 0, file(1)), Conflict, "rodzic jest plikiem");
+        assert_eq!(c("a", 1, None), Conflict, "a deletion does not win over a newer edit");
+        assert_eq!(c("a/b", 0, file(1)), Conflict, "the parent is a file");
         assert_eq!(c("a", 2, None), Accepted(3));
-        assert_eq!(c("a", 2, file(5)), Accepted(4), "edycja wygrywa z usunięciem");
+        assert_eq!(c("a", 2, file(5)), Accepted(4), "an edit wins over a deletion");
         assert_eq!(c("d", 0, dir()), Accepted(5));
         assert_eq!(c("d/x", 0, file(1)), Accepted(6));
-        assert_eq!(c("d", 5, None), Conflict, "katalog nie jest pusty");
+        assert_eq!(c("d", 5, None), Conflict, "the directory is not empty");
         assert_eq!(c("d", 5, file(1)), Conflict);
-        assert_eq!(c("brak/x", 0, file(1)), Conflict, "rodzic nie istnieje");
-        assert_eq!(c("D", 0, dir()), Conflict, "istnieje już d");
+        assert_eq!(c("none/x", 0, file(1)), Conflict, "the parent does not exist");
+        assert_eq!(c("D", 0, dir()), Conflict, "d already exists");
         let (items, more) = m.changes(&all, 4).unwrap();
         assert_eq!((items.len(), more), (2, false));
         for bad in ["../x", "a\\b", "/x", "", "a//b", ".broccolino/x", ".Broccolino"] {
@@ -1011,15 +1018,15 @@ mod tests {
         };
         assert_eq!(c(&[("a", 0, big(1, 60)), ("b", 0, big(2, 50)), ("c", 0, big(3, 40))]), [Accepted(1), Full, Accepted(2)]);
         assert_eq!((m.used().unwrap(), c(&[("d", 0, big(4, 1))])[0], c(&[("d", 0, big(4, 0))])[0]), (100, Full, Accepted(3)));
-        assert_eq!(c(&[("a", 1, None), ("x", 0, big(1, 60))]), [Accepted(4), Accepted(5)], "przeniesienie mieści się zawsze");
+        assert_eq!(c(&[("a", 1, None), ("x", 0, big(1, 60))]), [Accepted(4), Accepted(5)], "a move always fits");
         assert_eq!(m.used().unwrap(), 100);
         assert_eq!(c(&[("x", 5, big(5, 61))])[0], Full);
-        assert_eq!(c(&[("x", 5, big(5, 20))])[0], Accepted(6), "mniejsza wersja");
+        assert_eq!(c(&[("x", 5, big(5, 20))])[0], Accepted(6), "a smaller version");
         assert_eq!(c(&[("c", 2, None)])[0], Accepted(7));
-        assert_eq!((m.used().unwrap(), c(&[("e", 0, big(6, 41))])[0]), (60, Full), "kosz też zajmuje miejsce");
+        assert_eq!((m.used().unwrap(), c(&[("e", 0, big(6, 41))])[0]), (60, Full), "the trash takes space too");
         m.empty_trash("").unwrap();
         assert_eq!((c(&[("e", 0, big(6, 80))])[0], m.used().unwrap()), (Accepted(8), 100));
-        // Licznik prowadzony na bieżąco zgadza się z policzonym od nowa.
+        // The counter kept up to date matches one computed from scratch.
         drop(m);
         assert_eq!(Meta::open(&d.path().join("m.db")).unwrap().used().unwrap(), 100);
     }
@@ -1035,19 +1042,19 @@ mod tests {
         c("a", 0, file(1));
         c("a", 1, dir());
         c("a/w", 0, file(2));
-        assert_eq!(trash(), [("a".into(), 1)], "folder istnieje");
-        assert_eq!(m.versions("a").unwrap().len(), 1, "folder nie jest wersją pliku");
+        assert_eq!(trash(), [("a".into(), 1)], "the folder exists");
+        assert_eq!(m.versions("a").unwrap().len(), 1, "a folder is not a version of a file");
         assert!(m.restore_ops("a", Some(2)).is_err());
         c("a/w", 3, None);
         c("a", 2, None);
-        assert_eq!(trash(), [("a".into(), 1), ("a/w".into(), 3)], "folder usunięty");
-        assert_eq!(ops("a"), [("a".into(), Kind::Dir), ("a/w".into(), Kind::File)], "najpierw wraca folder");
-        // Opróżnienie przy istniejącym folderze: znika dawny plik, folder zostaje.
+        assert_eq!(trash(), [("a".into(), 1), ("a/w".into(), 3)], "the folder is deleted");
+        assert_eq!(ops("a"), [("a".into(), Kind::Dir), ("a/w".into(), Kind::File)], "the folder comes back first");
+        // Emptying with an existing folder: the old file disappears, the folder stays.
         c("a", 0, dir());
         assert_eq!(m.empty_trash("").unwrap(), 2);
         assert!(trash().is_empty() && m.versions("a").unwrap().is_empty());
         assert_eq!(c("a/n", 0, file(3)), Accepted(7));
-        // Bez folderu wraca sam plik.
+        // Without the folder just the file comes back.
         c("b", 0, file(4));
         c("b", 8, dir());
         c("b", 9, None);
@@ -1065,10 +1072,10 @@ mod tests {
         c(&[op("a", 1, file(2))]); // 2
         c(&[op("a", 2, None), op("b", 0, file(2))]); // 3, 4
         c(&[op("b", 4, None), op("c", 0, file(2))]); // 5, 6
-        c(&[op("a", 0, file(9))]); // 7: inny plik pod dawną nazwą
+        c(&[op("a", 0, file(9))]); // 7: a different file under the old name
         c(&[op("a", 7, file(8))]); // 8
         c(&[op("z", 0, file(5))]); // 9
-        c(&[op("z", 9, None), op("y", 0, file(5))]); // 10, 11: przeniesiony, ale wciąż istnieje
+        c(&[op("z", 9, None), op("y", 0, file(5))]); // 10, 11: moved, but still exists
         assert_eq!(m.versions("c").unwrap().iter().map(|v| v.rev).collect::<Vec<_>>(), [6, 4, 2, 1]);
         let r = m.recent("", 2).unwrap();
         assert_eq!((r[0].path.as_str(), r[0].from.as_deref(), r[1].path.as_str()), ("y", Some("z"), "z"));
@@ -1085,37 +1092,38 @@ mod tests {
         let m = Meta::open(&d.path().join("m.db")).unwrap();
         let all = Mount::default();
         let c = |p: &str, base, content| m.commit(&all, "t", &[Op { path: p.into(), base, content }]).unwrap().results[0];
-        c("dwa", 0, dir());
-        // Nazwy sortujące się między "d" a "d/x" nie mogą ukryć ani powtórzyć folderu.
+        c("two", 0, dir());
+        // Names that sort between "d" and "d/x" must not hide or repeat the folder.
         for (p, x) in [("d", dir()), ("d-1", file(1)), ("d.txt", file(1)), ("d0", file(1)), ("ż", dir())] {
-            c(&format!("dwa/{p}"), 0, x);
+            c(&format!("two/{p}"), 0, x);
         }
         for i in 0..50 {
-            c(&format!("dwa/d/{i:02}"), 0, file(2));
+            c(&format!("two/d/{i:02}"), 0, file(2));
         }
-        c("dwa/d/sub", 0, dir());
-        c("dwa/d/sub/x", 0, file(3));
+        c("two/d/sub", 0, dir());
+        c("two/d/sub/x", 0, file(3));
         c("a", 0, file(4));
-        c("dwa-obok", 0, dir());
-        c("dwa-obok/x", 0, file(5));
+        c("two-near", 0, dir());
+        c("two-near/x", 0, file(5));
         let names = |p: &str| m.list(p).unwrap().map(|v| v.into_iter().map(|x| x.0).collect::<Vec<_>>());
-        assert_eq!(names("").unwrap(), ["a", "dwa", "dwa-obok"]);
-        assert_eq!(names("dwa").unwrap(), ["d", "d-1", "d.txt", "d0", "ż"]);
-        assert_eq!(names("dwa/d").unwrap().len(), 51);
-        assert_eq!(names("dwa/d/sub").unwrap(), ["x"]);
-        assert_eq!(names("dwa/ż").unwrap().len(), 0);
-        assert!(names("dwa/d.txt").is_none() && names("brak").is_none());
+        assert_eq!(names("").unwrap(), ["a", "two", "two-near"]);
+        assert_eq!(names("two").unwrap(), ["d", "d-1", "d.txt", "d0", "ż"]);
+        assert_eq!(names("two/d").unwrap().len(), 51);
+        assert_eq!(names("two/d/sub").unwrap(), ["x"]);
+        assert_eq!(names("two/ż").unwrap().len(), 0);
+        assert!(names("two/d.txt").is_none() && names("none").is_none());
         let t = m.totals().unwrap();
-        assert_eq!((t["dwa"].files, t["dwa/d"].files, t["dwa/d/sub"].files, t["dwa-obok"].files), (54, 51, 1, 1));
-        assert!(t["dwa/ż"].files == 0 && t["dwa/ż"].time > 0 && !t.contains_key("a"));
-        assert_eq!(m.recent("dwa/d/sub", 9).unwrap().len(), 1);
+        assert_eq!((t["two"].files, t["two/d"].files, t["two/d/sub"].files, t["two-near"].files), (54, 51, 1, 1));
+        assert!(t["two/ż"].files == 0 && t["two/ż"].time > 0 && !t.contains_key("a"));
+        assert_eq!(m.recent("two/d/sub", 9).unwrap().len(), 1);
 
-        // Usunięcie folderu to zwykła zmiana: zawartość jest w koszu, sąsiad o podobnej nazwie zostaje.
-        let r = m.commit(&all, "t", &m.delete_ops("dwa").unwrap()).unwrap();
+        // Deleting a folder is an ordinary change: the contents are in the trash, and a neighbour with a similar
+        // name stays.
+        let r = m.commit(&all, "t", &m.delete_ops("two").unwrap()).unwrap();
         assert!(!r.results.contains(&Conflict));
-        assert_eq!(names("").unwrap(), ["a", "dwa-obok"]);
-        assert_eq!((m.trash("").unwrap().len(), m.trash("dwa/d").unwrap().len(), m.trash("dwa-obok").unwrap().len()), (54, 51, 0));
-        assert_eq!(m.empty_trash("dwa/d").unwrap(), 51);
+        assert_eq!(names("").unwrap(), ["a", "two-near"]);
+        assert_eq!((m.trash("").unwrap().len(), m.trash("two/d").unwrap().len(), m.trash("two-near").unwrap().len()), (54, 51, 0));
+        assert_eq!(m.empty_trash("two/d").unwrap(), 51);
         assert_eq!(m.trash("").unwrap().len(), 3);
         assert_eq!(m.totals().unwrap().len(), 1);
     }
@@ -1126,7 +1134,7 @@ mod tests {
         let m = Meta::open(&d.path().join("m.db")).unwrap();
         let all = Mount::default();
         let c = |at: &Mount, p: &str, base, content| m.commit(at, "t", &[Op { path: p.into(), base, content }]);
-        assert!(m.mount("/A").is_err(), "sama synchronizacja nie zakłada folderu");
+        assert!(m.mount("/A").is_err(), "synchronization alone does not create a folder");
         for p in ["A", "A/B", "AB"] {
             c(&all, p, 0, dir()).unwrap();
         }
@@ -1135,16 +1143,16 @@ mod tests {
         assert!(a.id != b.id && a.id == m.mount("/A").unwrap().0.id && m.mount("/").unwrap().0.id != a.id);
         c(&all, "AB/x", 0, file(1)).unwrap(); // 4
         assert_eq!((m.last("A").unwrap(), m.last("AB").unwrap(), m.last("").unwrap()), (2, 4, 4));
-        // `before` pomija cudze foldery, ale nigdy zmian we własnym: inaczej klient by je przeoczył.
-        c(&all, "A/B/obcy", 0, file(2)).unwrap(); // 5
-        let r = c(&b, "A/B/mój", 0, file(3)).unwrap();
+        // `before` skips other folders, but never changes in one's own: otherwise the client would miss them.
+        c(&all, "A/B/other", 0, file(2)).unwrap(); // 5
+        let r = c(&b, "A/B/mine", 0, file(3)).unwrap();
         assert_eq!((r.before, r.after), (5, 6));
         assert_eq!(c(&a, "A/y", 0, file(3)).unwrap().before, 6);
-        assert_eq!(m.changes(&b, 0).unwrap().0.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["A/B/obcy", "A/B/mój"]);
+        assert_eq!(m.changes(&b, 0).unwrap().0.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["A/B/other", "A/B/mine"]);
         assert!(m.foreign("A", 0, "inny").unwrap() && !m.foreign("A", 0, "t").unwrap() && !m.foreign("AB", 4, "inny").unwrap());
-        assert_eq!((b.relative("A/B/mój"), b.relative("A/y"), b.full("z"), all.full("z")), ("mój".into(), "/A/y".into(), "A/B/z".into(), "z".into()));
+        assert_eq!((b.relative("A/B/mine"), b.relative("A/y"), b.full("z"), all.full("z")), ("mine".into(), "/A/y".into(), "A/B/z".into(), "z".into()));
 
-        // Folder usunięty i założony od nowa to inny folder: stare połączenie nic już nie robi.
+        // A folder deleted and created again is a different folder: the old connection does nothing any more.
         m.commit(&all, "t", &m.delete_ops("A/B").unwrap()).unwrap();
         assert!(m.changes(&b, 0).is_err() && c(&b, "A/B/n", 0, file(4)).is_err() && m.changes(&a, 0).is_ok());
         c(&all, "A/B", 0, dir()).unwrap();
@@ -1168,7 +1176,7 @@ mod tests {
         assert!(m.trash("").unwrap().is_empty());
     }
 
-    /// Baza serwera 0.1/0.2 z trzema bibliotekami; `layout` 0 nie ma jeszcze kolumn kosza.
+    /// A server database from 0.1/0.2 with three libraries; `layout` 0 does not have the trash columns yet.
     fn old_server(p: &Path, layout: i64) {
         let c = Connection::open(p).unwrap();
         c.execute_batch(
@@ -1181,7 +1189,7 @@ mod tests {
                 device TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(lib, rev)) WITHOUT ROWID;
              CREATE INDEX history_path ON history(lib, path);",
         ).unwrap();
-        for (id, name, rev) in [(1, "Dom", 4), (2, "dom", 1), (5, "a/b:", 0)] {
+        for (id, name, rev) in [(1, "Home", 4), (2, "home", 1), (5, "a/b:", 0)] {
             c.execute("INSERT INTO libraries VALUES(?, ?, ?, ?)", params![id, name, [id as u8; 16], rev]).unwrap();
         }
         let blob = |x: Option<Content>| x.map(|c| postcard::to_stdvec(&c).unwrap());
@@ -1203,36 +1211,38 @@ mod tests {
             old_server(&p, layout);
             let m = Meta::open(&p).unwrap();
             let names = |p: &str| m.list(p).unwrap().unwrap().into_iter().map(|x| x.0).collect::<Vec<_>>();
-            assert_eq!(names(""), ["Dom", "a_b_", "dom (2)"]);
-            assert_eq!((names("Dom"), names("dom (2)")), (vec!["Żuk".to_string()], vec!["b".to_string()]));
-            assert_eq!(m.trash("").unwrap().iter().map(|v| v.path.as_str()).collect::<Vec<_>>(), ["Dom/a"]);
-            assert_eq!(m.versions("Dom/a").unwrap().iter().filter(|v| v.until.is_some()).count(), 2);
+            assert_eq!(names(""), ["Home", "a_b_", "home (2)"]);
+            assert_eq!((names("Home"), names("home (2)")), (vec!["Żuk".to_string()], vec!["b".to_string()]));
+            assert_eq!(m.trash("").unwrap().iter().map(|v| v.path.as_str()).collect::<Vec<_>>(), ["Home/a"]);
+            assert_eq!(m.versions("Home/a").unwrap().iter().filter(|v| v.until.is_some()).count(), 2);
             assert_eq!(m.live_blocks().unwrap().len(), 4);
 
-            // Dotychczasowy klient widzi ten sam identyfikator i te same rewizje.
-            let (dom, last) = m.mount("Dom").unwrap();
-            assert_eq!((dom.path.as_str(), dom.id, last - dom.offset), ("Dom", [1; 16], 4));
+            // An existing client sees the same identifier and the same revisions.
+            let (dom, last) = m.mount("Home").unwrap();
+            assert_eq!((dom.path.as_str(), dom.id, last - dom.offset), ("Home", [1; 16], 4));
             assert_eq!(m.changes(&dom, dom.offset + 3).unwrap().0.iter().map(|c| c.rev - dom.offset).collect::<Vec<_>>(), [4]);
-            let (two, last) = m.mount("dom").unwrap();
-            assert_eq!((two.path.as_str(), two.id, last - two.offset), ("dom (2)", [2; 16], 1));
+            let (two, last) = m.mount("home").unwrap();
+            assert_eq!((two.path.as_str(), two.id, last - two.offset), ("home (2)", [2; 16], 1));
             let (empty, last) = m.mount("a/b:").unwrap();
             assert_eq!((empty.path.as_str(), last), ("a_b_", 0));
-            // Zmiana w jednym folderze nie rusza rewizji drugiego, a nowe numery są większe od starych.
-            let r = m.commit(&two, "t", &[Op { path: "dom (2)/n".into(), base: 0, content: file(5) }]).unwrap();
-            assert!(r.before - two.offset == 1 && r.after > last && m.last("Dom").unwrap() - dom.offset == 4);
+            // A change in one folder does not move the revision of the other, and the new numbers are larger than
+            // the old ones.
+            let r = m.commit(&two, "t", &[Op { path: "home (2)/n".into(), base: 0, content: file(5) }]).unwrap();
+            assert!(r.before - two.offset == 1 && r.after > last && m.last("Home").unwrap() - dom.offset == 4);
 
-            // Klient sprzed 0.3 z nową nazwą dostaje folder główny, a znaną nazwę folderu rozpoznaje.
-            let (new, rev) = m.mount("nowa").unwrap();
-            assert_eq!((new.path.as_str(), rev, new.id), ("nowa", 0, m.mount("nowa").unwrap().0.id));
-            assert_eq!(m.mount("/nowa").unwrap().0.path, "nowa");
+            // A client from before 0.3 with a new name gets a top-level folder, and it recognizes a known folder
+            // name.
+            let (new, rev) = m.mount("fresh").unwrap();
+            assert_eq!((new.path.as_str(), rev, new.id), ("fresh", 0, m.mount("fresh").unwrap().0.id));
+            assert_eq!(m.mount("/fresh").unwrap().0.path, "fresh");
             assert_eq!(m.last("").unwrap(), r.after + 1);
-            m.commit(&Mount::default(), "t", &m.delete_ops("nowa").unwrap()).unwrap();
-            assert!(m.mount("nowa").is_err(), "usunięty folder nie wraca sam");
+            m.commit(&Mount::default(), "t", &m.delete_ops("fresh").unwrap()).unwrap();
+            assert!(m.mount("fresh").is_err(), "a deleted folder does not come back by itself");
             drop(m);
 
-            // Kopia sprzed zmiany jest kompletna i sama daje się otworzyć.
-            assert_eq!(Meta::open(&d.path().join(format!("m.db.uklad{layout}"))).unwrap().trash("").unwrap().len(), 1);
-            // Starszy program nie rusza nowszych danych.
+            // The copy from before the change is complete and can be opened on its own.
+            assert_eq!(Meta::open(&d.path().join(format!("m.db.layout{layout}"))).unwrap().trash("").unwrap().len(), 1);
+            // An older program does not touch newer data.
             Connection::open(&p).unwrap().pragma_update(None, "user_version", SCHEMA + 1).unwrap();
             assert!(Meta::open(&p).is_err());
         }
@@ -1251,10 +1261,10 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         assert_eq!(m.live_blocks().unwrap().len(), 3);
         assert_eq!(m.prune(now + 50, 100, 100).unwrap(), 0);
-        assert_eq!(m.prune(now + 50, 100, 10).unwrap(), 1, "tylko stara wersja a");
+        assert_eq!(m.prune(now + 50, 100, 10).unwrap(), 1, "only the old version of a");
         assert_eq!(m.trash("").unwrap().len(), 1);
-        assert_eq!(m.prune(now + 500, 100, 10).unwrap(), 1, "kosz po terminie");
-        assert_eq!(m.live_blocks().unwrap(), HashSet::from([[2; 32]]), "bieżący plik zostaje zawsze");
+        assert_eq!(m.prune(now + 500, 100, 10).unwrap(), 1, "trash past its time");
+        assert_eq!(m.live_blocks().unwrap(), HashSet::from([[2; 32]]), "a current file always stays");
         assert!(m.clock_is_sane(now).unwrap() && !m.clock_is_sane(now + 90 * 86400).unwrap());
     }
 }

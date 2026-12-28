@@ -4,7 +4,7 @@ version = "0.5.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/damiankozuszek/broccolino"
-description = "Szybki silnik synchronizacji plików"
+description = "Fast file synchronization with a server of your own"
 
 [lib]
 name = "broccolino"
@@ -20,6 +20,12 @@ path = "src/bin/client.rs"
 [[bin]]
 name = "broc-tray"
 path = "src/bin/tray.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+# The windows and the tray icon. Without them (`--no-default-features`) only `broc` and `broc-server` are built.
+desktop = ["dep:egui", "dep:egui-winit", "dep:pollster", "dep:rfd", "dep:softbuffer", "dep:tray-icon"]
 
 [dependencies]
 anstream = "1"
@@ -27,29 +33,40 @@ anyhow = "1"
 base64 = "0.23"
 blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "string"] }
+egui = { version = "0.38", default-features = false, features = ["default_fonts"], optional = true }
+egui-winit = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "wayland", "x11"], optional = true }
 fastcdc = "3"
 getrandom = "0.2"
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "rustls", "ring", "webpki-roots"] }
 notify = "6"
+pollster = { version = "1", optional = true }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rayon = "1"
+rfd = { version = "0.18", default-features = false, features = ["wayland", "xdg-portal"], optional = true }
 ring = "0.17"
 rpassword = "8.0.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sys-locale = "0.3"
+softbuffer = { version = "0.4", optional = true }
 snow = { version = "0.9", features = ["ring-resolver"] }
 webpki-roots = "1"
 tiny_http = { version = "0.12", default-features = false }
 zstd = "0.13"
+
+[target.'cfg(not(windows))'.dependencies]
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.62", default-features = false, features = ["std", "Foundation", "Foundation_Collections", "Security_Cryptography", "Storage_Provider", "Storage_Search", "Storage_Streams"] }
 
 [dev-dependencies]
+egui_kittest = { version = "0.38", default-features = false }
+png = "0.18"
 tempfile = "3"
 
 [profile.release]

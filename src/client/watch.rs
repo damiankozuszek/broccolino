@@ -7,20 +7,20 @@ use std::time::{Duration, Instant};
 enum Event {
     Local(String),
     Remote(u64),
-    /// Kompletne zmiany następujące po podanej rewizji.
+    /// Complete changes that follow the given revision.
     Pushed(u64, transfer::Page),
     Rescan,
 }
 
-/// Cisza po ostatnim zdarzeniu, po której ruszamy, oraz maksymalne oczekiwanie.
+/// The silence after the last event after which we start, and the longest wait.
 const QUIET: Duration = Duration::from_millis(100);
 const MAX_WAIT: Duration = Duration::from_secs(1);
-/// Zdarzenia systemu plików bywają gubione, więc co jakiś czas sprawdzamy wszystko.
+/// File system events sometimes get lost, so we check everything once in a while.
 const FULL_SCAN: Duration = Duration::from_secs(600);
-/// Co ile sprawdzamy, czy na koncie zwolniło się miejsce.
+/// How often we check whether space was freed on the account.
 const OVER_QUOTA: Duration = Duration::from_secs(30);
 
-/// Osobne połączenie, którym serwer natychmiast zgłasza nowe rewizje.
+/// A separate connection on which the server announces new revisions immediately.
 fn listen(cfg: Config, tx: Sender<Event>) {
     loop {
         let r = (|| -> Result<()> {
@@ -44,7 +44,7 @@ fn listen(cfg: Config, tx: Sender<Event>) {
             }
         })();
         let Err(e) = r else { continue };
-        // Serwer odmówił, np. bo ktoś usunął ten folder: niech zgłosi to główna pętla.
+        // The server refused, e.g. because somebody deleted this folder: let the main loop report it.
         let refused = !e.chain().any(|c| c.is::<std::io::Error>());
         if e.is::<std::sync::mpsc::SendError<Event>>() || (refused && tx.send(Event::Remote(u64::MAX)).is_err()) {
             return;
@@ -54,7 +54,7 @@ fn listen(cfg: Config, tx: Sender<Event>) {
 }
 
 impl Client {
-    /// Synchronizuje na bieżąco. `report` dostaje wynik każdego cyklu; false kończy pracę.
+    /// Keeps synchronizing. `report` gets the result of every cycle; false ends the work.
     pub fn watch(&mut self, mut report: impl FnMut(Result<Stats>, &[&str]) -> bool) -> Result<()> {
         let (tx, rx) = channel();
         let (root, ltx) = (self.root.clone(), tx.clone());
@@ -73,12 +73,12 @@ impl Client {
             for p in e.paths {
                 let Ok(rel) = p.strip_prefix(&root) else { continue };
                 let parts: Option<Vec<&str>> = rel.iter().map(|c| c.to_str()).collect();
-                // Ktoś zmienił ustawienie w menu przy zegarze.
+                // Somebody changed the setting in the tray menu.
                 if parts.as_deref().is_some_and(|v| v == [META_DIR, KEEP_ALL]) {
                     let _ = ltx.send(Event::Rescan);
                 }
                 let Some(parts) = parts.filter(|v| !v.is_empty() && !v[0].eq_ignore_ascii_case(META_DIR)) else { continue };
-                // Zmiana wewnątrz katalogu zgłasza też sam katalog; to nic nie wnosi.
+                // A change inside a directory also reports the directory itself; that adds nothing.
                 if content && p.is_dir() {
                     continue;
                 }
@@ -92,7 +92,7 @@ impl Client {
         let (mut full, mut pull, mut paths) = (true, true, BTreeSet::new());
         let (mut last_full, mut last_over, mut backoff) = (Instant::now(), Instant::now(), Duration::from_secs(1));
         loop {
-            // Przed odbiorem, nie po ciszy: sygnały podtrzymania z serwera przychodzą częściej.
+            // Before receiving, not after a silence: keep-alive signals from the server come more often.
             if !self.over.is_empty() && last_over.elapsed() >= OVER_QUOTA {
                 paths.append(&mut self.over);
                 last_over = Instant::now();
@@ -150,7 +150,7 @@ impl Client {
                     }
                     Event::Rescan => full = true,
                 }
-                // Na zmianę z serwera nie czekamy: jest już kompletna.
+                // We do not wait for a change from the server: it is already complete.
                 if (now && paths.is_empty()) || start.elapsed() > MAX_WAIT {
                     break;
                 }

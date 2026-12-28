@@ -1,4 +1,4 @@
-//! Dysk wirtualny istnieje tylko w Windows; tutaj typ, którego nie da się utworzyć.
+//! The virtual drive exists only in Windows; here it is a type that cannot be created.
 use super::*;
 
 pub enum Cloud {}
@@ -16,7 +16,7 @@ pub fn changed(_: &Path) -> bool {
 }
 
 pub fn register(_: &Path, _: bool) -> Result<()> {
-    bail!("dysk wirtualny działa tylko w Windows")
+    bail!("the virtual drive works only in Windows")
 }
 
 pub fn unregister(root: &Path) -> Result<()> {

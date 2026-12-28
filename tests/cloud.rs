@@ -1,5 +1,5 @@
-//! Dysk wirtualny. Pliki czyta i zmienia osobny proces, bo tylko dla cudzych programów
-//! system pobiera treść sam; tak samo jak dla Eksploratora i Worda.
+//! The virtual drive. A separate process reads and changes the files, because only for other programs
+//! does the system download the content by itself, as it does for Explorer and Word.
 #![cfg(windows)]
 use broccolino::client::{init, init_virtual, leave_virtual, set_keep_all, Client, Config, Stats};
 use broccolino::server::{Keep, Server};
@@ -47,13 +47,13 @@ impl Drop for Env {
     fn drop(&mut self) {
         for r in &self.roots {
             if let Err(e) = leave_virtual(r) {
-                eprintln!("nie odłączono {}: {e:#}", r.display());
+                eprintln!("not disconnected: {}: {e:#}", r.display());
             }
         }
     }
 }
 
-/// Uruchamia polecenie w osobnym procesie.
+/// Runs a command in a separate process.
 fn other(what: &str, p: &Path) -> Result<Vec<u8>, String> {
     let out = tempfile::NamedTempFile::new().unwrap();
     let o = Command::new(std::env::current_exe().unwrap())
@@ -65,34 +65,34 @@ fn other(what: &str, p: &Path) -> Result<Vec<u8>, String> {
 }
 
 #[test]
-#[ignore = "uruchamiany przez inne testy"]
+#[ignore = "run by the other tests"]
 fn other_process() {
     let Some(p) = std::env::var_os("PLIK").map(PathBuf::from) else { return };
     let out = std::env::var_os("WYNIK").unwrap();
     match std::env::var("CO").unwrap().split_once(':').unwrap() {
-        ("czytaj", _) => fs::write(out, fs::read(p).unwrap()).unwrap(),
-        ("koniec", n) => {
+        ("read", _) => fs::write(out, fs::read(p).unwrap()).unwrap(),
+        ("end", n) => {
             let mut f = fs::File::open(p).unwrap();
             std::io::Seek::seek(&mut f, std::io::SeekFrom::End(-n.parse::<i64>().unwrap())).unwrap();
             let mut b = Vec::new();
             std::io::Read::read_to_end(&mut f, &mut b).unwrap();
             fs::write(out, b).unwrap();
         }
-        ("dopisz", t) => {
+        ("append", t) => {
             let mut f = fs::File::options().append(true).open(p).unwrap();
-            // Windows odrzuca pierwsze dopisanie do pliku, którego treść dopiero przy nim pobiera.
+            // Windows refuses the first append to a file whose content it is only just downloading.
             if let Err(e) = std::io::Write::write_all(&mut f, t.as_bytes()) {
                 assert_eq!(e.raw_os_error(), Some(1450));
                 std::io::Write::write_all(&mut f, t.as_bytes()).unwrap();
             }
         }
-        ("zapisz", t) => fs::write(p, t).unwrap(),
-        ("drzewo", _) => fs::write(out, serde_json::to_vec(&tree(&p)).unwrap()).unwrap(),
+        ("write", t) => fs::write(p, t).unwrap(),
+        ("tree", _) => fs::write(out, serde_json::to_vec(&tree(&p)).unwrap()).unwrap(),
         x => panic!("{x:?}"),
     }
 }
 
-/// Ścieżka -> skrót treści (None dla katalogu).
+/// Path -> hash of the content (None for a directory).
 fn tree(root: &Path) -> Tree {
     fn go(root: &Path, d: &Path, out: &mut Tree) {
         for e in fs::read_dir(d).unwrap().flatten() {
@@ -114,12 +114,12 @@ fn tree(root: &Path) -> Tree {
     out
 }
 fn seen(root: &Path) -> Tree {
-    serde_json::from_slice(&other("drzewo:", root).unwrap()).unwrap()
+    serde_json::from_slice(&other("tree:", root).unwrap()).unwrap()
 }
 fn online(p: &Path) -> bool {
     fs::symlink_metadata(p).unwrap().file_attributes() & ONLINE_ONLY != 0
 }
-/// Po odczycie Windows zdejmuje oznaczenie z pliku z opóźnieniem kilkudziesięciu milisekund.
+/// After a read, Windows takes the mark off the file with a delay of some tens of milliseconds.
 fn on_disk(p: &Path) -> bool {
     let start = Instant::now();
     while online(p) && start.elapsed() < Duration::from_secs(5) {
@@ -135,7 +135,7 @@ fn bytes(seed: u64, n: usize) -> Vec<u8> {
     blake3::Hasher::new().update(&seed.to_le_bytes()).finalize_xof().fill(&mut v);
     v
 }
-/// Synchronizuje, aż pobiorą się pliki wybrane „na stałe”.
+/// Synchronizes until the files chosen to stay are downloaded.
 fn settle(c: &mut Client) -> Stats {
     let s = c.sync().unwrap();
     let start = Instant::now();
@@ -151,35 +151,35 @@ fn files_arrive_when_opened() {
     let mut e = Env::new();
     let ((mut a, ra), (mut b, rb)) = (e.client("a", false), e.client("b", true));
     let big = bytes(1, 200_000_000);
-    fs::create_dir_all(ra.join("Zdjęcia/2026")).unwrap();
-    fs::create_dir(ra.join("pusty")).unwrap();
-    fs::write(ra.join("Zdjęcia/2026/film.bin"), &big).unwrap();
-    fs::write(ra.join("notatka.txt"), "żółć").unwrap();
-    fs::write(ra.join("zero"), "").unwrap();
+    fs::create_dir_all(ra.join("Photos/2026")).unwrap();
+    fs::create_dir(ra.join("empty")).unwrap();
+    fs::write(ra.join("Photos/2026/film.bin"), &big).unwrap();
+    fs::write(ra.join("note.txt"), "żółć").unwrap();
+    fs::write(ra.join("nothing"), "").unwrap();
     a.sync().unwrap();
     let s = b.sync().unwrap();
     assert_eq!((s.downloaded_files, s.bytes_down), (3, 0), "{s:?}");
-    let film = rb.join("Zdjęcia/2026/film.bin");
-    for p in ["Zdjęcia/2026/film.bin", "notatka.txt"] {
+    let film = rb.join("Photos/2026/film.bin");
+    for p in ["Photos/2026/film.bin", "note.txt"] {
         let (x, y) = (fs::metadata(ra.join(p)).unwrap(), fs::metadata(rb.join(p)).unwrap());
         assert_eq!((x.len(), x.modified().unwrap()), (y.len(), y.modified().unwrap()));
         assert!(online(&rb.join(p)));
     }
-    // Program czyta koniec dużego pliku, a potem całość.
+    // A program reads the end of a big file, and then all of it.
     let start = Instant::now();
-    assert_eq!(other("koniec:100", &film).unwrap(), &big[big.len() - 100..]);
-    println!("koniec 200 MB: {:?}", start.elapsed());
+    assert_eq!(other("end:100", &film).unwrap(), &big[big.len() - 100..]);
+    println!("end 200 MB: {:?}", start.elapsed());
     let start = Instant::now();
-    assert!(other("czytaj:", &film).unwrap() == big);
-    println!("całe 200 MB: {:?}", start.elapsed());
+    assert!(other("read:", &film).unwrap() == big);
+    println!("all 200 MB: {:?}", start.elapsed());
     assert_eq!(tree(&ra), seen(&rb));
     assert!(on_disk(&film));
-    // Samo pobranie treści to nie zmiana.
+    // Downloading the content alone is not a change.
     assert_eq!(b.sync().unwrap(), Stats::default());
     assert_eq!(a.sync().unwrap(), Stats::default());
 }
 
-/// Pliki o różnych rozmiarach w jednym folderze: ich opisy mają różną długość.
+/// Files of different sizes in one folder: their descriptions have different lengths.
 #[test]
 fn mixed_sizes_in_one_folder() {
     let mut e = Env::new();
@@ -197,7 +197,7 @@ fn mixed_sizes_in_one_folder() {
     assert_eq!(b.sync().unwrap(), Stats::default());
 }
 
-/// Jeden program zamyka duży plik w trakcie pobierania, a drugi właśnie go otwiera.
+/// One program closes a big file while it is being downloaded, and another is just opening it.
 #[test]
 fn abandoned_download_does_not_hurt_others() {
     let mut e = Env::new();
@@ -210,9 +210,9 @@ fn abandoned_download_does_not_hurt_others() {
     for i in 0..6 {
         let p = rb.join(format!("{i}"));
         let q = p.clone();
-        let first = std::thread::spawn(move || other("koniec:100", &q).unwrap());
+        let first = std::thread::spawn(move || other("end:100", &q).unwrap());
         std::thread::sleep(Duration::from_millis(i * 15));
-        assert!(other("czytaj:", &p).unwrap() == bytes(i, 50_000_000));
+        assert!(other("read:", &p).unwrap() == bytes(i, 50_000_000));
         assert_eq!(first.join().unwrap().len(), 100);
     }
 }
@@ -227,90 +227,90 @@ fn changes_travel_both_ways() {
     }
     a.sync().unwrap();
     b.sync().unwrap();
-    // Dopisanie do pliku, którego nie ma na dysku; nadpisanie; nowy plik; przenosiny; usunięcie.
-    other("dopisz:koniec", &rb.join("d0/0.bin")).unwrap();
-    other("zapisz:krótko", &rb.join("d0/3.bin")).unwrap();
-    other("zapisz:nowy", &rb.join("d1/nowy.txt")).unwrap();
-    fs::rename(rb.join("d2"), rb.join("d1/przeniesiony")).unwrap();
-    fs::rename(rb.join("d0/6.bin"), rb.join("d0/szósty.bin")).unwrap();
+    // Appending to a file that is not on the disk; overwriting; a new file; a move; a deletion.
+    other("append:end", &rb.join("d0/0.bin")).unwrap();
+    other("write:short", &rb.join("d0/3.bin")).unwrap();
+    other("write:new", &rb.join("d1/new.txt")).unwrap();
+    fs::rename(rb.join("d2"), rb.join("d1/moved")).unwrap();
+    fs::rename(rb.join("d0/6.bin"), rb.join("d0/sixth.bin")).unwrap();
     fs::remove_file(rb.join("d0/9.bin")).unwrap();
     let s = b.sync().unwrap();
     assert!(s.bytes_up < 101_000 && s.conflicts == 0 && b.pending().is_empty(), "{s:?} {:?}", b.pending());
-    assert!(online(&rb.join("d1/przeniesiony/2.bin")) && online(&rb.join("d0/szósty.bin")));
+    assert!(online(&rb.join("d1/moved/2.bin")) && online(&rb.join("d0/sixth.bin")));
     a.sync().unwrap();
     let t = tree(&ra);
-    assert_eq!(t["d0/0.bin"], Some(*blake3::hash(&[bytes(0, 100_000), b"koniec".to_vec()].concat()).as_bytes()));
+    assert_eq!(t["d0/0.bin"], Some(*blake3::hash(&[bytes(0, 100_000), b"end".to_vec()].concat()).as_bytes()));
     assert_eq!(t, seen(&rb));
 
-    // Pobrany plik dostaje nową treść od razu, a niepobrany tylko nowy opis.
-    fs::write(ra.join("d0/0.bin"), "nowa wersja").unwrap();
-    fs::write(ra.join("d1/1.bin"), "też nowa").unwrap();
+    // A downloaded file gets its new content at once, and one that was not downloaded only a new description.
+    fs::write(ra.join("d0/0.bin"), "new version").unwrap();
+    fs::write(ra.join("d1/1.bin"), "new as well").unwrap();
     a.sync().unwrap();
     let (mut c, rc) = e.client("c", true);
     c.sync().unwrap();
-    other("czytaj:", &rc.join("d0/0.bin")).unwrap();
-    fs::write(ra.join("d0/0.bin"), "jeszcze nowsza").unwrap();
-    fs::write(ra.join("d1/1.bin"), "też nowsza").unwrap();
+    other("read:", &rc.join("d0/0.bin")).unwrap();
+    fs::write(ra.join("d0/0.bin"), "still newer").unwrap();
+    fs::write(ra.join("d1/1.bin"), "newer too").unwrap();
     a.sync().unwrap();
     c.sync().unwrap();
     assert!(!online(&rc.join("d0/0.bin")) && online(&rc.join("d1/1.bin")));
     b.sync().unwrap();
     assert_eq!((tree(&ra), tree(&ra)), (seen(&rb), seen(&rc)));
 
-    // Edycja tego samego pliku po obu stronach zostawia obie wersje.
-    fs::write(ra.join("d0/0.bin"), "wersja a").unwrap();
-    other("zapisz:wersja c", &rc.join("d0/0.bin")).unwrap();
+    // Editing the same file on both sides leaves both versions.
+    fs::write(ra.join("d0/0.bin"), "version a").unwrap();
+    other("write:version c", &rc.join("d0/0.bin")).unwrap();
     a.sync().unwrap();
     assert_eq!(c.sync().unwrap().conflicts, 1);
     a.sync().unwrap();
     assert_eq!(tree(&ra), seen(&rc));
-    assert_eq!(tree(&ra).keys().filter(|k| k.contains("konflikt")).count(), 1);
+    assert_eq!(tree(&ra).keys().filter(|k| k.contains("conflict")).count(), 1);
 }
 
 #[test]
 fn explorer_menu_decides_what_stays() {
     let mut e = Env::new();
     let ((mut a, ra), (mut b, rb)) = (e.client("a", false), e.client("b", true));
-    fs::create_dir(ra.join("Umowy")).unwrap();
+    fs::create_dir(ra.join("Contracts")).unwrap();
     for i in 0..30 {
-        fs::write(ra.join(format!("Umowy/{i}.txt")), bytes(i, 50_000)).unwrap();
+        fs::write(ra.join(format!("Contracts/{i}.txt")), bytes(i, 50_000)).unwrap();
     }
-    fs::write(ra.join("inny.txt"), "x").unwrap();
+    fs::write(ra.join("other.txt"), "x").unwrap();
     a.sync().unwrap();
     b.sync().unwrap();
-    // „Zawsze zachowuj na tym urządzeniu” na folderze: Eksplorator oznacza też całą zawartość.
-    attrib("+p", &rb.join("Umowy"));
-    (0..30).for_each(|i| attrib("+p", &rb.join(format!("Umowy/{i}.txt"))));
+    // “Always keep on this device” on a folder: Explorer marks everything inside too.
+    attrib("+p", &rb.join("Contracts"));
+    (0..30).for_each(|i| attrib("+p", &rb.join(format!("Contracts/{i}.txt"))));
     settle(&mut b);
-    (0..30).for_each(|i| assert!(!online(&rb.join(format!("Umowy/{i}.txt")))));
-    assert!(online(&rb.join("inny.txt")));
-    // Nowy i zmieniony plik w takim folderze też jest od razu lokalnie.
-    fs::write(ra.join("Umowy/nowa.txt"), "nowa").unwrap();
-    fs::write(ra.join("Umowy/1.txt"), "zmieniona").unwrap();
+    (0..30).for_each(|i| assert!(!online(&rb.join(format!("Contracts/{i}.txt")))));
+    assert!(online(&rb.join("other.txt")));
+    // A new and a changed file in such a folder is local at once as well.
+    fs::write(ra.join("Contracts/new.txt"), "new").unwrap();
+    fs::write(ra.join("Contracts/1.txt"), "changed").unwrap();
     a.sync().unwrap();
     settle(&mut b);
-    assert_eq!(fs::read(rb.join("Umowy/nowa.txt")).unwrap(), b"nowa");
-    assert_eq!(fs::read(rb.join("Umowy/1.txt")).unwrap(), b"zmieniona");
-    // „Zwolnij miejsce”: treść znika z dysku, ale plik zostaje i nadal da się go otworzyć.
-    let p = rb.join("Umowy/1.txt");
+    assert_eq!(fs::read(rb.join("Contracts/new.txt")).unwrap(), b"new");
+    assert_eq!(fs::read(rb.join("Contracts/1.txt")).unwrap(), b"changed");
+    // “Free up space”: the content leaves the disk, but the file stays and can still be opened.
+    let p = rb.join("Contracts/1.txt");
     attrib("-p", &p);
     attrib("+u", &p);
     settle(&mut b);
     assert!(online(&p));
-    assert_eq!(other("czytaj:", &p).unwrap(), b"zmieniona");
+    assert_eq!(other("read:", &p).unwrap(), b"changed");
     settle(&mut b);
-    assert!(on_disk(&p), "otwarty plik ma zostać na dysku");
-    // Niewysłanej zmiany nie wolno się pozbyć.
-    other("zapisz:niewysłane", &p).unwrap();
+    assert!(on_disk(&p), "an open file has to stay on the disk");
+    // A change that has not been sent must not be given up.
+    other("write:not sent", &p).unwrap();
     attrib("+u", &p);
     settle(&mut b);
     settle(&mut b);
     a.sync().unwrap();
-    assert_eq!(fs::read_to_string(ra.join("Umowy/1.txt")).unwrap(), "niewysłane");
+    assert_eq!(fs::read_to_string(ra.join("Contracts/1.txt")).unwrap(), "not sent");
     assert_eq!(tree(&ra), seen(&rb));
 }
 
-/// Dwa dyski wirtualne i zwykły folder zmieniają losowo to samo drzewo.
+/// Two virtual drives and an ordinary folder change the same tree at random.
 fn chaos(seed: u64) {
     let mut e = Env::new();
     let mut v = [e.client("a", true), e.client("b", true), e.client("c", false)];
@@ -327,25 +327,25 @@ fn chaos(seed: u64) {
         fs::create_dir_all(q.parent().unwrap()).unwrap();
         match next(9) {
             0 | 1 => drop(fs::write(&p, bytes(next(1 << 30) as u64, next(300_000)))),
-            2 if p.is_file() => drop(other(&format!("dopisz:{step}"), &p).unwrap()),
+            2 if p.is_file() => drop(other(&format!("append:{step}"), &p).unwrap()),
             3 => drop(fs::rename(&p, &q)),
             4 => drop(fs::remove_file(&p)),
-            5 if p.is_file() => drop(other("czytaj:", &p).unwrap()),
+            5 if p.is_file() => drop(other("read:", &p).unwrap()),
             6 if p.is_file() => attrib(["+p", "-p"][next(2)], &p),
             7 if p.is_file() => ["-p", "+u"].iter().for_each(|a| attrib(a, &p)),
             _ => drop(c.sync().unwrap()),
         }
     }
-    // Kolejne okrążenia, aż wszystkie strony przestaną cokolwiek zmieniać.
+    // More rounds, until no side changes anything any more.
     for round in 0.. {
-        assert!(round < 20, "ziarno {seed}: brak zbieżności");
+        assert!(round < 20, "seed {seed}: it does not converge");
         let quiet = v.iter_mut().map(|(c, _)| settle(c) == Stats::default() && c.pending().is_empty()).fold(true, |a, b| a & b);
         if quiet {
             break;
         }
     }
     let t: Vec<Tree> = v.iter().map(|(_, r)| seen(r)).collect();
-    assert!(t[0] == t[2] && t[1] == t[2], "ziarno {seed}: {:#?}", t.iter().map(|t| t.keys().collect::<Vec<_>>()).collect::<Vec<_>>());
+    assert!(t[0] == t[2] && t[1] == t[2], "seed {seed}: {:#?}", t.iter().map(|t| t.keys().collect::<Vec<_>>()).collect::<Vec<_>>());
     drop(v);
 }
 
@@ -355,9 +355,9 @@ fn chaos_few() {
 }
 
 #[test]
-#[ignore = "długi: cargo test --release --test cloud chaos_many -- --ignored"]
+#[ignore = "long: cargo test --release --test cloud chaos_many -- --ignored"]
 fn chaos_many() {
-    // Zwykłe wątki: silnik sam używa puli rayon i nie może w niej czekać na inne scenariusze.
+    // Ordinary threads: the engine uses the rayon pool itself and must not wait in it for other scenarios.
     let next = std::sync::atomic::AtomicU64::new(100);
     std::thread::scope(|s| {
         for _ in 0..6 {
@@ -371,7 +371,7 @@ fn chaos_many() {
     });
 }
 
-/// „Trzymaj wszystko na tym komputerze”: także to, co pojawi się później w głównym folderze.
+/// “Keep everything on this computer”: also what appears later in the main folder.
 #[test]
 fn keep_everything_here() {
     let mut e = Env::new();
@@ -388,25 +388,25 @@ fn keep_everything_here() {
     for n in ["x", "y", "d/z"] {
         assert!(!online(&rb.join(n)), "{n}");
     }
-    // Wyjątek wybrany w menu Eksploratora zostaje wyjątkiem, a nowe rzeczy pobierają się same.
+    // An exception chosen in the Explorer menu stays one, and new things are downloaded by themselves.
     attrib("+u", &rb.join("y"));
     attrib("+u", &rb.join("d"));
     attrib("+u", &rb.join("d/z"));
     settle(&mut b);
-    fs::create_dir(ra.join("nowy")).unwrap();
-    fs::write(ra.join("nowy/n"), bytes(2, 60_000)).unwrap();
+    fs::create_dir(ra.join("new")).unwrap();
+    fs::write(ra.join("new/n"), bytes(2, 60_000)).unwrap();
     fs::write(ra.join("d/n"), bytes(3, 60_000)).unwrap();
     a.sync().unwrap();
     settle(&mut b);
     settle(&mut b);
     assert!(online(&rb.join("y")) && online(&rb.join("d/z")) && online(&rb.join("d/n")));
-    assert!(!online(&rb.join("nowy/n")) && !online(&rb.join("x")));
-    // Wyłączenie niczego nie usuwa z dysku; kolejne nowości są już tylko na serwerze.
+    assert!(!online(&rb.join("new/n")) && !online(&rb.join("x")));
+    // Turning it off removes nothing from the disk; later news stays only on the server.
     set_keep_all(&rb, false).unwrap();
-    fs::write(ra.join("późny"), bytes(4, 60_000)).unwrap();
+    fs::write(ra.join("late"), bytes(4, 60_000)).unwrap();
     a.sync().unwrap();
     settle(&mut b);
-    assert!(!online(&rb.join("x")) && online(&rb.join("późny")));
+    assert!(!online(&rb.join("x")) && online(&rb.join("late")));
     assert_eq!(tree(&ra), seen(&rb));
 }
 
@@ -419,22 +419,22 @@ fn restart_offline_and_leaving() {
     fs::write(ra.join("d/b.txt"), "bbb").unwrap();
     a.sync().unwrap();
     b.sync().unwrap();
-    assert_eq!(other("czytaj:", &rb.join("d/a.txt")).unwrap(), b"aaa");
+    assert_eq!(other("read:", &rb.join("d/a.txt")).unwrap(), b"aaa");
     drop(b);
-    // Program nie działa: pobrany plik się otwiera, niepobrany zgłasza błąd zamiast wisieć.
-    assert_eq!(other("czytaj:", &rb.join("d/a.txt")).unwrap(), b"aaa");
+    // The program is not running: a downloaded file opens, and another reports an error instead of hanging.
+    assert_eq!(other("read:", &rb.join("d/a.txt")).unwrap(), b"aaa");
     let start = Instant::now();
-    assert!(other("czytaj:", &rb.join("d/b.txt")).is_err());
+    assert!(other("read:", &rb.join("d/b.txt")).is_err());
     assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     fs::rename(rb.join("d/b.txt"), rb.join("b2.txt")).unwrap();
     let mut b = Client::open(&rb).unwrap();
     assert_eq!(b.sync().unwrap().bytes_up, 0);
-    assert_eq!(other("czytaj:", &rb.join("b2.txt")).unwrap(), b"bbb");
+    assert_eq!(other("read:", &rb.join("b2.txt")).unwrap(), b"bbb");
     fs::write(ra.join("c.txt"), "ccc").unwrap();
     a.sync().unwrap();
     b.sync().unwrap();
     drop(b);
-    // Odłączenie zostawia to, co jest na dysku, i niczego nie kasuje na serwerze.
+    // Disconnecting leaves what is on the disk and deletes nothing on the server.
     leave_virtual(&rb).unwrap();
     e.roots.clear();
     assert_eq!(tree(&rb).keys().collect::<Vec<_>>(), ["b2.txt", "d", "d/a.txt"]);
@@ -442,22 +442,22 @@ fn restart_offline_and_leaving() {
     assert_eq!(tree(&ra).len(), 4);
 }
 
-/// Odłączanie przerwane w połowie, np. zanikiem prądu, nie może skasować plików na serwerze.
+/// Disconnecting that was broken off halfway, e.g. by a power cut, must not delete files on the server.
 #[test]
 fn interrupted_leaving_is_harmless() {
     let mut e = Env::new();
     let ((mut a, ra), (mut b, rb)) = (e.client("a", false), e.client("b", true));
-    (0..10).for_each(|i| fs::write(ra.join(format!("{i}.txt")), "treść").unwrap());
+    (0..10).for_each(|i| fs::write(ra.join(format!("{i}.txt")), "content").unwrap());
     a.sync().unwrap();
     b.sync().unwrap();
-    other("czytaj:", &rb.join("9.txt")).unwrap();
+    other("read:", &rb.join("9.txt")).unwrap();
     drop(b);
     let db = rusqlite::Connection::open(rb.join(".broccolino/state.db")).unwrap();
     db.execute("INSERT INTO kv(k, v) VALUES('leaving', x'31')", []).unwrap();
     drop(db);
     (0..5).for_each(|i| fs::remove_file(rb.join(format!("{i}.txt"))).unwrap());
     assert!(Client::open(&rb).is_err());
-    // Ponowne połączenie samo kończy odłączanie i zaczyna od nowa.
+    // Connecting again finishes the disconnecting by itself and starts anew.
     let (mut b, _) = e.client("b", true);
     b.sync().unwrap();
     a.sync().unwrap();
@@ -465,7 +465,7 @@ fn interrupted_leaving_is_harmless() {
     assert_eq!(tree(&ra), seen(&rb));
 }
 
-/// Plik przytrzymany przez inny program opóźnia odłączenie albo je przerywa, ale nie na stałe.
+/// A file held by another program delays disconnecting or breaks it off, but not for good.
 #[test]
 fn leaving_survives_a_busy_file() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -475,8 +475,8 @@ fn leaving_survives_a_busy_file() {
     a.sync().unwrap();
     b.sync().unwrap();
     drop(b);
-    fs::write(rb.join(".broccolino/zajety"), "").unwrap();
-    let hold = || fs::OpenOptions::new().read(true).share_mode(0).open(rb.join(".broccolino/zajety")).unwrap();
+    fs::write(rb.join(".broccolino/busy"), "").unwrap();
+    let hold = || fs::OpenOptions::new().read(true).share_mode(0).open(rb.join(".broccolino/busy")).unwrap();
     let h = hold();
     assert!(leave_virtual(&rb).is_err());
     assert!(Client::open(&rb).is_err());
@@ -492,13 +492,13 @@ fn leaving_survives_a_busy_file() {
     assert!(ra.join("x").exists());
 }
 
-/// Wpis po lewej stronie Eksploratora znika razem z odłączeniem dysku.
+/// The entry on the left side of Explorer disappears when the drive is disconnected.
 #[test]
 fn explorer_entry_comes_and_goes() {
     let e = Env::new();
     let root = e.dir.path().join("Broccolino-test");
     fs::create_dir(&root).unwrap();
-    // Na serwerze GitHuba folder tymczasowy ma skróconą nazwę, a w rejestrze jest pełna.
+    // On the GitHub runner the temporary folder has a short name, and the registry has the full one.
     let root = PathBuf::from(fs::canonicalize(&root).unwrap().to_str().unwrap().trim_start_matches(r"\\?\"));
     let cfg = Config { server: e.addr.clone(), remote: "/".into(), device: "x".into(), key: e.key.into() };
     let listed = || {
@@ -511,4 +511,6 @@ fn explorer_entry_comes_and_goes() {
     drop(Client::open(&root).unwrap());
     leave_virtual(&root).unwrap();
     assert!(!listed());
+    let copies = Command::new("reg").args(["query", r"HKCU\Software\Classes\WOW6432Node\CLSID", "/s", "/f"]).arg(&root).output().unwrap();
+    assert!(!String::from_utf8_lossy(&copies.stdout).contains("Broccolino-test"), "an entry for 32-bit programs has stayed");
 }

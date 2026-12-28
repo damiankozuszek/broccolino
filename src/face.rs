@@ -1,4 +1,5 @@
-//! Brokuł ze znaków i kolory w terminalu. Poza terminalem (plik, skrypt) zostaje zwykły tekst.
+//! A broccoli made of characters and colours in the terminal. Outside a terminal (a file, a script) plain text
+//! remains.
 use std::io::IsTerminal;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -15,7 +16,8 @@ const TEXT: &str = "\x1b[38;2;126;224;138m";
 const RED: &str = "\x1b[38;2;255;123;107m";
 const END: &str = "\x1b[0m";
 
-/// Korona pomniejszona z dużego brokuła ze strony logowania. Kolor zależy od znaku: im gęstszy, tym ciemniejszy.
+/// The crown scaled down from the big broccoli of the sign-in page. The colour depends on the character: the
+/// denser, the darker.
 const CROWN: [&str; 6] = [
     "       ocOoc8       ",
     "    coO°oO0cO008c   ",
@@ -40,7 +42,7 @@ fn stem(mood: Mood) -> [String; 4] {
     ]
 }
 
-/// Wiersz korony w odcieniach zieleni.
+/// One line of the crown in shades of green.
 fn shaded(row: &str) -> String {
     let (mut out, mut last) = (String::new(), "");
     for c in row.chars() {
@@ -59,7 +61,7 @@ fn shaded(row: &str) -> String {
     out
 }
 
-/// Brokuł z tekstem obok. Długie wiersze trafiają pod niego, bo zawinięte rozbiłyby rysunek.
+/// A broccoli with text next to it. Long lines go below it, because wrapped ones would break the drawing.
 fn picture(mood: Mood, text: &str) -> String {
     let (low, ink) = if mood == Mood::Trouble { (RED, RED) } else { (STEM, TEXT) };
     let lines: Vec<&str> = text.lines().collect();
@@ -77,7 +79,7 @@ fn picture(mood: Mood, text: &str) -> String {
     out
 }
 
-/// Komunikat z brokułem.
+/// A message with a broccoli.
 pub fn say(mood: Mood, text: &str) {
     if std::io::stdout().is_terminal() {
         anstream::print!("{}", picture(mood, text));
@@ -86,12 +88,12 @@ pub fn say(mood: Mood, text: &str) {
     }
 }
 
-/// Zwykły wiersz w kolorze pisma.
+/// An ordinary line in the text colour.
 pub fn line(text: &str) {
     anstream::println!("{TEXT}{text}{END}");
 }
 
-/// Błąd kończący polecenie.
+/// An error that ends the command.
 pub fn fail(text: &str) {
     if std::io::stderr().is_terminal() {
         anstream::eprint!("{}", picture(Mood::Trouble, text));
@@ -100,7 +102,7 @@ pub fn fail(text: &str) {
     }
 }
 
-/// Błąd, po którym program działa dalej.
+/// An error after which the program keeps running.
 pub fn warn(text: &str) {
     anstream::eprintln!("{RED}{text}{END}");
 }

@@ -1,14 +1,14 @@
-"""Buduje src/server/panel/editor.js.gz i pakuje biblioteki do podglądu dokumentów (panel/lib). Potrzebuje tylko Pythona: python tools/editor/build.py
+"""Builds src/server/panel/editor.js.gz and packs the libraries for viewing documents (panel/lib). Needs only Python: python tools/editor/build.py
 
-Pobiera do katalogu tymczasowego dokładnie te paczki npm, które wymienia packages.txt, i sprawdza ich
-sumy. Z argumentem --update sam wybiera najnowsze wersje i zapisuje nową listę."""
+Downloads to a temporary folder exactly the npm packages listed in packages.txt and checks their hashes.
+With --update it chooses the newest versions by itself and writes a new list."""
 import base64, gzip, hashlib, io, json, os, platform, subprocess, sys, tarfile, tempfile, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PANEL = HERE.parents[1] / "src/server/panel"
 WANT = ["@codemirror/" + x for x in "autocomplete commands lang-markdown language language-data search state view".split()] + ["@lezer/highlight", "markdown-it"]
-# Te trafiają do panelu bez zmian, tylko spakowane; ich zależności są już w środku.
+# These go to the panel unchanged, only compressed; their dependencies are already inside.
 READY = {
     "pdfjs-dist": ["legacy/build/pdf.min.mjs>pdf.mjs", "legacy/build/pdf.worker.min.mjs>pdf.worker.mjs", "wasm/openjpeg_nowasm_fallback.js", "wasm/jbig2_nowasm_fallback.js", "standard_fonts/*.pfb", "standard_fonts/*.ttf"],
     "docx-preview": ["dist/docx-preview.min.js>docx-preview.js"],
@@ -46,7 +46,7 @@ def unpack(name, version, integrity, to):
     data = get(f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-{version}.tgz")
     alg, want = integrity.split("-", 1)
     if base64.b64encode(hashlib.new(alg, data).digest()).decode() != want:
-        sys.exit(f"zła suma paczki {name}")
+        sys.exit(f"wrong hash of the package {name}")
     with tarfile.open(fileobj=io.BytesIO(data)) as t:
         for m in t.getmembers():
             rel = Path(*m.name.split("/")[1:])
@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as d:
             src, _, name = f.partition(">")
             for p in sorted((d / "node_modules" / n).glob(src)):
                 data = p.read_bytes()
-                if p.suffix in (".js", ".mjs"):  # mapy źródeł nie trafiają do panelu
+                if p.suffix in (".js", ".mjs"):  # source maps do not go to the panel
                     data = b"\n".join(x for x in data.split(b"\n") if not x.startswith(b"//# sourceMappingURL="))
                 (lib / ((name or p.name) + ".gz")).write_bytes(gzip.compress(data, 9, mtime=0))
     used = set(READY)
@@ -89,11 +89,11 @@ with tempfile.TemporaryDirectory() as d:
     for n in sorted(used):
         lic = [p for p in (d / "node_modules" / n).iterdir() if p.name.upper().startswith("LICEN")]
         if not lic:
-            sys.exit(f"paczka {n} nie ma pliku z licencją")
-        # Przy pdf.js leżą też licencje dołączonych do niego czcionek i dekoderów.
+            sys.exit(f"the package {n} has no licence file")
+        # pdf.js also comes with the licences of its fonts and decoders.
         lic += sorted(p for p in (d / "node_modules" / n).glob("*/LICENSE_*")) if n == "pdfjs-dist" else []
         for extra in lic[1:]:
             texts.setdefault(extra.read_text("utf-8").strip().replace("\r\n", "\n"), []).append(n + ": " + extra.name.removeprefix("LICENSE_"))
         texts.setdefault(lic[0].read_text("utf-8").strip().replace("\r\n", "\n"), []).append(n)
-    (PANEL / "LICENSES.txt").write_text("Edytor i podgląd dokumentów w panelu zawierają te biblioteki:\n" + "".join(f"\n\n==== {', '.join(n)} ====\n\n{t}\n" for t, n in texts.items()), "utf-8", newline="\n")
-print("gotowe:", (PANEL / "editor.js.gz").stat().st_size, "bajtów,", len(used), "bibliotek")
+    (PANEL / "LICENSES.txt").write_text("The editor and the document viewer in the panel contain these libraries:\n" + "".join(f"\n\n==== {', '.join(n)} ====\n\n{t}\n" for t, n in texts.items()), "utf-8", newline="\n")
+print("done:", (PANEL / "editor.js.gz").stat().st_size, "bytes,", len(used), "libraries")

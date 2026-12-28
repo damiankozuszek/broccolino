@@ -6,11 +6,11 @@ services:
     init: true
     ports:
       - "7420:7420"
-      # Panel WWW
+      # Web panel
       - "7421:7421"
     volumes:
       - ./data:/data
-    # Ile dni trzymać usunięte pliki i poprzednie wersje
+    # How many days to keep deleted files and previous versions
     command: ["--keep-deleted", "30", "--keep-versions", "30"]
     read_only: true
     tmpfs: [/tmp]

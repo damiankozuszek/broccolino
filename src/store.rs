@@ -1,7 +1,7 @@
-//! Magazyn bloków: dopisywane pliki `.pack` zamiast osobnego pliku na każdy blok.
+//! The chunk store: append-only `.pack` files instead of a separate file for every chunk.
 //!
-//! Rekord: hash[32] zstd[1] raw_len[4] stored_len[4] dane. Pełna paczka dostaje
-//! indeks `.idx`; ostatnia jest przy starcie skanowana i weryfikowana.
+//! A record: hash[32] zstd[1] raw_len[4] stored_len[4] data. A full pack gets an `.idx` index; the last one is
+//! scanned and verified at the start.
 use crate::chunk;
 use crate::proto::{Hash, Packed};
 use crate::util::{pread, pwrite};
@@ -19,7 +19,7 @@ pub const PACK_SIZE: u64 = 1 << 30;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Loc {
     pack: u32,
-    off: u64, // początek danych
+    off: u64, // start of the data
     len: u32,
     raw_len: u32,
     zstd: bool,
@@ -40,7 +40,7 @@ pub struct Store {
     files: RwLock<HashMap<u32, Arc<File>>>,
     active: Mutex<Active>,
     sync: Mutex<()>,
-    /// Kiedy ostatnio ktoś wysłał blok, pytał o niego albo go zatwierdził.
+    /// When somebody last sent the chunk, asked about it or confirmed it.
     pins: Mutex<HashMap<Hash, Instant>>,
 }
 
@@ -52,7 +52,7 @@ fn open(p: &Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p)
 }
 
-/// Odczytuje rekordy. Zwraca też koniec poprawnych danych.
+/// Reads the records. Also returns the end of the valid data.
 fn scan(f: &File, id: u32, verify: bool) -> Result<(Vec<(Hash, Loc)>, u64)> {
     let size = f.metadata()?.len();
     let (mut out, mut pos) = (Vec::new(), 0u64);
@@ -106,7 +106,7 @@ impl Store {
         for e in std::fs::read_dir(dir)? {
             let name = e?.file_name().to_string_lossy().into_owned();
             if let Some(id) = name.strip_suffix(".pack") {
-                ids.push(id.parse::<u32>().with_context(|| format!("obcy plik w magazynie: {name}"))?);
+                ids.push(id.parse::<u32>().with_context(|| format!("foreign file in the store: {name}"))?);
             }
         }
         ids.sort();
@@ -123,7 +123,7 @@ impl Store {
             if i + 1 == ids.len() && end == f.metadata()?.len() && end < pack_size {
                 active = Some(Active { id, file: f, end, dirty: true, entries: e });
             } else {
-                // Urwany ogon po awarii: niczego nie obcinamy, dalej piszemy do nowej paczki.
+                // A torn tail after a crash: we cut nothing off and go on writing to a new pack.
                 f.sync_all()?;
                 write_idx(dir, id, &e)?;
             }
@@ -156,14 +156,14 @@ impl Store {
         self.index.read().unwrap().get(h).map(|l| l.raw_len)
     }
 
-    /// Odnotowuje użycie bloków: czyszczenie przez pewien czas ich nie ruszy, choćby
-    /// jeszcze nic na nie nie wskazywało. Wywołuj przed sprawdzeniem `has`.
+    /// Records the use of chunks: the cleanup will leave them alone for some time even if nothing points to them
+    /// yet. Call it before checking `has`.
     pub fn touch<'a>(&self, hashes: impl IntoIterator<Item = &'a Hash>) {
         let now = Instant::now();
         self.pins.lock().unwrap().extend(hashes.into_iter().map(|h| (*h, now)));
     }
 
-    /// Zapisuje zweryfikowany blok. Trwałość zapewnia dopiero `sync`.
+    /// Saves a verified chunk. Only `sync` makes it durable.
     pub fn put(&self, p: &Packed) -> Result<()> {
         self.touch([&p.hash]);
         if self.has(&p.hash) {
@@ -195,7 +195,7 @@ impl Store {
         Ok(())
     }
 
-    /// Zamyka bieżącą paczkę i zaczyna następną.
+    /// Closes the current pack and starts the next one.
     fn rotate(&self, a: &mut Active) -> Result<()> {
         a.file.sync_all()?;
         write_idx(&self.dir, a.id, &a.entries)?;
@@ -208,8 +208,8 @@ impl Store {
 
     pub fn get(&self, h: &Hash) -> Result<Packed> {
         loop {
-            let l = *self.index.read().unwrap().get(h).context("brak bloku na serwerze")?;
-            // Paczka mogła właśnie zostać zastąpiona; indeks wskazuje już nowe miejsce.
+            let l = *self.index.read().unwrap().get(h).context("the chunk is missing on the server")?;
+            // The pack may have just been replaced; the index already points to the new place.
             let Some(f) = self.files.read().unwrap().get(&l.pack).cloned() else { continue };
             let mut data = vec![0; l.len as usize];
             pread(&f, &mut data, l.off)?;
@@ -217,11 +217,11 @@ impl Store {
         }
     }
 
-    /// Zwalnia miejsce po blokach spoza `live`, których nikt nie używał od `cutoff`.
-    /// Zwraca liczbę odzyskanych bajtów.
+    /// Frees the space of chunks outside `live` that nobody has used since `cutoff`. Returns the number of bytes
+    /// reclaimed.
     ///
-    /// Paczka, w której śmieci zajmują co najmniej 1/4, jest przepisywana: żywe bloki
-    /// trafiają do bieżącej paczki, a stary plik znika dopiero po ich trwałym zapisaniu.
+    /// A pack in which garbage takes at least 1/4 is rewritten: live chunks go to the current pack, and the old
+    /// file disappears only after they are durably saved.
     pub fn sweep(&self, live: &HashSet<Hash>, cutoff: Instant) -> Result<u64> {
         self.pins.lock().unwrap().retain(|_, t| *t >= cutoff);
         let pins: HashSet<Hash> = self.pins.lock().unwrap().keys().copied().collect();
@@ -229,8 +229,8 @@ impl Store {
         let wasteful = |used: u64, size: u64| size > 0 && (size - used.min(size)) * 4 >= size;
         let room = |l: &Loc| HEAD as u64 + l.len as u64;
 
-        // Bieżąca paczka wciąż rośnie, więc trzeba ją zamknąć, zanim spiszemy jej zawartość.
-        // Blok dopisany po spisaniu przepadłby razem z nią.
+        // The current pack is still growing, so it has to be closed before we list its contents. A chunk added
+        // after the listing would be lost with it.
         let sealed = {
             let mut a = self.active.lock().unwrap();
             let used = a.entries.iter().filter(|(h, _)| keep(h)).map(|(_, l)| room(l)).sum();
@@ -260,7 +260,7 @@ impl Store {
             for h in &keep {
                 let p = self.get(h)?;
                 if let Err(e) = chunk::verify(&p) {
-                    // Uszkodzonej paczki nie kasujemy: może dać się z niej coś odzyskać.
+                    // We do not delete a damaged pack: something might still be recovered from it.
                     eprintln!("UWAGA: {}: {e}", pack_path(&self.dir, id).display());
                     intact = false;
                     break;
@@ -272,10 +272,10 @@ impl Store {
                 continue;
             }
             {
-                // `touch` czeka na tę blokadę, więc nikt nie zobaczy bloku, który zaraz zniknie.
+                // `touch` waits for this lock, so nobody will see a chunk that is about to disappear.
                 let pins = self.pins.lock().unwrap();
                 if dead.iter().any(|h| pins.contains_key(h)) {
-                    continue; // ktoś właśnie znów potrzebuje tych danych; następnym razem
+                    continue; // somebody has just needed this data again; next time
                 }
                 let mut index = self.index.write().unwrap();
                 for h in &dead {
@@ -283,9 +283,9 @@ impl Store {
                         index.remove(h);
                     }
                 }
-                // Ostatnie zabezpieczenie: nie kasuj pliku, na który cokolwiek wskazuje.
+                // The last safeguard: do not delete a file anything points to.
                 if index.values().any(|l| l.pack == id) {
-                    eprintln!("UWAGA: paczka {id} jest nadal w użyciu, pomijam");
+                    eprintln!("WARNING: pack {id} is still in use, skipping");
                     continue;
                 }
             }
@@ -297,14 +297,14 @@ impl Store {
         Ok(freed)
     }
 
-    /// Miejsce zajęte przez dane na dysku.
+    /// The space the data takes on the disk.
     pub fn disk_bytes(&self) -> u64 {
         self.files.read().unwrap().values().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
     }
 
-    /// Po powrocie wszystkie wcześniejsze `put` są trwale na dysku.
+    /// When it returns, all earlier `put`s are durably on the disk.
     pub fn sync(&self) -> Result<()> {
-        // Osobna blokada: drugi wątek musi poczekać na trwający fsync, nie minąć go.
+        // A separate lock: another thread must wait for the fsync in progress, not pass it by.
         let _g = self.sync.lock().unwrap();
         let f = {
             let mut a = self.active.lock().unwrap();
@@ -347,7 +347,7 @@ mod tests {
         assert!(id > 1);
         drop(s);
 
-        // utrata indeksu i urwany zapis na końcu ostatniej paczki
+        // a lost index and a torn write at the end of the last pack
         std::fs::remove_file(d.path().join("00000001.idx")).unwrap();
         let last = pack_path(d.path(), id);
         let mut raw = std::fs::read(&last).unwrap();
@@ -373,7 +373,7 @@ mod tests {
         }
         let full = s.disk_bytes();
         let live: HashSet<Hash> = b.iter().step_by(4).map(|r| chunk::hash(r)).collect();
-        // Świeżo używane bloki są chronione, nawet jeśli nic na nie nie wskazuje.
+        // Recently used chunks are protected even if nothing points to them.
         let past = Instant::now() - std::time::Duration::from_secs(5);
         assert_eq!(s.sweep(&live, past).unwrap(), 0);
         check(&s, &b);
@@ -388,18 +388,18 @@ mod tests {
         let s = Store::open_sized(d.path(), 45_000).unwrap();
         check(&s, &kept);
         assert_eq!(s.disk_bytes(), after);
-        // Usunięty blok można wysłać ponownie.
+        // A deleted chunk can be sent again.
         s.put(&chunk::pack(chunk::hash(&b[1]), &b[1])).unwrap();
         check(&s, &b[1..2]);
     }
 
-    /// Zapis, odczyt i czyszczenie naraz: używane bloki nie mogą zniknąć.
+    /// Writing, reading and cleanup at once: chunks in use must not disappear.
     #[test]
     fn sweep_races_with_writers() {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open_sized(d.path(), 60_000).unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
-        // Dłużej niż ochrona świeżych bloków (50 ms), inaczej nie byłoby czego usuwać.
+        // Longer than the protection of fresh chunks (50 ms), otherwise there would be nothing to delete.
         let end = Instant::now() + std::time::Duration::from_millis(300);
         std::thread::scope(|t| {
             let w: Vec<_> = (0..3u8)

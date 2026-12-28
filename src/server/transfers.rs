@@ -1,5 +1,5 @@
-//! Duże pliki z przeglądarki w częściach i postęp pobierania. Zerwane połączenie kosztuje najwyżej
-//! jedną część, a pośrednik (proxy) nigdy nie widzi żądania większego niż `PART`.
+//! Large files from the browser in parts, and download progress. A broken connection costs at most one part, and a
+//! proxy never sees a request larger than `PART`.
 use super::files::{Res, Scope};
 use super::web::{refuse, Panel, Refuse, Reply};
 use crate::proto::Hash;
@@ -10,9 +10,9 @@ use std::sync::atomic::AtomicBool;
 use tiny_http::Request;
 
 pub(super) const PART: u64 = 4 << 20;
-/// Tyle części może wyprzedzić najwcześniejszą brakującą; czekają w pamięci.
+/// This many parts may be ahead of the earliest missing one; they wait in memory.
 const AHEAD: u64 = 8;
-/// Po takiej przerwie wysyłanie przepada, a gdy brakuje miejsca na nowe, już po krótszej.
+/// After such a pause an upload is lost, and when there is no room for new ones, already after a shorter one.
 const IDLE: Duration = Duration::from_secs(6 * 3600);
 const QUIET: Duration = Duration::from_secs(120);
 const MAX_UPLOADS: usize = 64;
@@ -21,7 +21,7 @@ const MAX_TRACKS: usize = 1000;
 struct Upload {
     who: String,
     space: String,
-    /// Ścieżka z żądania; prawa i nazwę sprawdzamy jeszcze raz przy zapisie.
+    /// The path from the request; the rights and the name are checked once more when saving.
     path: String,
     size: u64,
     time: Option<i64>,
@@ -32,7 +32,7 @@ struct Upload {
 #[derive(Default)]
 struct Data {
     feed: chunk::Feed,
-    /// Numer części, na którą czeka `feed`, i te, które przyszły przed nią.
+    /// The number of the part `feed` is waiting for, and those that came before it.
     next: u64,
     early: BTreeMap<u64, Vec<u8>>,
     failed: Option<String>,
@@ -41,12 +41,12 @@ struct Data {
 #[derive(Default)]
 pub(super) struct Transfers {
     uploads: Mutex<HashMap<String, Arc<Upload>>>,
-    /// Wyniki zapisanych plików: powtórzone żądanie nie zapisze ich drugi raz.
+    /// The results of saved files: a repeated request will not save them a second time.
     done: Mutex<HashMap<String, (Value, Instant)>>,
     tracks: Mutex<HashMap<String, Arc<Track>>>,
 }
 
-/// Pobieranie, którego postęp pokazuje panel.
+/// A download whose progress the panel shows.
 pub(super) struct Track {
     sent: AtomicU64,
     size: AtomicU64,
@@ -55,7 +55,7 @@ pub(super) struct Track {
     made: Instant,
 }
 
-/// Treść odpowiedzi, która liczy, ile już wysłano, i daje się przerwać.
+/// The body of an answer that counts how much was sent and can be interrupted.
 struct Tracked {
     body: Box<dyn Read + Send>,
     t: Arc<Track>,
@@ -84,7 +84,7 @@ fn who(s: &Scope) -> String {
 
 impl Panel {
     pub(super) fn upload_start(&self, s: &Scope, path: &str, body: &Value) -> Reply {
-        let (Some(size), who) = (body["size"].as_u64(), who(s)) else { return refuse(400, "brak rozmiaru pliku") };
+        let (Some(size), who) = (body["size"].as_u64(), who(s)) else { return refuse(400, "no file size") };
         let (dir, name) = self.new_name(s, path)?;
         let all = &self.transfers.uploads;
         let mut g = all.lock().unwrap();
@@ -93,13 +93,13 @@ impl Panel {
             g.retain(|_, u| u.used.lock().unwrap().elapsed() < QUIET);
         }
         if g.len() >= MAX_UPLOADS {
-            return refuse(429, "serwer odbiera teraz zbyt wiele plików");
+            return refuse(429, "the server is receiving too many files now");
         }
-        // Pliki w drodze też potrzebują miejsca, o ile ktoś je jeszcze wysyła.
+        // Files on their way need space too, as long as somebody is still sending them.
         let coming: u64 = g.values().filter(|u| u.space == s.space.name && u.used.lock().unwrap().elapsed() < QUIET).map(|u| u.size).sum();
         let real = if dir.is_empty() { name } else { format!("{dir}/{name}") };
         if s.room(&self.sh, &real)?.unwrap_or(1 << 42).saturating_sub(coming) < size {
-            return refuse(413, "brakuje miejsca na serwerze");
+            return refuse(413, "there is not enough space on the server");
         }
         let id = util::to_hex(&util::random::<16>());
         let u = Upload { who, space: s.space.name.clone(), path: path.into(), size, time: body["time"].as_i64(), used: Mutex::new(Instant::now()), data: Mutex::default() };
@@ -109,29 +109,29 @@ impl Panel {
 
     fn upload(&self, s: &Scope, id: &str) -> Res<Arc<Upload>> {
         let g = self.transfers.uploads.lock().unwrap();
-        let Some(u) = g.get(id).filter(|u| u.who == who(s)) else { return refuse(410, "serwer nie pamięta już tego wysyłania; zacznij je od nowa") };
+        let Some(u) = g.get(id).filter(|u| u.who == who(s)) else { return refuse(410, "the server no longer remembers this upload; start it again") };
         *u.used.lock().unwrap() = Instant::now();
         Ok(u.clone())
     }
 
-    /// Jedna część pliku. Powtórzona nie szkodzi: liczy się pierwsza, która doszła w całości.
+    /// One part of a file. A repeated one does no harm: the first that arrived whole counts.
     pub(super) fn upload_part(&self, rq: &mut Request, s: &Scope, id: &str, n: u64) -> Reply {
         let u = self.upload(s, id)?;
         let want = u.size.saturating_sub(n.saturating_mul(PART)).min(PART);
         if want == 0 || rq.body_length().is_some_and(|l| l as u64 != want) {
-            return refuse(400, "nieprawidłowa część pliku");
+            return refuse(400, "invalid part of the file");
         }
         let mut b = Vec::with_capacity(want as usize);
-        rq.as_reader().take(want + 1).read_to_end(&mut b).map_err(|_| Refuse(400, "połączenie zostało przerwane".into()))?;
+        rq.as_reader().take(want + 1).read_to_end(&mut b).map_err(|_| Refuse(400, "the connection was interrupted".into()))?;
         if b.len() as u64 != want {
-            return refuse(400, "połączenie zostało przerwane");
+            return refuse(400, "the connection was interrupted");
         }
         let mut g = u.data.lock().unwrap();
         if let Some(e) = &g.failed {
             return refuse(500, e);
         }
         if n >= g.next + AHEAD {
-            return refuse(429, "wcześniejsze części jeszcze nie doszły");
+            return refuse(429, "the earlier parts have not arrived yet");
         }
         if n >= g.next {
             g.early.insert(n, b);
@@ -152,10 +152,10 @@ impl Panel {
         space.with_known(|k| k.extend(v.iter().map(|x| x.0)))
     }
 
-    /// Błąd dysku: dalsze części nic już nie dadzą.
+    /// A disk error: further parts will not help any more.
     fn broken(&self, d: &mut Data, e: anyhow::Error) -> Refuse {
-        eprintln!("wysyłanie z panelu: {e:#}");
-        let text = "serwer nie może zapisać danych; sprawdź wolne miejsce na jego dysku";
+        eprintln!("upload from the panel: {e:#}");
+        let text = "the server cannot save the data; check the free space on its disk";
         *d = Data { failed: Some(text.into()), ..Data::default() };
         Refuse(500, text.into())
     }
@@ -167,7 +167,7 @@ impl Panel {
         }
         let u = self.upload(s, id)?;
         let mut g = u.data.lock().unwrap();
-        // Czekając na blokadę, mogliśmy minąć się z tym samym żądaniem.
+        // While waiting for the lock we may have missed the same request.
         if let Some(v) = self.finished(&key) {
             return Ok(v);
         }
@@ -175,7 +175,7 @@ impl Panel {
             return refuse(500, e);
         }
         if g.next < u.size.div_ceil(PART) {
-            return refuse(409, "nie doszły jeszcze wszystkie części");
+            return refuse(409, "not all parts have arrived yet");
         }
         if let Err(e) = g.feed.end(|v| self.keep(&s.space, v)) {
             return Err(self.broken(&mut g, e));
@@ -193,7 +193,7 @@ impl Panel {
         Ok(json!({}))
     }
 
-    /// Wynik żądania, które już się udało, choć odpowiedź mogła nie dojść.
+    /// The result of a request that already succeeded, though the answer may not have arrived.
     pub(super) fn finished(&self, key: &str) -> Option<Value> {
         self.transfers.done.lock().unwrap().get(key).map(|v| v.0.clone())
     }
@@ -208,16 +208,16 @@ impl Panel {
         format!("{}:once:{id}", who(s))
     }
 
-    /// Dopina licznik do pobierania. Numer losuje przeglądarka, więc nikt inny go nie zna.
+    /// Attaches a counter to a download. The browser draws the number at random, so nobody else knows it.
     pub(super) fn track(&self, id: &str, f: &mut super::files::File) -> Res<()> {
         if id.len() != 32 {
-            return refuse(400, "nieprawidłowe pobieranie");
+            return refuse(400, "invalid download");
         }
         let mut g = self.transfers.tracks.lock().unwrap();
         self.tidy(&mut g);
-        // Przeglądarka sama ponawia zerwane pobieranie; anulowanego już nie dostanie.
+        // The browser retries a broken download by itself; it will not get a cancelled one any more.
         if g.get(id).is_some_and(|t| t.stopped.load(Relaxed)) {
-            return refuse(410, "to pobieranie zostało anulowane");
+            return refuse(410, "this download was cancelled");
         }
         let t = Arc::new(Track { sent: AtomicU64::new(0), size: AtomicU64::new(f.size), ended: AtomicBool::new(false), stopped: AtomicBool::new(false), made: Instant::now() });
         g.insert(id.into(), t.clone());

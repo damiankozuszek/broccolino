@@ -1,4 +1,4 @@
-//! Lokalna baza klienta: co i w jakiej wersji zostało już zsynchronizowane.
+//! The client's local database: what was synchronized already, and in which version.
 use crate::proto::*;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -10,19 +10,19 @@ use std::sync::Mutex;
 pub struct Entry {
     pub kind: Kind,
     pub size: u64,
-    /// Czas modyfikacji odczytany z lokalnego dysku.
+    /// The modification time read from the local disk.
     pub mtime: i64,
     pub rev: u64,
-    /// Identyfikator pliku na lokalnym dysku (0 = nieznany); pozwala rozpoznać przenosiny.
+    /// The identifier of the file on the local disk (0 = unknown); it lets us recognize moves.
     pub fid: i64,
     pub chunks: Vec<ChunkRef>,
 }
 
 pub struct State {
-    db: Mutex<Connection>, // mutex tylko po to, by stan dało się czytać z wielu wątków
+    db: Mutex<Connection>, // a mutex only so that the state can be read from many threads
     pub map: BTreeMap<String, Entry>,
     pub cursor: u64,
-    /// Zmiany z serwera, których nie dało się jeszcze zastosować (np. plik zablokowany).
+    /// Changes from the server that could not be applied yet (e.g. a locked file).
     pub deferred: BTreeMap<String, Change>,
 }
 
@@ -72,7 +72,7 @@ impl State {
         }
         let mut s = State { db: Mutex::new(db), map, cursor: 0, deferred };
         if let Some(b) = s.get("cursor")? {
-            s.cursor = u64::from_le_bytes(b.try_into().ok().context("uszkodzony stan klienta")?);
+            s.cursor = u64::from_le_bytes(b.try_into().ok().context("damaged client state")?);
         }
         Ok(s)
     }
@@ -86,7 +86,7 @@ impl State {
         Ok(())
     }
 
-    /// Zapisuje postęp atomowo: wpisy razem z pozycją w dzienniku serwera.
+    /// Saves the progress atomically: the entries together with the position in the server's journal.
     pub fn apply(&mut self, u: Update) -> Result<()> {
         let tx = self.db.get_mut().unwrap().transaction()?;
         {

@@ -1,5 +1,6 @@
-//! Pozycja „Broccolino” w menu prawego przycisku Eksploratora, tylko dla plików z połączonych folderów.
-use super::autostart::{wide, write};
+//! The "Broccolino" entry in Explorer's right-click menu, only for files from connected folders.
+use super::registry::{wide, write};
+use crate::i18n::tr;
 use super::*;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
@@ -10,7 +11,7 @@ use windows_sys::Win32::UI::Shell::*;
 const CLASSES: &str = "Software\\Classes";
 const KINDS: [&str; 2] = ["*", "Directory"];
 
-/// Zakłada menu dla podanych folderów, a dla pustej listy je usuwa.
+/// Installs the menu for the given folders, and removes it when the list is empty.
 pub fn register(folders: &[PathBuf], tray: &Path) -> Result<()> {
     register_in(CLASSES, folders, tray)
 }
@@ -21,7 +22,7 @@ fn register_in(base: &str, folders: &[PathBuf], tray: &Path) -> Result<()> {
             let key = wide(&format!("{base}\\{kind}\\shell\\Broccolino"));
             match unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) } {
                 ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {}
-                e => return Err(std::io::Error::from_raw_os_error(e as i32)).context("rejestr Windows"),
+                e => return Err(std::io::Error::from_raw_os_error(e as i32)).context("the Windows registry"),
             }
         }
         return Ok(());
@@ -34,12 +35,12 @@ fn register_in(base: &str, folders: &[PathBuf], tray: &Path) -> Result<()> {
         set("", "Icon", &format!("\"{exe}\",0"))?;
         set("", "SubCommands", "")?;
         set("", "AppliesTo", &only)?;
-        let mut items = vec![("1", "Udostępnij", "udostepnij", "Document")];
+        let mut items = vec![("1", "Share", "share", "Document")];
         if kind == "*" {
-            items.push(("2", "Poprzednie wersje", "wersje", "Single"));
+            items.push(("2", "Previous versions", "versions", "Single"));
         }
         for (n, label, what, many) in items {
-            set(&format!("\\shell\\{n}"), "MUIVerb", label)?;
+            set(&format!("\\shell\\{n}"), "MUIVerb", &tr(label))?;
             set(&format!("\\shell\\{n}"), "MultiSelectModel", many)?;
             set(&format!("\\shell\\{n}\\command"), "", &format!("\"{exe}\" --window {what} \"%1\""))?;
         }
@@ -47,8 +48,8 @@ fn register_in(base: &str, folders: &[PathBuf], tray: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Eksplorator porównuje ścieżkę w wersji dla ludzi: w polskim Windows bywa to `C:\Użytkownicy\…`,
-/// a dla plików na dysku wirtualnym zwykła, więc podajemy obie.
+/// Explorer compares the path in its human-readable form: in a Polish Windows that may be `C:\Użytkownicy\…`, but
+/// the plain one for files on a virtual drive, so we give both.
 fn condition(folders: &[PathBuf]) -> String {
     let mut all = Vec::new();
     for f in folders {
@@ -62,7 +63,7 @@ fn condition(folders: &[PathBuf]) -> String {
     all.join(" OR ")
 }
 
-/// Ścieżka z nazwami folderów takimi, jakie pokazuje Eksplorator.
+/// The path with the folder names Explorer shows.
 fn shown_path(p: &Path) -> String {
     let com = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32) } >= 0;
     let mut out = PathBuf::new();
@@ -97,17 +98,17 @@ fn shown_name(p: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::autostart::read_text;
+    use crate::client::registry::read_text;
 
     #[test]
     fn menu_is_written_and_removed() {
         let base = format!("Software\\BroccolinoMenu{}", std::process::id());
         let dir = tempfile::tempdir().unwrap();
-        register_in(&base, &[dir.path().into(), "D:\\Moje pliki".into()], Path::new("C:\\P\\broc-tray.exe")).unwrap();
+        register_in(&base, &[dir.path().into(), "D:\\My files".into()], Path::new("C:\\P\\broc-tray.exe")).unwrap();
         let get = |k: &str, n: &str| read_text(&format!("{base}\\{k}"), n).unwrap();
         let only = get("*\\shell\\Broccolino", "AppliesTo").unwrap();
-        assert!(only.contains(&format!("~<\"{}\\\"", dir.path().display())) && only.ends_with(" OR System.ItemPathDisplay:~<\"D:\\Moje pliki\\\""), "{only}");
-        assert_eq!(get("*\\shell\\Broccolino\\shell\\2\\command", "").unwrap(), "\"C:\\P\\broc-tray.exe\" --window wersje \"%1\"");
+        assert!(only.contains(&format!("~<\"{}\\\"", dir.path().display())) && only.ends_with(" OR System.ItemPathDisplay:~<\"D:\\My files\\\""), "{only}");
+        assert_eq!(get("*\\shell\\Broccolino\\shell\\2\\command", "").unwrap(), "\"C:\\P\\broc-tray.exe\" --window versions \"%1\"");
         assert_eq!(get("Directory\\shell\\Broccolino\\shell\\2", "MUIVerb"), None);
         register_in(&base, &[], Path::new("x")).unwrap();
         register_in(&base, &[], Path::new("x")).unwrap();

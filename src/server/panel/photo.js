@@ -1,7 +1,7 @@
 "use strict";
-// Oglądanie obrazów: kółko i uszczypnięcie przybliżają, przesunięcie w bok zmienia zdjęcie.
+// Viewing images: the wheel and a pinch zoom, a swipe to the side changes the picture.
 
-/** `turn(1 | -1)` pokazuje następne albo poprzednie zdjęcie i mówi, czy takie jest. */
+/** `turn(1 | -1)` shows the next or previous picture and tells whether there is one. */
 function zoomable(frame, img, turn) {
   const MIN_SWIPE = 60, DOUBLE = 320;
   let scale = 1, x = 0, y = 0, start = null, last = null;
@@ -13,13 +13,13 @@ function zoomable(frame, img, turn) {
     img.style.transform = "translate(" + x + "px, " + y + "px) scale(" + scale + ")";
     frame.classList.toggle("near", scale > 1);
   }
-  /** Położenie względem środka ramki, bo tam jest środek obrazu. */
+  /** The position relative to the middle of the frame, because that is where the middle of the image is. */
   const spot = (cx, cy) => { const r = frame.getBoundingClientRect(); return [cx - r.left - r.width / 2, cy - r.top - r.height / 2]; };
   function hold() {
     x = clamp(x, Math.max(0, (img.clientWidth * scale - frame.clientWidth) / 2));
     y = clamp(y, Math.max(0, (img.clientHeight * scale - frame.clientHeight) / 2));
   }
-  /** Zmienia powiększenie tak, żeby punkt pod kursorem albo palcami został na miejscu. */
+  /** Changes the zoom so that the point under the pointer or the fingers stays in place. */
   function zoom(to, [px, py], smooth) {
     const s = Math.min(limit(), Math.max(1, to)), k = s / scale;
     x = px - (px - x) * k;
@@ -36,7 +36,7 @@ function zoomable(frame, img, turn) {
     zoom(scale * Math.exp(-clamp(d, 200) * (e.ctrlKey ? 0.01 : 0.002)), spot(e.clientX, e.clientY));
   }, { passive: false });
 
-  /** Od nowa po każdej zmianie liczby palców, żeby obraz nie skakał. */
+  /** Anew after every change in the number of fingers, so that the image does not jump. */
   function begin() {
     const p = [...fingers.values()];
     const mid = p.length > 1 ? [(p[0][0] + p[1][0]) / 2, (p[0][1] + p[1][1]) / 2] : p[0];
@@ -46,7 +46,7 @@ function zoomable(frame, img, turn) {
   frame.addEventListener("pointerdown", e => {
     if (e.button > 0) return;
     if (!fingers.size) { far = false; pinched = false; }
-    try { frame.setPointerCapture(e.pointerId); } catch { /* wskaźnik już zniknął */ }
+    try { frame.setPointerCapture(e.pointerId); } catch { /* the pointer is already gone */ }
     fingers.set(e.pointerId, [e.clientX, e.clientY]);
     if (fingers.size > 1) pinched = true;
     begin();

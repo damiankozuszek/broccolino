@@ -64,11 +64,11 @@ pub fn from_ns(ns: i64) -> SystemTime {
 
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0; N];
-    getrandom::getrandom(&mut b).expect("brak systemowego źródła losowości");
+    getrandom::getrandom(&mut b).expect("no system source of randomness");
     b
 }
 
-/// Tworzy plik, który na Uniksie czyta tylko właściciel.
+/// Creates a file that only its owner can read on Unix.
 pub fn write_private(p: &std::path::Path, b: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
@@ -80,17 +80,28 @@ pub fn write_private(p: &std::path::Path, b: &[u8]) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Małe litery bez polskich znaków, zawsze znak za znak: „Łukasz” znajdzie też „luk”.
+/// Lowercase without accents, always character for character: "Łukasz" is found by "luk", and "Café" by "cafe".
 pub fn fold(s: &str) -> String {
     s.chars().map(|c| match c.to_lowercase().next().unwrap_or(c) {
-        'ą' => 'a',
-        'ć' => 'c',
-        'ę' => 'e',
-        'ł' => 'l',
-        'ń' => 'n',
-        'ó' => 'o',
-        'ś' => 's',
-        'ź' | 'ż' => 'z',
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ǟ' | 'ǡ' | 'ǻ' | 'ȁ' | 'ȃ' | 'ȧ' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' | 'ð' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ȩ' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' => 'g',
+        'ĥ' | 'ȟ' | 'ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ǐ' | 'ȉ' | 'ȋ' | 'ı' => 'i',
+        'ĵ' | 'ǰ' => 'j',
+        'ķ' | 'ǩ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ǹ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' | 'ŏ' | 'ő' | 'ơ' | 'ǒ' | 'ǫ' | 'ǭ' | 'ȍ' | 'ȏ' | 'ȫ' | 'ȭ' | 'ȯ' | 'ȱ' | 'ø' => 'o',
+        'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => 's',
+        'ţ' | 'ť' | 'ț' | 'ŧ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' | 'ǔ' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ȕ' | 'ȗ' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' | 'ȳ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
         c => c,
     }).collect()
 }
@@ -99,7 +110,7 @@ pub fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Czy każdą część ścieżki da się utworzyć w Windows?
+/// Can every part of the path be created in Windows?
 pub fn windows_name(p: &str) -> bool {
     p.split('/').all(|c| {
         let stem = c.split('.').next().unwrap().trim_end().to_ascii_uppercase();
@@ -110,12 +121,12 @@ pub fn windows_name(p: &str) -> bool {
 }
 
 pub fn parse_key(s: &str) -> anyhow::Result<[u8; 32]> {
-    let h = blake3::Hash::from_hex(s.trim()).map_err(|_| anyhow::anyhow!("klucz musi mieć 64 znaki szesnastkowe"))?;
+    let h = blake3::Hash::from_hex(s.trim()).map_err(|_| anyhow::anyhow!("the key must have 64 hexadecimal characters"))?;
     Ok(*h.as_bytes())
 }
 
-/// Trwały zapis wielu plików jednym opróżnieniem pamięci podręcznej dysku.
-/// `write_out` woła się dla każdego pliku, `barrier` raz na końcu.
+/// Durably saves many files with a single flush of the disk cache. `write_out` is called for every file, `barrier`
+/// once at the end.
 #[cfg(windows)]
 pub fn write_out(f: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
@@ -123,9 +134,9 @@ pub fn write_out(f: &File) -> io::Result<()> {
     extern "system" {
         fn NtFlushBuffersFileEx(h: *mut core::ffi::c_void, flags: u32, params: *mut core::ffi::c_void, len: u32, io: *mut [usize; 2]) -> i32;
     }
-    const FLUSH_FLAGS_NO_SYNC: u32 = 2; // zapisz na dysk, ale nie czekaj na jego cache
+    const FLUSH_FLAGS_NO_SYNC: u32 = 2; // write to the disk, but do not wait for its cache
     let mut status = [0usize; 2];
-    // SAFETY: uchwyt jest ważny przez całe wywołanie, a `status` ma układ IO_STATUS_BLOCK.
+    // SAFETY: the handle is valid throughout the call, and `status` has the layout of IO_STATUS_BLOCK.
     let r = unsafe { NtFlushBuffersFileEx(f.as_raw_handle(), FLUSH_FLAGS_NO_SYNC, std::ptr::null_mut(), 0, &mut status) };
     if r < 0 { f.sync_all() } else { Ok(()) }
 }
@@ -134,7 +145,7 @@ pub fn write_out(f: &File) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Na innych systemach `write_out` jest już pełnym fsync.
+/// On other systems `write_out` already is a full fsync.
 pub fn barrier(dir: &std::path::Path) -> io::Result<()> {
     if cfg!(windows) {
         let p = dir.join("barrier");
@@ -145,7 +156,7 @@ pub fn barrier(dir: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Trwały identyfikator pliku w systemie plików; przenosiny go nie zmieniają. 0 = nieznany.
+/// The permanent identifier of a file in the file system; moves do not change it. 0 = unknown.
 #[cfg(windows)]
 pub fn file_id(f: &File) -> i64 {
     use std::os::windows::io::AsRawHandle;
@@ -153,8 +164,8 @@ pub fn file_id(f: &File) -> i64 {
     extern "system" {
         fn GetFileInformationByHandle(h: *mut core::ffi::c_void, info: *mut [u32; 13]) -> i32;
     }
-    let mut b = [0u32; 13]; // układ BY_HANDLE_FILE_INFORMATION; indeks pliku to dwa ostatnie pola
-    // SAFETY: uchwyt jest ważny, a bufor ma dokładnie rozmiar struktury.
+    let mut b = [0u32; 13]; // the layout of BY_HANDLE_FILE_INFORMATION; the file index is the last two fields
+    // SAFETY: the handle is valid and the buffer has exactly the size of the structure.
     let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut b) } != 0;
     if ok { ((b[11] as u64) << 32 | b[12] as u64) as i64 } else { 0 }
 }
@@ -163,7 +174,7 @@ pub fn file_id(f: &File) -> i64 {
     f.metadata().map_or(0, |m| std::os::unix::fs::MetadataExt::ino(&m) as i64)
 }
 
-/// Identyfikator pliku, którego metadane już mamy.
+/// The identifier of a file whose metadata we already have.
 pub fn path_id(p: &std::path::Path, m: &Metadata) -> i64 {
     #[cfg(unix)]
     return {
@@ -177,8 +188,7 @@ pub fn path_id(p: &std::path::Path, m: &Metadata) -> i64 {
     }
 }
 
-/// Identyfikatory wszystkich plików folderu za jednym razem; otwieranie każdego z osobna
-/// byłoby na Windowsie wielokrotnie wolniejsze.
+/// The identifiers of all files of a folder at once; opening each of them would be many times slower on Windows.
 #[cfg(windows)]
 pub fn dir_ids(dir: &std::path::Path) -> std::collections::HashMap<std::ffi::OsString, i64> {
     use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
@@ -191,18 +201,18 @@ pub fn dir_ids(dir: &std::path::Path) -> std::collections::HashMap<std::ffi::OsS
     const FILE_ID_BOTH_DIRECTORY_INFO: i32 = 10;
     let mut out = std::collections::HashMap::new();
     let Ok(f) = File::options().access_mode(FILE_LIST_DIRECTORY).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir) else { return out };
-    let mut buf = vec![0u64; 8192]; // u64, bo struktury wymagają wyrównania do 8 bajtów
+    let mut buf = vec![0u64; 8192]; // u64, because the structures need alignment to 8 bytes
     loop {
-        // SAFETY: uchwyt jest ważny, a długość odpowiada buforowi.
+        // SAFETY: the handle is valid and the length matches the buffer.
         let ok = unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), FILE_ID_BOTH_DIRECTORY_INFO, buf.as_mut_ptr().cast(), 65536) };
         if ok == 0 {
-            return out; // koniec listy albo system plików bez identyfikatorów
+            return out; // the end of the list, or a file system without identifiers
         }
         let b: Vec<u8> = buf.iter().flat_map(|x| x.to_ne_bytes()).collect();
         let u32_at = |i: usize| u32::from_ne_bytes(b[i..i + 4].try_into().unwrap()) as usize;
         let mut at = 0;
         loop {
-            // Układ FILE_ID_BOTH_DIR_INFO: długość nazwy 60, FileId 96, nazwa 104.
+            // The layout of FILE_ID_BOTH_DIR_INFO: name length 60, FileId 96, name 104.
             let name: Vec<u16> = b[at + 104..at + 104 + u32_at(at + 60)].chunks(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
             out.insert(std::ffi::OsString::from_wide(&name), i64::from_ne_bytes(b[at + 96..at + 104].try_into().unwrap()));
             match u32_at(at) {
@@ -213,8 +223,8 @@ pub fn dir_ids(dir: &std::path::Path) -> std::collections::HashMap<std::ffi::OsS
     }
 }
 
-/// Czas plików tyka co kilka, kilkanaście ms. Przed czytaniem czekamy, aż minie bieżące
-/// tyknięcie: każdy zapis po odczycie dostanie wtedy inny czas i zostanie zauważony.
+/// File time ticks every few to a dozen or so ms. Before reading we wait until the current tick passes: every write
+/// after the read then gets a different time and is noticed.
 pub fn settle(mtime: i64) {
     const TICK: Duration = Duration::from_millis(20);
     if let Ok(age) = SystemTime::now().duration_since(from_ns(mtime)) {
@@ -224,7 +234,7 @@ pub fn settle(mtime: i64) {
     }
 }
 
-/// Otwiera plik wyłącznie po metadane, bez dostępu do treści.
+/// Opens a file only for its metadata, without access to the content.
 pub fn open_meta(p: &std::path::Path) -> io::Result<File> {
     let mut o = std::fs::OpenOptions::new();
     #[cfg(windows)]
@@ -234,10 +244,10 @@ pub fn open_meta(p: &std::path::Path) -> io::Result<File> {
     o.open(p)
 }
 
-/// Równoległe `map`, w którym jednym folderem zajmuje się zawsze jeden wątek.
+/// A parallel `map` in which one folder is always handled by one thread.
 ///
-/// NTFS przy kilku wątkach przenoszących pliki do tego samego folderu zwalnia
-/// kilkadziesiąt razy (zmierzone: 2000 plików 13,5 s zamiast 0,4 s).
+/// With several threads moving files into the same folder NTFS slows down dozens of times (measured: 2000 files in
+/// 13.5 s instead of 0.4 s).
 pub fn par_by_dir<T: Sync, R: Send>(items: &[T], path: impl Fn(&T) -> &str, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     use rayon::prelude::*;
     let mut dirs: std::collections::HashMap<&str, Vec<usize>> = Default::default();
@@ -251,7 +261,7 @@ pub fn par_by_dir<T: Sync, R: Send>(items: &[T], path: impl Fn(&T) -> &str, f: i
     out.into_iter().map(|x| x.1).collect()
 }
 
-/// Z ustawionym BROC_TRACE wypisuje czas od poprzedniego etapu.
+/// With BROC_TRACE set, prints the time since the previous stage.
 pub fn trace(stage: &str) {
     use std::sync::{LazyLock, Mutex};
     static LAST: LazyLock<Option<Mutex<std::time::Instant>>> =
@@ -263,7 +273,7 @@ pub fn trace(stage: &str) {
     }
 }
 
-/// Rozmiar dla ludzi, tak samo jak w panelu.
+/// A human-readable size, the same as in the panel.
 pub fn size(b: u64) -> String {
     if b < 1000 {
         return format!("{b} B");
@@ -279,16 +289,24 @@ pub fn size(b: u64) -> String {
     format!("{} {unit}", s.trim_end_matches(".0").replace('.', ","))
 }
 
-#[cfg(test)]
+/// The name of this computer, without the domain.
+pub fn computer_name() -> String {
+    let var = |n: &str| std::env::var(n).ok();
+    let file = || std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    let ask = || std::process::Command::new("hostname").output().ok().and_then(|o| String::from_utf8(o.stdout).ok());
+    let all = var("COMPUTERNAME").or_else(|| var("HOSTNAME")).or_else(file).or_else(ask).unwrap_or_default();
+    all.trim().split('.').next().filter(|n| !n.is_empty()).unwrap_or("device").into()
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(windows)]
     fn directory_listing_gives_the_same_ids() {
         let d = tempfile::tempdir().unwrap();
         for i in 0..1000 {
-            std::fs::write(d.path().join(format!("plik ąę {i} {}", "x".repeat(i % 90))), "").unwrap();
+            std::fs::write(d.path().join(format!("file ąę {i} {}", "x".repeat(i % 90))), "").unwrap();
         }
         let ids = dir_ids(d.path());
         for e in std::fs::read_dir(d.path()).unwrap().flatten() {

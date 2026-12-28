@@ -39,22 +39,22 @@ pub struct Found {
 pub struct Scan {
     pub changed: Vec<Found>,
     pub deleted: Vec<String>,
-    /// Pliki, których treść użytkownik chce mieć na dysku (`true`) albo z niego usunąć.
+    /// Files whose content the user wants to have on the disk (`true`) or remove from it.
     pub wishes: Vec<(String, bool)>,
     dirs: Vec<(String, bool)>,
     unreadable: Vec<String>,
 }
 
 impl Client {
-    /// Porównuje dysk ze stanem. Schodzi od korzenia, więc nazwy mają zawsze
-    /// prawdziwą wielkość liter; przy `Paths` odwiedza tylko potrzebne katalogi.
+    /// Compares the disk with the state. It descends from the root, so names always have their real letter case;
+    /// with `Paths` it visits only the necessary directories.
     pub(super) fn scan(&mut self, scope: &Scope) -> Result<Scan> {
         let mut out = Scan::default();
         if matches!(scope, Scope::Paths(s) if s.is_empty()) {
             return Ok(out);
         }
         if !state_path(&self.root).exists() {
-            bail!("folder {} jest niedostępny", self.root.display());
+            bail!("the folder {} is not available", self.root.display());
         }
         let mut frontier = vec![(String::new(), matches!(scope, Scope::Full))];
         while !frontier.is_empty() {
@@ -82,11 +82,11 @@ fn list((st, root, keep): (&State, &PathBuf, bool), dir: &str, all: bool, scope:
         abs.extend(dir.split('/'));
     }
     let join = |n: &str| if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") };
-    // Nazwa -> czy to plik. Potrzebne do wykrycia tego, co zniknęło.
+    // Name -> whether it is a file. Needed to detect what has disappeared.
     let mut seen: HashMap<String, bool> = HashMap::new();
     let listing = std::fs::read_dir(&abs).and_then(|d| d.collect::<Result<Vec<_>, _>>());
     let Ok(listing) = listing else {
-        // Nieczytelny katalog nie oznacza, że jego zawartość usunięto.
+        // An unreadable directory does not mean its contents were deleted.
         out.unreadable.push(dir.to_string());
         return out;
     };
@@ -98,7 +98,7 @@ fn list((st, root, keep): (&State, &PathBuf, bool), dir: &str, all: bool, scope:
     let ids = |e: &std::fs::DirEntry, m: &Metadata| util::path_id(&e.path(), m);
     for e in listing {
         let Ok(name) = e.file_name().into_string() else {
-            eprintln!("pomijam nazwę spoza Unicode: {}", e.path().display());
+            eprintln!("skipping a name that is not valid Unicode: {}", e.path().display());
             continue;
         };
         let path = join(&name);
@@ -125,7 +125,7 @@ fn list((st, root, keep): (&State, &PathBuf, bool), dir: &str, all: bool, scope:
         } else if m.is_file() {
             out.changed.push(Found { path, kind: Kind::File, size: m.len(), mtime: util::mtime_ns(&m) });
         }
-        // Dowiązania nie są synchronizowane, ale też nie znaczą „usunięto".
+        // Links are not synchronized, but they do not mean "deleted" either.
         seen.insert(name, m.is_file());
     }
     let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };

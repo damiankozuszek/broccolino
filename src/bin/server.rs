@@ -5,28 +5,28 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Serwer Broccolino
+/// Broccolino server
 #[derive(Parser)]
 #[command(version = broccolino::VERSION)]
 struct Args {
-    /// Katalog danych serwera
+    /// Server data directory
     #[arg(long, required_unless_present = "check")]
     data: Option<PathBuf>,
     #[arg(long, default_value = "0.0.0.0:7420")]
     listen: String,
-    /// Adres panelu WWW, np. 0.0.0.0:7421 (domyślnie wyłączony)
+    /// Web panel address, e.g. 0.0.0.0:7421 (off by default)
     #[arg(long)]
     web: Option<String>,
-    /// Ile dni trzymać usunięte pliki w koszu
+    /// How many days to keep deleted files in the trash
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=36500))]
     keep_deleted: u32,
-    /// Ile dni trzymać poprzednie wersje plików
+    /// How many days to keep previous versions of files
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=36500))]
     keep_versions: u32,
-    /// Odzyskaj miejsce od razu po starcie (normalnie raz na dobę)
+    /// Reclaim space right after start (normally once a day)
     #[arg(long)]
     clean_now: bool,
-    /// Tylko sprawdź, czy serwer na tym komputerze przyjmuje połączenia
+    /// Only check whether the server on this computer accepts connections
     #[arg(long)]
     check: bool,
 }
@@ -34,7 +34,7 @@ struct Args {
 fn main() -> Result<()> {
     let a = Args::parse();
     let Some(data) = a.data.filter(|_| !a.check) else {
-        let port = a.listen.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).context("brak numeru portu")?;
+        let port = a.listen.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).context("no port number")?;
         TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3))?;
         return Ok(());
     };
@@ -44,10 +44,10 @@ fn main() -> Result<()> {
     if a.clean_now {
         s.clean_now();
     }
-    println!("Broccolino {} działa na {}", broccolino::VERSION, s.addr());
-    println!("Klucz dostępu dla klientów: {}", data.join("key.txt").display());
+    println!("Broccolino {} is running on {}", broccolino::VERSION, s.addr());
+    println!("Access key for clients: {}", data.join("key.txt").display());
     if let Some(w) = &a.web {
-        println!("Panel WWW: http://{}", s.web(w)?);
+        println!("Web panel: http://{}", s.web(w)?);
     }
     s.run()
 }

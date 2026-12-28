@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Broccolino
+Comment=File synchronization with a server of your own
+Comment[pl]=Synchronizacja plików z własnym serwerem
+Exec=broc-tray
+Icon=broccolino
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=sync;files;cloud;
+StartupWMClass=broccolino

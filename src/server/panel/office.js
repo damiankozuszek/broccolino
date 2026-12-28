@@ -1,6 +1,6 @@
 "use strict";
-// Podgląd dokumentów: PDF (pdf.js), Word (docx-preview) oraz arkusze i prezentacje czytane wprost z ich XML-a.
-// Wszystko dzieje się w przeglądarce, tylko do odczytu; dokument nie trafia do żadnego innego serwera.
+// Viewing documents: PDF (pdf.js), Word (docx-preview), and spreadsheets and presentations read straight from their
+// XML. Everything happens in the browser, read only; the document does not go to any other server.
 
 const DOC_MAX = 64 << 20;
 const wordName = n => /\.(docx|docm|dotx|dotm)$/i.test(n);
@@ -8,24 +8,24 @@ const sheetName = n => /\.(xlsx|xlsm|xltx|xltm|ods|ots)$/i.test(n);
 const slidesName = n => /\.(pptx|pptm|potx|potm|ppsx|ppsm)$/i.test(n);
 const officeName = n => wordName(n) || sheetName(n) || slidesName(n);
 
-/** Sprząta po otwartym dokumencie: przerywa rysowanie i zwalnia obrazy. */
+/** Cleans up after an open document: stops the drawing and releases images. */
 let closeDoc = null;
 function leaveDoc() { closeDoc?.(); closeDoc = null; }
 
-/** Skrypty bibliotek pobierają się dopiero, gdy są potrzebne. */
+/** The scripts of the libraries are downloaded only when needed. */
 const scripts = new Map();
 function script(src) {
-  if (!scripts.has(src)) scripts.set(src, new Promise((ok, no) => document.head.append(el("script", { src, onload: ok, onerror: () => { scripts.delete(src); no(new Error("Nie udało się wczytać podglądu.")); } }))));
+  if (!scripts.has(src)) scripts.set(src, new Promise((ok, no) => document.head.append(el("script", { src, onload: ok, onerror: () => { scripts.delete(src); no(new Error(T("The viewer could not be loaded."))); } }))));
   return scripts.get(src);
 }
 
-/** Pasek z powiększeniem i przewijane pole; `scaled(z)` ustawia powiększenie, `fit()` podaje takie, przy którym dokument mieści się na szerokość. */
+/** A strip with the zoom and a scrolled field; `scaled(z)` sets the zoom, `fit()` gives the one at which the document fits the width. */
 function viewer(line, { scaled, fit, tools = [], kind = "" }) {
-  const box = el("div", { class: "doc " + kind, tabindex: "0" }), much = el("button", { type: "button", class: "tool", title: "Dopasuj do szerokości", onclick: () => set(null) });
+  const box = el("div", { class: "doc " + kind, tabindex: "0" }), much = el("button", { type: "button", class: "tool", title: T("Fit to width"), onclick: () => set(null) });
   let z = 1, auto = true;
   const set = to => {
     auto = to === null;
-    // Zostajemy w tym samym miejscu dokumentu: przy powiększaniu liczy się środek, przy dopasowaniu góra.
+    // We stay in the same place of the document: when zooming the middle counts, when fitting the top.
     const part = auto ? 0 : box.clientHeight / 2, spot = (box.scrollTop + part) / (box.scrollHeight || 1);
     z = Math.min(5, Math.max(0.1, auto ? fit() : to));
     much.textContent = Math.round(z * 100) + "%";
@@ -36,7 +36,7 @@ function viewer(line, { scaled, fit, tools = [], kind = "" }) {
   box.addEventListener("wheel", e => { if (e.ctrlKey) { e.preventDefault(); set(z * Math.exp(-e.deltaY / 400)); } }, { passive: false });
   let width = 0;
   const watch = new ResizeObserver(() => { if (auto && box.clientWidth && Math.abs(box.clientWidth - width) > 1) { width = box.clientWidth; set(null); } });
-  const view = [line(), el("div", { class: "editor paper" }, el("div", { class: "strip" }, by("−", "Pomniejsz", 1 / 1.2), much, by("+", "Powiększ", 1.2), ...tools), box)];
+  const view = [line(), el("div", { class: "editor paper" }, el("div", { class: "strip" }, by("−", T("Zoom out"), 1 / 1.2), much, by("+", T("Zoom in"), 1.2), ...tools), box)];
   view.box = box;
   view.watch = () => watch.observe(box);
   view.unwatch = () => watch.disconnect();
@@ -44,7 +44,7 @@ function viewer(line, { scaled, fit, tools = [], kind = "" }) {
   return view;
 }
 
-/** Odnośnik z dokumentu: tylko do stron i poczty, zawsze w nowej karcie. */
+/** A link from a document: only to pages and mail, always in a new tab. */
 function outside(url) {
   try { return /^(https?|mailto|tel):$/.test(new URL(url).protocol) ? url : null; } catch { return null; }
 }
@@ -52,29 +52,29 @@ function outside(url) {
 // ---- PDF ----
 
 let pdfLib = null;
-const loadPdf = () => pdfLib ??= import("/pdf/pdf.mjs").then(m => { m.GlobalWorkerOptions.workerSrc = "/pdf/pdf.worker.mjs"; return m; }, () => { pdfLib = null; throw new Error("Nie udało się wczytać podglądu PDF."); });
+const loadPdf = () => pdfLib ??= import("/pdf/pdf.mjs").then(m => { m.GlobalWorkerOptions.workerSrc = "/pdf/pdf.worker.mjs"; return m; }, () => { pdfLib = null; throw new Error(T("The PDF viewer could not be loaded.")); });
 
 async function pdfView(file, head, line) {
   const lib = await loadPdf();
-  // Pobieramy tylko te kawałki, które są potrzebne, więc duży plik otwiera się od razu.
+  // We download only the pieces that are needed, so a large file opens right away.
   const range = new lib.PDFDataRangeTransport(file.size, head);
   range.requestDataRange = (a, b) => file.all(a, Math.min(b, file.size) - a).then(d => {
-    // Gdy dokument już zamknięto, nikt na ten kawałek nie czeka.
-    if (!task.destroyed) try { range.onDataRange(a, d); } catch { /* strona, dla której był potrzebny, zniknęła z ekranu */ }
+    // When the document is closed, nobody waits for this piece any more.
+    if (!task.destroyed) try { range.onDataRange(a, d); } catch { /* the page it was needed for has left the screen */ }
   }, e => { if (!task.destroyed) { failed(e); task.destroy(); } });
   const task = lib.getDocument({ range, rangeChunkSize: 262144, disableAutoFetch: true, disableStream: true, useWasm: false, wasmUrl: "/pdf/", standardFontDataUrl: "/pdf/", enableXfa: false });
   task.onPassword = (send, why) => {
-    const [row, pass] = input("Hasło do dokumentu", { type: "password", required: true, autocomplete: "off" });
+    const [row, pass] = input(T("Document password"), { type: "password", required: true, autocomplete: "off" });
     let given = false;
-    openDialog("Ten PDF jest zabezpieczony hasłem", why === 2 && el("p", { class: "error" }, "To hasło nie pasuje."), form("Otwórz", async () => { given = true; dialog.close(); send(pass.value); }, row));
-    dialog.addEventListener("close", () => { if (!given) send(new Error("Bez hasła nie da się go otworzyć.")); }, { once: true });
+    openDialog(T("This PDF is protected with a password"), why === 2 && el("p", { class: "error" }, T("This password does not match.")), form(T("Open"), async () => { given = true; dialog.close(); send(pass.value); }, row));
+    dialog.addEventListener("close", () => { if (!given) send(new Error(T("It cannot be opened without the password."))); }, { once: true });
   };
   let pdf;
-  try { pdf = await task.promise; } catch (e) { task.destroy(); throw new Error(e.name === "InvalidPDFException" ? "Ten plik PDF jest uszkodzony." : "Nie udało się otworzyć tego PDF. " + e.message); }
+  try { pdf = await task.promise; } catch (e) { task.destroy(); throw new Error(e.name === "InvalidPDFException" ? T("This PDF file is damaged.") : T("This PDF could not be opened. {}", e.message)); }
   const first = (await pdf.getPage(1)).getViewport({ scale: 1 }), PX = 96 / 72;
   let zoom = 1, now = 1, query = "";
-  const count = el("input", { class: "page-no", inputmode: "numeric", "aria-label": "Numer strony", value: 1, onchange: () => go(Number(count.value) || now) });
-  const find = el("input", { type: "search", placeholder: "szukaj w dokumencie", "aria-label": "Szukaj w dokumencie", onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); search(e.shiftKey ? -1 : 1).catch(failed); } } });
+  const count = el("input", { class: "page-no", inputmode: "numeric", "aria-label": T("Page number"), value: 1, onchange: () => go(Number(count.value) || now) });
+  const find = el("input", { type: "search", placeholder: T("search in the document"), "aria-label": T("Search in the document"), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); search(e.shiftKey ? -1 : 1).catch(failed); } } });
   const pages = Array.from({ length: pdf.numPages }, (_, i) => ({ n: i + 1, w: first.width, h: first.height, el: el("div", { class: "sheet", "data-n": i + 1 }) }));
   const size1 = p => { p.el.style.width = p.w * PX * zoom + "px"; p.el.style.height = p.h * PX * zoom + "px"; };
   const view = viewer(line, {
@@ -95,7 +95,7 @@ async function pdfView(file, head, line) {
     const base1 = page.getViewport({ scale: 1 });
     if (base1.width !== p.w || base1.height !== p.h) { p.w = base1.width; p.h = base1.height; size1(p); }
     const viewport = page.getViewport({ scale: zoom * PX });
-    // Bardzo duże powiększenie rysujemy mniej gęsto, bo przeglądarki ograniczają rozmiar obrazu.
+    // A very large zoom is drawn less densely, because browsers limit the size of an image.
     const dense = Math.min(window.devicePixelRatio || 1, Math.sqrt(16e6 / (viewport.width * viewport.height)));
     const canvas = el("canvas", { width: Math.floor(viewport.width * dense), height: Math.floor(viewport.height * dense) });
     p.job = page.render({ canvas, viewport, transform: dense === 1 ? undefined : [dense, 0, 0, dense, 0, 0] });
@@ -111,7 +111,7 @@ async function pdfView(file, head, line) {
       if (a.subtype !== "Link" || !a.url && !a.dest) continue;
       const [[x1, y1], [x2, y2]] = [viewport.convertToViewportPoint(a.rect[0], a.rect[1]), viewport.convertToViewportPoint(a.rect[2], a.rect[3])], url = a.url && outside(a.url);
       if (a.url && !url) continue;
-      const l = url ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", title: url }) : el("button", { type: "button", "aria-label": "Przejdź w dokumencie", onclick: () => jump(a.dest).catch(failed) });
+      const l = url ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", title: url }) : el("button", { type: "button", "aria-label": T("Go to a place in the document"), onclick: () => jump(a.dest).catch(failed) });
       l.classList.add("spot");
       Object.assign(l.style, { left: Math.min(x1, x2) + "px", top: Math.min(y1, y2) + "px", width: Math.abs(x2 - x1) + "px", height: Math.abs(y2 - y1) + "px" });
       if (!stale()) p.el.append(l);
@@ -135,7 +135,7 @@ async function pdfView(file, head, line) {
       p.text ??= plain((await (await pdf.getPage(p.n)).getTextContent()).items.map(t => t.str + (t.hasEOL ? " " : "")).join(""));
       if (p.text.includes(q)) return go(p.n);
     }
-    toast("Nie ma tego w dokumencie.");
+    toast(T("The document does not contain this."));
   }
   const near = new IntersectionObserver(list => {
     for (const x of list) {
@@ -160,24 +160,24 @@ async function pdfView(file, head, line) {
   return view;
 }
 
-// ---- wspólne dla dokumentów Office ----
+// ---- shared by Office documents ----
 
-/** Plik w pamięci, z którego czyta się tak samo jak z serwera. */
+/** A file in memory that is read the same way as one from the server. */
 class Loaded {
   constructor(bytes) { this.bytes = bytes; this.size = bytes.length; }
   async all(from, len) { return this.bytes.slice(from, from + len); }
 }
 
 const kids = (n, name) => n ? [...n.children].filter(c => c.localName === name) : [];
-/** Pierwszy potomek po ścieżce nazw. */
+/** The first descendant along a path of names. */
 const kid = (n, ...path) => path.reduce((a, name) => a && [...a.children].find(c => c.localName === name), n) || null;
-/** Atrybut bez względu na przedrostek, np. `r:id`. */
+/** An attribute regardless of its prefix, e.g. `r:id`. */
 const attr = (n, name) => n ? n.getAttribute(name) ?? [...n.attributes].find(a => a.localName === name)?.value ?? null : null;
-/** Numer powiązania `r:id`; zwykłe `id` obok niego to co innego. */
+/** The number of the relationship `r:id`; a plain `id` next to it is something else. */
 const relId = n => [...n.attributes].find(a => a.localName === "id" && a.prefix)?.value;
 const IMAGES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", bmp: "image/bmp", webp: "image/webp", svg: "image/svg+xml" };
 
-/** Części dokumentu: XML, powiązania między nimi i obrazy. */
+/** Parts of a document: XML, the relationships between them, and images. */
 class Pack {
   constructor(file, items) { this.file = file; this.items = new Map(items.map(x => [x.name.toLowerCase(), x])); this.cache = new Map(); this.urls = []; }
   keep(key, make) { if (!this.cache.has(key)) this.cache.set(key, make()); return this.cache.get(key); }
@@ -187,11 +187,11 @@ class Pack {
     return this.keep(path, async () => {
       if (!path || !this.has(path)) return null;
       const d = new DOMParser().parseFromString(new TextDecoder().decode(await this.bytes(path)), "text/xml");
-      if (d.getElementsByTagName("parsererror").length) throw new Error("Ten dokument jest uszkodzony.");
+      if (d.getElementsByTagName("parsererror").length) throw new Error(T("This document is damaged."));
       return d.documentElement;
     });
   }
-  /** Powiązania: id → { path, type }. */
+  /** Relationships: id → { path, type }. */
   rels(path) {
     return this.keep("rels " + path, async () => {
       const cut = path.lastIndexOf("/") + 1, x = await this.xml(path.slice(0, cut) + "_rels/" + path.slice(cut) + ".rels"), out = new Map();
@@ -205,7 +205,7 @@ class Pack {
     });
   }
   async related(path, type) { return [...(await this.rels(path)).values()].find(r => r.type === type)?.path || ""; }
-  /** Adres obrazu albo `null`, gdy przeglądarka nie zna jego formatu. */
+  /** The address of an image, or `null` when the browser does not know its format. */
   image(path) {
     return this.keep("img " + path, async () => {
       const type = IMAGES[path.split(".").at(-1).toLowerCase()];
@@ -219,14 +219,14 @@ class Pack {
 }
 
 const hex2 = n => Math.round(Math.min(255, Math.max(0, n))).toString(16).padStart(2, "0");
-/** Zmienia jasność koloru `rrggbb` (HSL), tak jak robi to Office. */
+/** Changes the lightness of a colour `rrggbb` (HSL) the way Office does. */
 function shade(rgb, change) {
   const c = [0, 2, 4].map(i => parseInt(rgb.slice(i, i + 2), 16) / 255), hi = Math.max(...c), lo = Math.min(...c), l = (hi + lo) / 2, d = hi - lo;
   const s = d ? d / (1 - Math.abs(2 * l - 1)) : 0, h = !d ? 0 : hi === c[0] ? ((c[1] - c[2]) / d + 6) % 6 : hi === c[1] ? (c[2] - c[0]) / d + 2 : (c[0] - c[1]) / d + 4;
   const nl = Math.min(1, Math.max(0, change(l))), a = s * Math.min(nl, 1 - nl);
   return [0, 8, 4].map(n => { const k = (n + h * 2) % 12; return hex2(255 * (nl - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))); }).join("");
 }
-/** Kolory motywu: nazwa → `rrggbb`. */
+/** Theme colours: name → `rrggbb`. */
 function themeColors(x) {
   const out = {};
   for (const c of kid(x, "themeElements", "clrScheme")?.children || []) out[c.localName] = (c.firstElementChild?.getAttribute("lastClr") || c.firstElementChild?.getAttribute("val") || "000000").toLowerCase();
@@ -234,14 +234,14 @@ function themeColors(x) {
 }
 
 async function officeView(file, name, line, plain) {
-  if (file.size > DOC_MAX) throw new Error("Ten dokument jest za duży, żeby go tu pokazać. Pobierz go.");
+  if (file.size > DOC_MAX) throw new Error(T("This document is too large to show here. Download it."));
   const data = await file.all(0, file.size), local = new Loaded(data);
   if (wordName(name)) return wordView(data, line, plain);
   const pack = new Pack(local, await zipList(local));
   return sheetName(name) ? sheetsView(pack, line) : slidesView(pack, line);
 }
 
-/** Widok z gotową zawartością `inner`, powiększaną w całości. */
+/** A view with ready content `inner`, zoomed as a whole. */
 function pageView(line, inner, { kind, tools, natural, closed }) {
   const view = viewer(line, { kind, tools, scaled: z => { inner.style.zoom = z; }, fit: () => { const w = natural?.(); return w ? Math.min(1.4, (view.box.clientWidth - 16) / w) : 1; } });
   view.box.append(inner);
@@ -255,7 +255,7 @@ async function wordView(data, line, plain) {
   await script("/docx/jszip.js");
   await script("/docx/docx-preview.js");
   const urls = [];
-  // Polityka panelu nie wpuszcza stylów zapisanych w atrybutach, więc elementy tworzymy sami.
+  // The panel's policy does not let in styles written in attributes, so we create the elements ourselves.
   const make = e => {
     if (typeof e === "string") return document.createTextNode(e);
     if (e instanceof Node) return e;
@@ -275,33 +275,37 @@ async function wordView(data, line, plain) {
   try {
     const o = { h: make, ignoreFonts: true, renderAltChunks: false, className: "docx", ignoreLastRenderedPageBreak: false };
     nodes = await docx.renderDocument(await docx.parseAsync(data, o), o);
-  } catch { throw new Error("Nie udało się odczytać tego dokumentu. Może być uszkodzony albo zabezpieczony hasłem."); }
+  } catch { throw new Error(T("This document could not be read. It may be damaged or protected with a password.")); }
   const host = el("div", { class: "letter" }), root = host.attachShadow({ mode: "open" }), css = new CSSStyleSheet();
   css.replaceSync(nodes.filter(n => n.nodeName === "STYLE").map(n => n.textContent).join("\n") + "\n:host { display: block; width: max-content; margin: 0 auto; font: 400 11pt/normal Calibri, Carlito, Arial, sans-serif; color: #000; text-align: left; } .docx-wrapper { background: none !important; padding: 8px 0 !important; align-items: center; } .docx-wrapper > section.docx { box-shadow: 0 1px 6px #0006 !important; margin-bottom: 14px !important; color: #000; } a[href] { color: #0563c1 !important; text-decoration: underline !important; }");
-  // Numery list stoją poza tekstem, więc czcionkę dokumentu muszą dostać osobno.
+  // List numbers stand outside the text, so they need to get the document's font separately.
   for (const r of [...css.cssRules]) if (r.selectorText === ".docx span" && r.style.fontSize) css.insertRule(".docx p { font-size: " + r.style.fontSize + "; font-family: " + (r.style.fontFamily || "inherit") + "; }", css.cssRules.length);
   root.adoptedStyleSheets = [css];
   root.append(...nodes.filter(n => n.nodeName !== "STYLE"));
   root.querySelectorAll("img").forEach(i => i.src.startsWith("blob:") && urls.push(i.src));
   root.querySelectorAll("a[href]").forEach(a => { if (!a.getAttribute("href").startsWith("#")) { a.target = "_blank"; a.rel = "noopener noreferrer"; } });
-  // Odnośnik do zakładki nie może zmienić adresu panelu.
+  // A link to a bookmark must not change the panel's address.
   root.addEventListener("click", e => {
     const to = e.target.closest?.("a[href^='#']")?.getAttribute("href").slice(1);
     if (to === undefined) return;
     e.preventDefault();
     root.getElementById(to)?.scrollIntoView({ block: "start" });
   });
-  return pageView(line, host, { kind: "word-box", tools: [plain && action("Sam tekst", "tool", plain)], natural: () => Math.max(...[...root.querySelectorAll("section.docx")].map(s => s.offsetWidth), 0), closed: () => urls.forEach(u => URL.revokeObjectURL(u)) });
+  return pageView(line, host, { kind: "word-box", tools: [plain && action(T("Text only"), "tool", plain)], natural: () => Math.max(...[...root.querySelectorAll("section.docx")].map(s => s.offsetWidth), 0), closed: () => urls.forEach(u => URL.revokeObjectURL(u)) });
 }
 
-// ---- arkusze ----
+// ---- spreadsheets ----
 
 const PALETTE = "000000 ffffff ff0000 00ff00 0000ff ffff00 ff00ff 00ffff 000000 ffffff ff0000 00ff00 0000ff ffff00 ff00ff 00ffff 800000 008000 000080 808000 800080 008080 c0c0c0 808080 9999ff 993366 ffffcc ccffff 660066 ff8080 0066cc ccccff 000080 ff00ff ffff00 00ffff 800080 800000 008080 0000ff 00ccff ccffff ccffcc ffff99 99ccff ff99cc cc99ff ffcc99 3366ff 33cccc 99cc00 ffcc00 ff9900 ff6600 666699 969696 003366 339966 003300 333300 993300 993366 333399 333333".split(" ");
-const FORMATS = { 1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", 5: "#,##0 zł", 6: "#,##0 zł", 7: "#,##0.00 zł", 8: "#,##0.00 zł", 9: "0%", 10: "0.00%", 11: "0.00E+00", 12: "# ?/?", 13: "# ??/??", 14: "dd.mm.yyyy", 15: "d-mmm-yy", 16: "d-mmm", 17: "mmm-yy", 18: "h:mm AM/PM", 19: "h:mm:ss AM/PM", 20: "h:mm", 21: "h:mm:ss", 22: "dd.mm.yyyy h:mm", 37: "#,##0", 38: "#,##0", 39: "#,##0.00", 40: "#,##0.00", 41: "#,##0", 42: "#,##0 zł", 43: "#,##0.00", 44: "#,##0.00 zł", 45: "mm:ss", 46: "[h]:mm:ss", 47: "mm:ss", 48: "0.0E+0", 49: "@" };
-const MONTHS = ["styczeń", "luty", "marzec", "kwiecień", "maj", "czerwiec", "lipiec", "sierpień", "wrzesień", "październik", "listopad", "grudzień"], OF_MONTH = ["stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca", "sierpnia", "września", "października", "listopada", "grudnia"], WEEK = ["niedziela", "poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota"];
-const general = v => { const a = Math.abs(v); return (a && (a < 1e-9 || a >= 1e15) ? v.toExponential(5).replace(/\.?0+e/, "e").toUpperCase() : String(Number(v.toPrecision(11)))).replace(".", ","); };
+/** Formats that Excel shows according to the settings of the computer. */
+const MONEY = LANG === "pl" ? " zł" : "", SHORT_DATE = new Intl.DateTimeFormat(LOCALE, { day: "2-digit", month: "2-digit", year: "numeric" }).formatToParts(0).map(p => ({ day: "dd", month: "mm", year: "yyyy" }[p.type] || p.value)).join("");
+const FORMATS = { 1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", 5: "#,##0" + MONEY, 6: "#,##0" + MONEY, 7: "#,##0.00" + MONEY, 8: "#,##0.00" + MONEY, 9: "0%", 10: "0.00%", 11: "0.00E+00", 12: "# ?/?", 13: "# ??/??", 14: SHORT_DATE, 15: "d-mmm-yy", 16: "d-mmm", 17: "mmm-yy", 18: "h:mm AM/PM", 19: "h:mm:ss AM/PM", 20: "h:mm", 21: "h:mm:ss", 22: SHORT_DATE + " h:mm", 37: "#,##0", 38: "#,##0", 39: "#,##0.00", 40: "#,##0.00", 41: "#,##0", 42: "#,##0" + MONEY, 43: "#,##0.00", 44: "#,##0.00" + MONEY, 45: "mm:ss", 46: "[h]:mm:ss", 47: "mm:ss", 48: "0.0E+0", 49: "@" };
+const part = (type, options, d) => new Intl.DateTimeFormat(LOCALE, { timeZone: "UTC", ...options }).formatToParts(d).find(p => p.type === type)?.value || "";
+/** Names of months and days in the language of the panel. Some languages have another form of the month next to a day. */
+const MONTHS = Array.from({ length: 12 }, (_, i) => part("month", { month: "long" }, Date.UTC(2023, i, 1))), OF_MONTH = MONTHS.map((_, i) => part("month", { day: "numeric", month: "long" }, Date.UTC(2023, i, 1))), WEEK = Array.from({ length: 7 }, (_, i) => part("weekday", { weekday: "long" }, Date.UTC(2023, 0, i + 1)));
+const general = v => { const a = Math.abs(v); return (a && (a < 1e-9 || a >= 1e15) ? v.toExponential(5).replace(/\.?0+e/, "e").toUpperCase() : String(Number(v.toPrecision(11)))).replace(".", COMMA); };
 
-/** Liczba w postaci, jaką nadaje jej format komórki z Excela. */
+/** A number in the form given to it by an Excel cell format. */
 function formatted(v, code, old1904) {
   if (!code || /^general$/i.test(code)) return general(v);
   const parts = code.match(/(?:"[^"]*"|\\.|\[[^\]]*\]|[^;"\\[])+/g) || [code];
@@ -310,7 +314,7 @@ function formatted(v, code, old1904) {
   if (/^general$/i.test(f.trim())) return general(v);
   const bare = f.replace(/"[^"]*"|\\.|_.|\*.|\[(?!h+\]|m+\]|s+\])[^\]]*\]/gi, "");
   if (/[ymdhs]/i.test(bare)) return formattedDate(v, f, old1904);
-  // Napisy zostają, a resztę zamieniamy na jedną liczbę.
+  // Texts stay, and the rest is replaced with a single number.
   const t = [], hole = f.replace(/\[\$([^\]-]*)[^\]]*\]/g, '"$1"').replace(/\[[^\]]*\]/g, "").replace(/"([^"]*)"|\\(.)|_.|\*./g, (m, a, b) => { if (a === undefined && b === undefined) return ""; t.push(a ?? b); return "\u0001"; });
   const m = hole.match(/[#0? ]*[#0?]\s*\/\s*[?\d]+|[#0?][#0?,. ]*(?:E[+-]?0+)?/i);
   const fill = s => s.replace(/\u0001/g, () => t.shift());
@@ -327,21 +331,21 @@ function formatted(v, code, old1904) {
     const after = dot < 0 ? "" : body.slice(dot + 1).replace(/[^#0?]/g, ""), min = (after.match(/^.*0/)?.[0] || "").length, before = (dot < 0 ? body : body.slice(0, dot)).replace(/[^0]/g, "").length;
     if (exp !== undefined) {
       const [a, b] = n.toExponential(after.length).split("e");
-      num = a.replace(".", ",") + "E" + (b[0] === "-" ? "-" : "+") + b.slice(1).padStart(exp.replace(/\D/g, "").length, "0");
+      num = a.replace(".", COMMA) + "E" + (b[0] === "-" ? "-" : "+") + b.slice(1).padStart(exp.replace(/\D/g, "").length, "0");
     } else {
       let [a, b = ""] = Math.abs(n).toFixed(Math.min(after.length, 20)).split(".");
       while (b.length > min && b.endsWith("0")) b = b.slice(0, -1);
       if (a === "0" && !before) a = b ? "" : before === 0 && !b ? "" : a;
       a = a.padStart(before, "0");
-      if (/,(?!,*$)/.test(body.replace(/\..*/, ""))) a = a.replace(/\B(?=(\d{3})+$)/g, "\u00a0");
-      num = (n < 0 && (Number(a.replace(/\D/g, "")) || Number(b)) ? "-" : "") + a + (b ? "," + b : "");
+      if (/,(?!,*$)/.test(body.replace(/\..*/, ""))) a = a.replace(/\B(?=(\d{3})+$)/g, THOUSANDS);
+      num = (n < 0 && (Number(a.replace(/\D/g, "")) || Number(b)) ? "-" : "") + a + (b ? COMMA + b : "");
     }
   }
   const [x, y] = [hole.slice(0, m.index), hole.slice(m.index + m[0].trimEnd().length)];
   return fill(x) + num + fill(y);
 }
 function formattedDate(v, f, old1904) {
-  // Excel liczy dni od 1900 r. i ma w nim nieistniejący 29 lutego.
+  // Excel counts days from 1900 and has a February 29 there that never existed.
   const days = v + (old1904 ? 1462 : v < 60 ? 1 : 0), ms = Math.round(days * 86400) * 1000, d = new Date(Date.UTC(1899, 11, 30) + ms), pm = /am\/pm|a\/p/i.test(f);
   const two = n => String(n).padStart(2, "0"), list = f.match(/"[^"]*"|\\.|\[[^\]]*\]|am\/pm|a\/p|y+|m+|d+|h+|s+(?:\.0+)?|_.|\*.|./gi) || [];
   let last = "";
@@ -359,7 +363,7 @@ function formattedDate(v, f, old1904) {
     if (c === "h") { last = "h"; const h = pm ? d.getUTCHours() % 12 || 12 : d.getUTCHours(); return n > 1 ? two(h) : h; }
     if (c === "s") { last = "s"; return n > 1 ? two(d.getUTCSeconds()) : d.getUTCSeconds(); }
     if (c === "m") {
-      // „m” po godzinie albo przed sekundami to minuty.
+      // "m" after an hour or before seconds means minutes.
       const next = list.slice(i + 1).find(x => /^\[?[hsdmy]/i.test(x));
       if (last === "h" || /^\[?s/i.test(next || "")) { last = ""; return n > 1 ? two(d.getUTCMinutes()) : d.getUTCMinutes(); }
       return n === 1 ? d.getUTCMonth() + 1 : n === 2 ? two(d.getUTCMonth() + 1) : n === 3 ? MONTHS[d.getUTCMonth()].slice(0, 3) : (list.some(x => /^d{1,2}$/i.test(x)) ? OF_MONTH : MONTHS)[d.getUTCMonth()];
@@ -369,17 +373,17 @@ function formattedDate(v, f, old1904) {
 }
 
 const letters = n => { let s = ""; for (n++; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + (n - 1) % 26) + s; return s; };
-/** `B12` → [kolumna, wiersz] od zera. */
+/** `B12` → [column, row] from zero. */
 function cellAt(ref) {
   const m = /^\$?([A-Z]+)\$?(\d+)$/i.exec(ref || "");
   return m ? [[...m[1].toUpperCase()].reduce((a, c) => a * 26 + c.charCodeAt(0) - 64, 0) - 1, m[2] - 1] : null;
 }
 
-/** Skoroszyt jako lista arkuszy; każdy wczytuje się dopiero po wybraniu. */
+/** A workbook as a list of sheets; each is loaded only when chosen. */
 async function workbook(pack) {
   if (pack.has("content.xml")) return openSheets(await pack.xml("content.xml"));
   const main = [...(await pack.rels("")).values()].find(r => r.type === "officeDocument")?.path || "xl/workbook.xml", wb = await pack.xml(main), rels = await pack.rels(main);
-  if (!wb) throw new Error("Nie udało się odczytać tego arkusza. Może być zabezpieczony hasłem.");
+  if (!wb) throw new Error(T("This spreadsheet could not be read. It may be protected with a password."));
   const [strings, styles, themeX] = await Promise.all(["sharedStrings", "styles", "theme"].map(async t => pack.xml(await pack.related(main, t))));
   const rich = n => n ? n.localName === "t" ? n.textContent : [...n.children].filter(c => c.localName !== "rPh").map(rich).join("") : "";
   const shared = kids(strings, "si").map(rich), theme = themeColors(themeX), order1 = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
@@ -412,7 +416,7 @@ async function workbook(pack) {
     name: s.getAttribute("name"),
     async load() {
       const x = await pack.xml(rels.get(relId(s))?.path || "");
-      if (!x || !kid(x, "sheetData")) return { rows: [], widths: [], merges: [], note: "Ten arkusz zawiera tylko wykres, którego nie da się tu pokazać." };
+      if (!x || !kid(x, "sheetData")) return { rows: [], widths: [], merges: [], note: T("This sheet contains only a chart, which cannot be shown here.") };
       const widths = [], base1 = Number(kid(x, "sheetFormatPr")?.getAttribute("defaultColWidth")) || 8.43;
       kids(kid(x, "cols"), "col").forEach(c => { for (let i = c.getAttribute("min") - 1; i < Math.min(c.getAttribute("max"), 400); i++) widths[i] = /^(1|true)$/.test(c.getAttribute("hidden") || "") ? 0 : Math.round((Number(c.getAttribute("width")) || base1) * 7 + 5); });
       const rows = [];
@@ -425,7 +429,7 @@ async function workbook(pack) {
           col = cellAt(c.getAttribute("r"))?.[0] ?? col + 1;
           const t = c.getAttribute("t"), v = kid(c, "v")?.textContent, look = looks[c.getAttribute("s") || 0];
           let text = "", right = false;
-          if (t === "s") text = shared[v] ?? ""; else if (t === "inlineStr") text = rich(kid(c, "is")); else if (t === "b") text = v === "1" ? "PRAWDA" : "FAŁSZ"; else if (v !== undefined) {
+          if (t === "s") text = shared[v] ?? ""; else if (t === "inlineStr") text = rich(kid(c, "is")); else if (t === "b") text = v === "1" ? T("TRUE") : T("FALSE"); else if (v !== undefined) {
             const n = Number(v);
             if (t === "str" || t === "e" || t === "d" || Number.isNaN(n)) text = v; else { text = formatted(n, look?.code, date1904); right = true; }
           }
@@ -434,12 +438,12 @@ async function workbook(pack) {
         rows[at] = row;
       }
       const merges = kids(kid(x, "mergeCells"), "mergeCell").map(m => m.getAttribute("ref").split(":").map(cellAt)).filter(m => m[0] && m[1]);
-      return { rows, widths, merges, base: Math.round(base1 * 7 + 5), grid: kid(x, "sheetViews", "sheetView")?.getAttribute("showGridLines") !== "0", note: kid(x, "drawing") ? "Ten arkusz ma też wykresy albo obrazy, których tu nie widać." : "" };
+      return { rows, widths, merges, base: Math.round(base1 * 7 + 5), grid: kid(x, "sheetViews", "sheetView")?.getAttribute("showGridLines") !== "0", note: kid(x, "drawing") ? T("This sheet also has charts or images that are not visible here.") : "" };
     },
   }));
 }
 
-/** Arkusze LibreOffice: wartości w takiej postaci, w jakiej zapisał je program. */
+/** LibreOffice spreadsheets: values in the form in which the program saved them. */
 function openSheets(x) {
   return kids(kid(x, "body", "spreadsheet"), "table").map(t => ({
     name: attr(t, "name"),
@@ -473,7 +477,7 @@ async function sheetsView(pack, line) {
   const book = await workbook(pack), table = el("table", { class: "cells" }), body = el("div", { class: "book" }, table), info = el("p", { class: "soft small note" });
   const tabs = el("div", { class: "strip tabs-strip", role: "tablist" });
   let turn1 = 0;
-  if (!book.length) throw new Error("W tym pliku nie ma arkuszy.");
+  if (!book.length) throw new Error(T("There are no sheets in this file."));
   async function show(i) {
     const mine = ++turn1, s = await book[i].load();
     if (mine !== turn1) return;
@@ -487,7 +491,7 @@ async function sheetsView(pack, line) {
     const col = w => { const c = el("col"); c.style.width = w + "px"; return c; }, rows = el("tbody");
     table.replaceChildren(el("colgroup", {}, col(46), Array.from({ length: cols }, (_, c) => col(width(c)))), el("thead", {}, el("tr", {}, el("th"), Array.from({ length: cols }, (_, c) => el("th", {}, width(c) ? letters(c) : "")))), rows);
     let n = 0;
-    const more = el("button", { type: "button", class: "quiet", onclick: () => add() }, "Pokaż dalsze wiersze");
+    const more = el("button", { type: "button", class: "quiet", onclick: () => add() }, T("Show more rows"));
     function add() {
       const end = Math.min(s.rows.length, n + 1000), out = [];
       for (; n < end; n++) {
@@ -499,7 +503,7 @@ async function sheetsView(pack, line) {
           if (span === null) continue;
           const v = r?.cells.get(c), td = el("td", { class: v?.right ? "num" : v?.center ? "mid" : null, colspan: span?.[0] > 1 ? span[0] : null, rowspan: span?.[1] > 1 ? Math.min(span[1], end - n) : null }, v?.text ?? "");
           v?.css?.forEach(([k, x]) => { td.style[k] = x; });
-          // Długi napis wychodzi na puste komórki obok, jak w Excelu.
+          // A long text spills over the empty cells next to it, like in Excel.
           if (v?.text.length > 5 && !v.right && !v.center && !span && !td.style.whiteSpace && /^(left|)$/.test(td.style.textAlign)) {
             let room = width(c), next = c + 1;
             while (next < cols && !r.cells.get(next)?.text && covered.get(n + ":" + next) === undefined) room += width(next++);
@@ -513,7 +517,7 @@ async function sheetsView(pack, line) {
       more.hidden = n >= s.rows.length;
     }
     add();
-    info.textContent = s.note || (s.rows.length ? "" : "Ten arkusz jest pusty.");
+    info.textContent = s.note || (s.rows.length ? "" : T("This sheet is empty."));
     body.replaceChildren(info, table, more);
     info.hidden = !info.textContent;
     view.box.scrollTo(0, 0);
@@ -525,20 +529,20 @@ async function sheetsView(pack, line) {
   return view;
 }
 
-// ---- prezentacje ----
+// ---- presentations ----
 
 const EMU = 9525;
-/** Wielokąty najczęstszych kształtów w procentach pola. */
+/** Polygons of the most common shapes in percent of the box. */
 const POLYGONS = { triangle: "50% 0,100% 100%,0 100%", rtTriangle: "0 0,100% 100%,0 100%", diamond: "50% 0,100% 50%,50% 100%,0 50%", parallelogram: "25% 0,100% 0,75% 100%,0 100%", trapezoid: "25% 0,75% 0,100% 100%,0 100%", hexagon: "25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%", pentagon: "50% 0,100% 38%,81% 100%,19% 100%,0 38%", octagon: "29% 0,71% 0,100% 29%,100% 71%,71% 100%,29% 100%,0 71%,0 29%", homePlate: "0 0,75% 0,100% 50%,75% 100%,0 100%", chevron: "0 0,75% 0,100% 50%,75% 100%,0 100%,25% 50%", rightArrow: "0 25%,60% 25%,60% 0,100% 50%,60% 100%,60% 75%,0 75%", leftArrow: "100% 25%,40% 25%,40% 0,0 50%,40% 100%,40% 75%,100% 75%", downArrow: "25% 0,75% 0,75% 60%,100% 60%,50% 100%,0 60%,25% 60%", upArrow: "25% 100%,75% 100%,75% 40%,100% 40%,50% 0,0 40%,25% 40%", star5: "50% 0,61% 35%,98% 35%,68% 57%,79% 91%,50% 70%,21% 91%,32% 57%,2% 35%,39% 35%", plus: "33% 0,67% 0,67% 33%,100% 33%,100% 67%,67% 67%,67% 100%,33% 100%,33% 67%,0 67%,0 33%,33% 33%" };
 
 async function slidesView(pack, line) {
   const main = [...(await pack.rels("")).values()].find(r => r.type === "officeDocument")?.path || "ppt/presentation.xml", pres = await pack.xml(main), rels = await pack.rels(main);
-  if (!pres) throw new Error("Nie udało się odczytać tej prezentacji. Może być zabezpieczona hasłem.");
+  if (!pres) throw new Error(T("This presentation could not be read. It may be protected with a password."));
   const sz = kid(pres, "sldSz"), W = Number(sz?.getAttribute("cx") || 12192000) / EMU, H = Number(sz?.getAttribute("cy") || 6858000) / EMU;
   const list = kids(kid(pres, "sldIdLst"), "sldId").map(s => rels.get(relId(s))?.path).filter(Boolean);
-  if (!list.length) throw new Error("Ta prezentacja nie ma slajdów.");
+  if (!list.length) throw new Error(T("This presentation has no slides."));
   const deck = el("div", { class: "deck" }), pages = list.map((path, i) => {
-    const s = el("div", { class: "slide", "data-n": i, "aria-label": "Slajd " + (i + 1) });
+    const s = el("div", { class: "slide", "data-n": i, "aria-label": T("Slide {}", (i + 1)) });
     s.style.width = W + "px";
     s.style.height = H + "px";
     return s;
@@ -547,10 +551,10 @@ async function slidesView(pack, line) {
   const near = new IntersectionObserver(seen => {
     for (const x of seen) if (x.isIntersecting) {
       near.unobserve(x.target);
-      slide(pack, list[x.target.dataset.n], pres).then(n => x.target.append(...n), () => x.target.append(el("p", { class: "lost" }, "Nie udało się pokazać tego slajdu.")));
+      slide(pack, list[x.target.dataset.n], pres).then(n => x.target.append(...n), () => x.target.append(el("p", { class: "lost" }, T("This slide could not be shown."))));
     }
   }, { rootMargin: "1500px 0px" });
-  const view = pageView(line, deck, { kind: "slides", natural: () => W, tools: [el("span", { class: "soft small" }, plural(list.length, "slajd", "slajdy", "slajdów"))], closed: () => { near.disconnect(); pack.close(); } }), ready = view.ready;
+  const view = pageView(line, deck, { kind: "slides", natural: () => W, tools: [el("span", { class: "soft small" }, Tn("{} slide|{} slides", list.length))], closed: () => { near.disconnect(); pack.close(); } }), ready = view.ready;
   view.ready = () => { ready(); pages.forEach(p => near.observe(p)); };
   return view;
 }
@@ -562,7 +566,7 @@ async function slide(pack, path, pres) {
   const major = kid(themeX, "themeElements", "fontScheme", "majorFont", "latin")?.getAttribute("typeface"), minor = kid(themeX, "themeElements", "fontScheme", "minorFont", "latin")?.getAttribute("typeface");
   const face1 = f => { const n = f === "+mj-lt" ? major : f === "+mn-lt" || !f ? minor : f; return JSON.stringify(n || "Calibri") + ", Carlito, Arial, sans-serif"; };
 
-  /** Kolor z elementu, który zawiera srgbClr, schemeClr itp. `ph` zastępuje kolor „phClr” ze stylu motywu. */
+  /** A colour from an element containing srgbClr, schemeClr etc. `ph` replaces the colour "phClr" from the theme style. */
   const color = (n, ph) => {
     const c = n && [...n.children].find(x => /Clr$/.test(x.localName));
     if (!c) return null;
@@ -577,7 +581,7 @@ async function slide(pack, path, pres) {
     }
     return "#" + v + (alpha < 1 ? hex2(alpha * 255) : "");
   };
-  /** Tło CSS z wypełnienia; `undefined` oznacza, że element go nie określa. */
+  /** A CSS background from a fill; `undefined` means the element does not set one. */
   const fill = async (n, part, ph) => {
     for (const c of n?.children || []) {
       if (c.localName === "noFill") return "none";
@@ -594,7 +598,7 @@ async function slide(pack, path, pres) {
 
   const phOf = sp => kid(sp, "nvSpPr", "nvPr", "ph") || kid(sp, "nvPicPr", "nvPr", "ph");
   const KIN = { ctrTitle: "title", subTitle: "body", obj: "body" };
-  /** Pole zastępcze o tym samym numerze albo rodzaju na układzie i wzorcu. */
+  /** A placeholder with the same number or kind on the layout and the master. */
   const parentsOf = sp => {
     const ph = phOf(sp);
     if (!ph) return [];
@@ -637,7 +641,7 @@ async function slide(pack, path, pres) {
     if (!x) return null;
     place(n, x, t);
     const u = await picture(kid(s, "blipFill"), part), alt = kid(s, "nvPicPr", "cNvPr")?.getAttribute("descr") || "";
-    if (!u) { n.append(el("span", { class: "lost" }, "obraz")); return n; }
+    if (!u) { n.append(el("span", { class: "lost" }, T("image"))); return n; }
     const img = el("img", { src: u, alt }), r = kid(s, "blipFill", "srcRect"), c = k => Number(r?.getAttribute(k) || 0) / 100000, w = 1 - c("l") - c("r"), h = 1 - c("t") - c("b");
     if (w > 0 && h > 0) Object.assign(img.style, { width: 100 / w + "%", height: 100 / h + "%", left: -100 * c("l") / w + "%", top: -100 * c("t") / h + "%" });
     n.append(img);
@@ -660,7 +664,7 @@ async function slide(pack, path, pres) {
     const thick = Math.max(1, Number(ln?.getAttribute("w") || 9525) / EMU), dash = kid(ln, "prstDash")?.getAttribute("val");
     const straight = /^(line|(straight|bent|curved)Connector\d?)$/.test(geom || "") || s.localName === "cxnSp";
     if (custom || straight || POLYGONS[geom]) {
-      // Rysunek pod tekstem, w układzie współrzędnych kształtu.
+      // The drawing below the text, in the coordinates of the shape.
       const art = svg("svg", { class: "art", viewBox: "0 0 " + Math.max(box.w, 1) + " " + Math.max(box.h, 1), preserveAspectRatio: "none" });
       const grad = back && !back.startsWith("#") && back !== "none", look = { fill: straight || !back || back === "none" ? "none" : grad ? back.match(/#[0-9a-f]{6,8}/i)?.[0] || "none" : back, stroke: edge || "none", "stroke-width": thick, "stroke-dasharray": dash && dash !== "solid" ? thick * 3 + " " + thick * 2 : "none" };
       const paths = custom ? kids(kid(custom, "pathLst"), "path").map(p => outline(p, box)) : straight ? ["M0 0L" + box.w + " " + box.h] : ["M" + POLYGONS[geom].split(",").map(p => p.split(" ").map((v, i) => parseFloat(v) / 100 * (i ? box.h : box.w)).join(" ")).join("L") + "Z"];
@@ -679,7 +683,7 @@ async function slide(pack, path, pres) {
     return n;
   }
 
-  /** Własny kształt jako ścieżka SVG. */
+  /** A custom shape as an SVG path. */
   function outline(p, box) {
     const kx = box.w / (Number(p.getAttribute("w")) || box.w * EMU), ky = box.h / (Number(p.getAttribute("h")) || box.h * EMU);
     let last = [0, 0];
@@ -699,7 +703,7 @@ async function slide(pack, path, pres) {
     }).join("");
   }
 
-  /** Tekst kształtu; brakujące cechy bierze kolejno z układu, wzorca i ustawień prezentacji. */
+  /** The text of a shape; missing properties are taken in turn from the layout, the master and the presentation's settings. */
   function words(body, s, up, own1, box) {
     const type = phOf(s)?.getAttribute("type") || (phOf(s) ? "obj" : ""), styles = kid(master, "txStyles"), base1 = kid(styles, type === "title" || type === "ctrTitle" ? "titleStyle" : ["obj", "body", "subTitle"].includes(type) ? "bodyStyle" : "otherStyle");
     const lists = [kid(body, "lstStyle"), ...up.map(u => kid(u, "txBody", "lstStyle")), base1, kid(pres, "defaultTextStyle")].filter(Boolean);
@@ -726,7 +730,7 @@ async function slide(pack, path, pres) {
       counts.length = lvl + 1;
       if (bullet && bullet.localName !== "buNone" && any) {
         const n = counts[lvl] = (counts[lvl] ?? Number(bullet.getAttribute("startAt") || 1) - 1) + 1, kind = bullet.getAttribute("type") || "";
-        // Czcionki Symbol i Wingdings mają własne znaki pod zwykłymi numerami.
+        // The Symbol and Wingdings fonts have signs of their own under ordinary numbers.
         const sign = bullet.localName === "buChar" ? (/^[\uf000-\uf0ff§ØüvqŸ]$/.test(bullet.getAttribute("char")) ? "•" : bullet.getAttribute("char")) : bullet.localName === "buBlip" ? "•" : (/^alpha/.test(kind) ? letters(n - 1)[/Uc/.test(kind) ? "toUpperCase" : "toLowerCase"]() : n) + (/ParenR/.test(kind) ? ")" : ".");
         const mark1 = el("span", { class: "bullet" }, sign);
         Object.assign(mark1.style, { fontSize: look.fontSize, color: color(has("buClr")) || look.color, minWidth: Math.max(0, -Number(para("indent") || 0)) / EMU + "px" });
@@ -749,7 +753,7 @@ async function slide(pack, path, pres) {
     const n = el("div", { class: "at" }), x = kid(s, "xfrm"), tbl = kid(s, "graphic", "graphicData", "tbl");
     if (!x) return null;
     place(n, x, t);
-    if (!tbl) { n.classList.add("missing"); n.append(el("span", { class: "lost" }, kid(s, "graphic", "graphicData", "chart") ? "wykres" : "obiekt")); return n; }
+    if (!tbl) { n.classList.add("missing"); n.append(el("span", { class: "lost" }, kid(s, "graphic", "graphicData", "chart") ? T("chart") : T("object"))); return n; }
     const cols = kids(kid(tbl, "tblGrid"), "gridCol").map(c => Number(c.getAttribute("w")) / EMU), accent = "#" + (theme.accent1 || "4472c4"), banded = kid(tbl, "tblPr")?.getAttribute("bandRow") === "1", header = kid(tbl, "tblPr")?.getAttribute("firstRow") === "1";
     const table = el("table"), group = el("colgroup", {}, cols.map(w => { const c = el("col"); c.style.width = w + "px"; return c; }));
     table.append(group);

@@ -1,7 +1,7 @@
-# Każda zmiana: testy na Linuksie i Windowsie, budowa programów i próbny start obrazu, wszystko naraz.
-# Znacznik v1.2.3: gdy całość przejdzie, dodatkowo obraz w ghcr.io i wydanie z instalatorem dla Windows i programami.
-# Uruchomienie ręczne: próba wydania, która niczego nie publikuje.
-# Przed wydaniem szerszy test losowy w Windows robimy u siebie: cargo test --release chaos_many -- --ignored
+# Every change: tests on Linux, Windows and macOS, building the programs and a trial start of the image, all at once.
+# A tag v1.2.3: when everything passes, also the image in ghcr.io and a release with the installers and programs.
+# Started by hand: a trial release that publishes nothing.
+# Before a release, the wider random test on Windows is run by hand: cargo test --release chaos_many -- --ignored
 name: CI
 on:
   push:
@@ -23,36 +23,74 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
-      # Tylko w testach: krótsze budowanie bez końcowej optymalizacji całości.
+      # Only in tests: a shorter build without the final optimization of the whole.
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked
-      - name: Szerszy przebieg losowy
+      - name: A wider random run
         if: runner.os == 'Linux'
         run: cargo test --release --locked --test sync chaos_many -- --ignored
 
   programs:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # The older Ubuntu, so that the programs also start on systems from 2022.
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - name: Znacznik musi zgadzać się z wersją w Cargo.toml
+      - name: The tag must match the version in Cargo.toml
         if: github.ref_type == 'tag'
         shell: bash
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked --bins
-      - name: Instalator dla Windows
+      - name: Build
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked --bins
+      - name: Build for both kinds of Mac
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cargo build --release --locked --bins --target x86_64-apple-darwin --target aarch64-apple-darwin
+          mkdir -p target/release
+          for p in broc broc-server broc-tray; do
+            lipo -create -output target/release/$p target/{x86_64,aarch64}-apple-darwin/release/$p
+          done
+      - name: Try the desktop program on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy xvfb imagemagick libxkbcommon-x11-0 libxcursor1 libxi6
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash tools/smoke-desktop.sh target/release shots
+      - name: Try the desktop program on macOS
+        if: runner.os == 'macOS'
+        run: bash tools/smoke-desktop.sh target/release shots
+      - uses: actions/upload-artifact@v7
+        if: always() && runner.os != 'Windows'
+        with:
+          name: pictures-${{ runner.os }}
+          retention-days: 3
+          path: shots
+          if-no-files-found: ignore
+      - name: Installer for Linux and macOS
+        if: runner.os != 'Windows'
+        run: bash installer/${{ runner.os == 'macOS' && 'macos' || 'linux' }}.sh "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" target/release
+      - name: Try the Linux package
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -qy ./installer/output/*.deb
+          broc-tray --version
+      - name: Installer for Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -60,11 +98,11 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" installer\broccolino.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
-        if: env.RELEASE == 'true' && runner.os == 'Windows'
+        if: env.RELEASE == 'true'
         with:
-          name: instalator
+          name: installer-${{ runner.os }}
           retention-days: 3
-          path: installer/output/*.exe
+          path: installer/output/*
       - uses: actions/upload-artifact@v7
         if: env.RELEASE == 'true'
         with:
@@ -73,6 +111,7 @@ jobs:
           path: |
             target/release/broc
             target/release/broc-server
+            target/release/broc-tray
             target/release/broc.exe
             target/release/broc-server.exe
             target/release/broc-tray.exe
@@ -91,9 +130,9 @@ jobs:
           build-args: VERSION=${{ env.BROC_BUILD }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Start z prawdziwym compose.yaml, wysłanie pliku i odczyt po restarcie
+      - name: Start with the real compose.yaml, send a file and read it after a restart
         run: bash tools/smoke.sh broccolino:test
-      - name: Zachowanie obrazu do publikacji
+      - name: Keep the image for publishing
         if: env.RELEASE == 'true'
         run: docker save broccolino:test | gzip -1 > image.tar.gz
       - uses: actions/upload-artifact@v7
@@ -116,13 +155,16 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: out
-      - name: Paczki z programami i sprawdzony obraz
+      - name: Archives with the programs and the tested image
         run: |
-          chmod +x out/broccolino-Linux/broc out/broccolino-Linux/broc-server
+          chmod +x out/broccolino-Linux/* out/broccolino-macOS/*
           out/broccolino-Linux/broc --version
+          cp installer/broccolino.desktop out/broccolino-Linux
+          cp installer/icons/256.png out/broccolino-Linux/broccolino.png
           tar -czf broccolino-linux-x86_64.tar.gz -C out/broccolino-Linux .
+          tar -czf broccolino-macos-universal.tar.gz -C out/broccolino-macOS .
           (cd out/broccolino-Windows && ls broc.exe broc-server.exe broc-tray.exe && zip -q ../../broccolino-windows-x86_64.zip *)
-          ls out/instalator/Broccolino-client-*.exe
+          ls out/installer-Windows/*.exe out/installer-Linux/*.deb out/installer-macOS/*.dmg
           docker load < out/image/image.tar.gz
           docker run --rm --entrypoint broc broccolino:test --version
       - uses: docker/login-action@v4
@@ -131,7 +173,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publikacja dokładnie tego obrazu, który przeszedł próbę
+      - name: Publish exactly the image that passed the trial
         if: github.ref_type == 'tag'
         run: |
           image=ghcr.io/${GITHUB_REPOSITORY,,}
@@ -140,10 +182,11 @@ jobs:
             docker tag broccolino:test "$image:$tag"
             docker push "$image:$tag"
           done
-      - name: Wydanie
+      - name: Release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "Broccolino $GITHUB_REF_NAME" --generate-notes \
-            out/instalator/Broccolino-client-*.exe broccolino-linux-x86_64.tar.gz broccolino-windows-x86_64.zip compose.yaml
+            out/installer-Windows/*.exe out/installer-Linux/*.deb out/installer-macOS/*.dmg \
+            broccolino-linux-x86_64.tar.gz broccolino-macos-universal.tar.gz broccolino-windows-x86_64.zip compose.yaml

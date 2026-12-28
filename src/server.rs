@@ -27,36 +27,36 @@ use std::time::{Duration, Instant};
 struct Shared {
     key: [u8; 32],
     accounts: Accounts,
-    /// Otwarte dane kont, według `User::space`.
+    /// Open account data, by `User::space`.
     spaces: Mutex<HashMap<String, Arc<Space>>>,
     data: PathBuf,
-    /// Udostępnione foldery. Zapis trzyma blokadę do końca, żeby kopie zawsze były zgodne.
+    /// Shared folders. A write holds the lock until the end, so the copies always agree.
     shares: RwLock<Vec<Member>>,
     tries: Tries,
     store: Store,
-    /// Budzi połączenia czekające na zmiany.
+    /// Wakes up the connections waiting for changes.
     news: Mutex<()>,
     changed: Condvar,
     keep: Keep,
     started: Instant,
     clean: Sender<()>,
     online: Mutex<HashMap<u64, Online>>,
-    /// Jednorazowe wejścia do panelu dla okien programu: konto, urządzenie i czas wydania.
+    /// One-time access to the panel for program windows: the account, the device and the time of issue.
     windows: Mutex<HashMap<blake3::Hash, (i64, Option<[u8; 16]>, Instant)>>,
     web_port: AtomicU16,
-    /// Połączenia przekaźnika z serwerem HTTP, według adresu, który ten serwer widzi.
+    /// The relay's connections with the HTTP server, by the address that server sees.
     relays: Mutex<HashMap<SocketAddr, TcpStream>>,
     _lock: File,
 }
 
-/// Dane jednego konta: własne drzewo plików, historia i kosz.
+/// The data of one account: its own file tree, history and trash.
 struct Space {
     name: String,
     meta: Meta,
-    /// Bloki, które to konto zna: z jego plików albo przez nie wysłane. O innych serwer milczy,
-    /// więc nie da się sprawdzić, czy ktoś inny ma dany plik, ani dostać jego treści.
+    /// Chunks this account knows: from its files or sent by it. The server is silent about others, so nobody can
+    /// check whether somebody else has a given file or get its content.
     known: Mutex<Option<HashSet<Hash>>>,
-    /// Podsumowanie folderów i rewizja, dla której je policzono.
+    /// The folder summary and the revision it was computed for.
     totals: Mutex<Option<(u64, Arc<HashMap<String, Total>>)>>,
 }
 
@@ -70,9 +70,9 @@ impl Space {
     }
 
     fn totals(&self) -> Result<Arc<HashMap<String, Total>>> {
-        // Rewizja sprzed liczenia: późniejsza zmiana najwyżej każe policzyć jeszcze raz.
+        // The revision from before the count: a later change will at most make us count again.
         let rev = self.meta.last("")?;
-        // Pod blokadą: dwie karty naraz nie liczą tego samego.
+        // Under the lock: two tabs do not compute the same thing at once.
         let mut known = self.totals.lock().unwrap();
         if known.as_ref().is_none_or(|k| k.0 != rev) {
             *known = Some((rev, Arc::new(self.meta.totals()?)));
@@ -81,18 +81,18 @@ impl Space {
     }
 }
 
-/// Otwarte połączenie urządzenia.
+/// An open connection of a device.
 struct Online {
     space: String,
     device: Option<[u8; 16]>,
     socket: TcpStream,
 }
 
-/// Hamuje zgadywanie haseł: po 10 nieudanych próbach dla adresu e-mail trzeba odczekać.
+/// Slows down password guessing: after 10 failed attempts for an e-mail address one has to wait.
 #[derive(Default)]
 struct Tries {
     failed: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Ile skrótów liczy się właśnie teraz; każdy to ułamek sekundy pracy procesora.
+    /// How many hashes are being computed right now; each is a fraction of a second of processor time.
     busy: AtomicU64,
 }
 
@@ -100,19 +100,19 @@ const TRIES: u32 = 10;
 const TRIES_TIME: Duration = Duration::from_secs(15 * 60);
 
 impl Tries {
-    /// Wykonuje sprawdzenie hasła. `None` w wyniku to nieudana próba.
+    /// Runs a password check. `None` as the result is a failed attempt.
     fn guard<T>(&self, email: &str, f: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
         let email = email.trim().to_lowercase();
         {
             let mut g = self.failed.lock().unwrap();
             g.retain(|_, v| v.1.elapsed() < TRIES_TIME);
             if g.get(&email).is_some_and(|v| v.0 >= TRIES) || g.len() > 10_000 {
-                bail!("za dużo nieudanych prób; odczekaj kwadrans");
+                bail!("too many failed attempts; wait a quarter of an hour");
             }
         }
         if self.busy.fetch_add(1, Relaxed) >= 8 {
             self.busy.fetch_sub(1, Relaxed);
-            bail!("trwa zbyt wiele logowań naraz; spróbuj za chwilę");
+            bail!("too many sign-ins at once; try again in a moment");
         }
         let r = f();
         self.busy.fetch_sub(1, Relaxed);
@@ -125,7 +125,7 @@ impl Tries {
                 let v = g.entry(email).or_insert((0, Instant::now()));
                 *v = (v.0 + 1, Instant::now());
                 drop(g);
-                eprintln!("nieudana próba logowania");
+                eprintln!("failed sign-in attempt");
                 std::thread::sleep(Duration::from_secs(1));
             }
             Err(_) => {}
@@ -134,20 +134,20 @@ impl Tries {
     }
 }
 
-/// Kto łączy się z serwerem.
+/// Who is connecting with the server.
 struct Who {
     user: Option<User>,
     device: Option<[u8; 16]>,
 }
 
-/// Jak długo serwer przechowuje dane, których nie ma już w bieżących plikach.
+/// How long the server keeps data that is no longer in current files.
 #[derive(Clone, Copy)]
 pub struct Keep {
     pub deleted: Duration,
     pub versions: Duration,
-    /// Ochrona bloków w trakcie wysyłania.
+    /// Protection of chunks while they are being uploaded.
     pub uploads: Duration,
-    /// Odstęp między czyszczeniami; pierwsze jest godzinę po starcie.
+    /// The interval between cleanups; the first one is an hour after the start.
     pub interval: Duration,
     pub pack_size: u64,
 }
@@ -164,7 +164,7 @@ struct Session {
     proto: u32,
     space: Arc<Space>,
     who: Who,
-    /// Klient podaje ścieżki i rewizje względem tego folderu.
+    /// The client gives paths and revisions relative to this folder.
     at: Mount,
     device: String,
     since: Option<u64>,
@@ -176,7 +176,7 @@ pub struct Server {
     clean: Receiver<()>,
 }
 
-/// Wczytuje klucz dostępu, a przy pierwszym uruchomieniu go tworzy.
+/// Reads the access key, and creates it on the first start.
 fn load_key(p: &Path) -> Result<[u8; 32]> {
     if !p.exists() {
         util::write_private(p, util::to_hex(&util::random::<32>()).as_bytes())?;
@@ -189,8 +189,8 @@ impl Server {
         let (tx, clean) = channel();
         std::fs::create_dir_all(data)?;
         let lock = File::create(data.join("lock"))?;
-        lock.try_lock().ok().context("katalog danych jest używany przez inny proces serwera")?;
-        let _ = std::fs::remove_dir_all(data.join("tmp")); // niedokończone wysyłania z panelu
+        lock.try_lock().ok().context("the data directory is used by another server process")?;
+        let _ = std::fs::remove_dir_all(data.join("tmp")); // unfinished uploads from the panel
         let sh = Shared {
             key: load_key(&data.join("key.txt"))?,
             accounts: Accounts::open(&data.join("accounts.db"))?,
@@ -210,9 +210,9 @@ impl Server {
             relays: Mutex::default(),
             _lock: lock,
         };
-        sh.space("")?; // zmiana układu bazy i ewentualne błędy mają wyjść od razu przy starcie
+        sh.space("")?; // a change of the database layout and any errors should surface right at the start
         sh.open_shares()?;
-        let listener = TcpListener::bind(addr).with_context(|| format!("nie można nasłuchiwać na {addr}"))?;
+        let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
         Ok(Server { listener, sh: Arc::new(sh), clean })
     }
 
@@ -224,18 +224,18 @@ impl Server {
         self.sh.key
     }
 
-    /// Zleca czyszczenie od razu po starcie.
+    /// Orders a cleanup right after the start.
     pub fn clean_now(&self) {
         let _ = self.sh.clean.send(());
     }
 
-    /// Uruchamia panel WWW pod podanym adresem.
+    /// Starts the web panel at the given address.
     pub fn web(&self, addr: &str) -> Result<SocketAddr> {
-        let front = TcpListener::bind(addr).with_context(|| format!("panel nie może nasłuchiwać na {addr}"))?;
-        // Ten sam port przyjmuje przeglądarki i programy łączące się przez proxy z HTTPS. Serwer
-        // HTTP nie oddaje swoich gniazd, więc stoi za przekaźnikiem, widoczny tylko lokalnie.
-        let http = tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow!("panel nie działa: {e}"))?;
-        let inner = http.server_addr().to_ip().context("nieobsługiwany adres")?;
+        let front = TcpListener::bind(addr).with_context(|| format!("the panel cannot listen on {addr}"))?;
+        // The same port accepts browsers and programs that connect through an HTTPS proxy. The HTTP server does not
+        // give its sockets away, so it stands behind a relay, visible only locally.
+        let http = tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow!("the panel does not work: {e}"))?;
+        let inner = http.server_addr().to_ip().context("unsupported address")?;
         let at = front.local_addr()?;
         self.sh.web_port.store(at.port(), Relaxed);
         let panel = Arc::new(web::Panel::new(self.sh.clone()));
@@ -246,7 +246,7 @@ impl Server {
             if OPEN.fetch_add(1, Relaxed) < MAX_WEB {
                 let sh = sh.clone();
                 std::thread::spawn(move || {
-                    let _ = sh.front(s, peer, inner); // zerwane połączenie to codzienność
+                    let _ = sh.front(s, peer, inner); // a broken connection is an everyday thing
                     OPEN.fetch_sub(1, Relaxed);
                 });
             } else {
@@ -264,7 +264,7 @@ impl Server {
                 let _ = clean.recv_timeout(wait);
                 wait = sh.keep.interval;
                 if let Err(e) = sh.clean() {
-                    eprintln!("czyszczenie nie powiodło się: {e:#}");
+                    eprintln!("cleanup failed: {e:#}");
                 }
             }
         });
@@ -275,9 +275,9 @@ impl Server {
     }
 }
 
-/// Tyle czasu ma okno programu na wejście do panelu.
+/// The time a program window has to enter the panel.
 const WINDOW_TIME: Duration = Duration::from_secs(60);
-/// Ile połączeń naraz przyjmuje port panelu.
+/// How many connections at once the panel port accepts.
 const MAX_WEB: usize = 1000;
 
 fn accept(l: &TcpListener, f: impl Fn(TcpStream, SocketAddr)) -> ! {
@@ -292,7 +292,7 @@ fn accept(l: &TcpListener, f: impl Fn(TcpStream, SocketAddr)) -> ! {
     }
 }
 
-/// Przekazuje dane w jedną stronę aż do końca.
+/// Passes data in one direction until the end.
 fn pump(mut from: &TcpStream, mut to: &TcpStream) {
     let mut b = vec![0; 64 << 10];
     while let Ok(n @ 1..) = from.read(&mut b) {
@@ -303,23 +303,23 @@ fn pump(mut from: &TcpStream, mut to: &TcpStream) {
     let _ = to.shutdown(std::net::Shutdown::Write);
 }
 
-/// Odróżnia błąd dysku serwera (np. brak miejsca) od zerwanego połączenia: ten pierwszy
-/// musi trafić do dziennika i do klienta.
+/// Tells a disk error of the server (e.g. no space) from a broken connection: the former must reach the log and the
+/// client.
 fn disk<T>(r: Result<T>) -> Result<T> {
-    r.map_err(|e| if e.is::<std::io::Error>() { anyhow!("błąd dysku serwera: {e:#}") } else { e })
+    r.map_err(|e| if e.is::<std::io::Error>() { anyhow!("server disk error: {e:#}") } else { e })
 }
 
 impl Shared {
     fn welcome(&self, s: TcpStream, peer: SocketAddr) {
         if let Err(e) = self.serve(s) {
-            // Zerwane i bezczynne połączenia to codzienność, nie błąd.
+            // Broken and idle connections are an everyday thing, not an error.
             if e.downcast_ref::<std::io::Error>().is_none() {
                 eprintln!("{peer}: {e:#}");
             }
         }
     }
 
-    /// Port panelu: rozpoznaje program po pierwszym wierszu, a przeglądarki przekazuje serwerowi HTTP.
+    /// The panel port: recognizes the program by the first line and passes browsers on to the HTTP server.
     fn front(&self, mut s: TcpStream, peer: SocketAddr, inner: SocketAddr) -> Result<()> {
         let ask = format!("GET {TUNNEL} ");
         let mut b = vec![0; ask.len()];
@@ -362,27 +362,27 @@ impl Shared {
         Ok(())
     }
 
-    /// Zamyka połączenie, w którym odpowiedź urwała się w połowie. Serwer HTTP tego nie robi,
-    /// więc przeglądarka czekałaby na resztę bez końca.
+    /// Closes a connection whose answer broke off halfway. The HTTP server does not do it, so the browser would
+    /// wait for the rest forever.
     fn cut(&self, at: Option<SocketAddr>) {
         if let Some(t) = at.and_then(|a| self.relays.lock().unwrap().remove(&a)) {
             let _ = t.shutdown(std::net::Shutdown::Both);
         }
     }
 
-    /// Zapomina przeterminowane wersje i zwalnia miejsce po blokach, których nikt nie używa.
+    /// Forgets expired versions and frees the space of chunks nobody uses.
     fn clean(&self) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let mut pruned = 0;
-        // Chwila przed odczytem baz: późniejsze commity chroni `touch`.
+        // The moment before reading the databases: later commits are protected by `touch`.
         let cutoff = Instant::now().checked_sub(self.keep.uploads).unwrap_or(self.started);
-        // Konta bierzemy z katalogów, nie z listy kont: gdyby ta zaginęła, dane mają przetrwać.
-        // Błąd przy którymkolwiek przerywa całość, bo jego bloki wyglądałyby na niepotrzebne.
+        // Accounts are taken from the directories, not from the list of accounts: if that got lost, the data must
+        // survive. An error in any of them stops everything, because its chunks would look unneeded.
         let mut names = vec![String::new()];
         let dir = self.data.join("spaces");
         if dir.exists() {
             for e in std::fs::read_dir(dir)? {
-                names.push(e?.file_name().into_string().ok().context("obcy plik w katalogu spaces")?);
+                names.push(e?.file_name().into_string().ok().context("foreign file in the spaces directory")?);
             }
         }
         let (mut live, mut sane) = (HashSet::new(), true);
@@ -396,16 +396,16 @@ impl Shared {
             live.extend(s.meta.live_blocks()?);
         }
         if !sane {
-            println!("zegar przeskoczył o ponad tydzień; stare wersje zostają do następnego czyszczenia");
+            println!("the clock jumped by more than a week; old versions stay until the next cleanup");
         }
         let freed = self.store.sweep(&live, cutoff)?;
         if pruned > 0 || freed > 0 {
-            println!("czyszczenie: usunięto {pruned} wersji, zwolniono {:.1} MB, dane zajmują {:.1} MB", freed as f64 / 1e6, self.store.disk_bytes() as f64 / 1e6);
+            println!("cleanup: {pruned} versions removed, {:.1} MB freed, the data takes {:.1} MB", freed as f64 / 1e6, self.store.disk_bytes() as f64 / 1e6);
         }
         Ok(())
     }
 
-    /// Otwiera dane konta, a przy pierwszym użyciu je zakłada.
+    /// Opens the data of an account, and creates it on first use.
     fn space(&self, name: &str) -> Result<Arc<Space>> {
         let mut g = self.spaces.lock().unwrap();
         if let Some(s) = g.get(name) {
@@ -414,7 +414,7 @@ impl Shared {
         let dir = match name {
             "" => self.data.clone(),
             n if n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()) => self.data.join("spaces").join(n),
-            n => bail!("nieprawidłowy katalog konta: {n}"),
+            n => bail!("invalid account directory: {n}"),
         };
         std::fs::create_dir_all(&dir)?;
         let s = Arc::new(Space { name: name.into(), meta: Meta::open(&dir.join("meta.db"))?, known: Mutex::default(), totals: Mutex::default() });
@@ -422,23 +422,23 @@ impl Shared {
         Ok(s)
     }
 
-    /// Zrywa połączenia urządzeń pasujących do warunku.
+    /// Breaks the connections of devices that match a condition.
     fn hang_up(&self, hit: impl Fn(&Online) -> bool) {
         for o in self.online.lock().unwrap().values().filter(|o| hit(o)) {
             let _ = o.socket.shutdown(std::net::Shutdown::Both);
         }
     }
 
-    /// Usuwa konto razem z jego plikami. Miejsce po blokach zwolni najbliższe czyszczenie.
+    /// Deletes an account together with its files. The next cleanup frees the space of the chunks.
     fn delete_user(&self, u: &User) -> Result<()> {
         if u.owner() {
-            bail!("konta właściciela serwera nie można usunąć");
+            bail!("the account of the server owner cannot be deleted");
         }
         self.drop_shares(u.id)?;
         self.accounts.delete(u.id)?;
         self.hang_up(|o| o.space == u.space);
         let dir = self.data.join("spaces").join(&u.space);
-        // Kończące się właśnie połączenia mogą jeszcze przez chwilę trzymać bazę.
+        // Connections that are just ending may hold the database for a moment longer.
         for _ in 0..50 {
             let mut g = self.spaces.lock().unwrap();
             if let Some(s) = g.remove(&u.space) {
@@ -451,7 +451,7 @@ impl Shared {
             drop(g);
             std::thread::sleep(Duration::from_millis(100));
         }
-        bail!("konto usunięte, ale jego danych nie udało się skasować; pozostały w {}", dir.display())
+        bail!("the account was deleted, but its data could not be; it remains in {}", dir.display())
     }
 
     fn find_key(&self, id: Option<[u8; 16]>) -> Result<Option<([u8; 32], Who)>> {
@@ -461,12 +461,12 @@ impl Shared {
         Ok(self.accounts.device(&id)?.map(|(key, u)| (key, Who { user: Some(u), device: Some(id) })))
     }
 
-    /// Nowe urządzenie: sprawdza hasło i wydaje klucz.
+    /// A new device: checks the password and issues a key.
     fn login(&self, mut c: Conn, channel: Vec<u8>) -> Result<()> {
         let r = (|| {
             let (proto, email, device) = c.login_start()?;
             if proto > PROTO {
-                bail!("ten klient jest nowszy niż serwer; zaktualizuj najpierw serwer");
+                bail!("this client is newer than the server; update the server first");
             }
             let (mut other, mut sent) = (None, false);
             let ok = self.tries.guard(&email, || {
@@ -475,7 +475,7 @@ impl Shared {
                 c.flush()?;
                 let good = c.check_login(&channel, &hash, || {
                     sent = true;
-                    self.accounts.add_device(user.context("nieznane konto")?.id, &device)
+                    self.accounts.add_device(user.context("unknown account")?.id, &device)
                 });
                 match good {
                     Ok(()) => Ok(Some(())),
@@ -488,7 +488,7 @@ impl Shared {
             })?;
             match (ok, other) {
                 (_, Some(e)) => Err(e),
-                (None, _) => bail!("nieprawidłowy e-mail lub hasło"),
+                (None, _) => bail!("wrong e-mail or password"),
                 _ => Ok(()),
             }
         })();
@@ -509,8 +509,8 @@ impl Shared {
         let o = Online { space, device: hello.who.device, socket: c.socket()? };
         self.online.lock().unwrap().insert(id, o);
         let r = match hello.who.device {
-            // Odłączone w chwili, gdy się łączyło: nie zdążyło trafić na listę do zerwania.
-            Some(d) if self.accounts.device(&d)?.is_none() => Err(anyhow!("to urządzenie zostało odłączone")),
+            // Disconnected at the moment it was connecting: it had not reached the list of those to break yet.
+            Some(d) if self.accounts.device(&d)?.is_none() => Err(anyhow!("this device was disconnected")),
             Some(d) => self.accounts.seen(&d).and_then(|_| self.session(&mut c, hello)),
             None => self.session(&mut c, hello),
         };
@@ -524,15 +524,15 @@ impl Shared {
     }
 
     fn greet(&self, who: Who, r: Req) -> Result<(Resp, Session)> {
-        let Req::Hello { proto, folder, device, since } = r else { bail!("oczekiwano Hello") };
+        let Req::Hello { proto, folder, device, since } = r else { bail!("Hello was expected") };
         if proto < MIN_PROTO {
-            bail!("ten klient jest za stary dla serwera; zaktualizuj Broccolino na tym urządzeniu");
+            bail!("this client is too old for the server; update Broccolino on this device");
         }
         if proto > PROTO {
-            bail!("ten klient jest nowszy niż serwer; zaktualizuj najpierw serwer");
+            bail!("this client is newer than the server; update the server first");
         }
         if folder.is_empty() || folder.len() > 5000 {
-            bail!("nieprawidłowy folder na serwerze");
+            bail!("invalid folder on the server");
         }
         let space = self.space(who.user.as_ref().map_or("", |u| &u.space))?;
         let (at, rev) = space.meta.mount(&folder)?;
@@ -564,7 +564,7 @@ impl Shared {
                 Req::Barrier => c.msg(&Resp::Done)?,
                 Req::Get(h) => {
                     if !s.space.with_known(|k| h.iter().all(|h| k.contains(h)))? {
-                        bail!("tych danych nie ma na tym koncie");
+                        bail!("this account does not have this data");
                     }
                     for h in &h {
                         c.chunk(&disk(self.store.get(h))?)?;
@@ -609,13 +609,13 @@ impl Shared {
                     let address = self.accounts.mail()?.map(|m| m.address);
                     c.msg(&Resp::Window { code, path: s.at.path.clone(), port: self.web_port.load(Relaxed), address })?
                 }
-                Req::Hello { .. } => bail!("powtórzone Hello"),
+                Req::Hello { .. } => bail!("repeated Hello"),
             }
             c.flush()?;
         }
     }
 
-    /// Zmiany w folderze klienta, ze ścieżkami i rewizjami po jego stronie.
+    /// Changes in the client's folder, with paths and revisions as the client sees them.
     fn changes(&self, s: &Session, since: u64) -> Result<(Vec<Change>, bool)> {
         let m = &s.at;
         let (mut items, more) = s.space.meta.changes(m, since.saturating_add(m.offset))?;
@@ -626,16 +626,16 @@ impl Shared {
         Ok((items, more))
     }
 
-    /// Aktualny limit miejsca; administrator mógł go zmienić w trakcie połączenia. Klucz serwera
-    /// znają też starsze klienty, które nie rozumieją odmowy, ale to konto właściciela, bez limitu.
+    /// The current space limit; the administrator may have changed it during the connection. The server key is also
+    /// known to older clients that do not understand a refusal, but that is the owner's account, without a limit.
     fn member(&self, s: &Session) -> Result<User> {
-        let id = s.who.user.as_ref().context("na serwerze nie założono jeszcze konta")?.id;
-        self.accounts.get(id)?.context("to konto już nie istnieje")
+        let id = s.who.user.as_ref().context("no account has been created on the server yet")?.id;
+        self.accounts.get(id)?.context("this account no longer exists")
     }
 
     fn limit(&self, s: &Session) -> Result<Option<u64>> {
         let Some(u) = s.who.user.as_ref().filter(|_| s.who.device.is_some()) else { return Ok(None) };
-        Ok(self.accounts.get(u.id)?.context("to konto już nie istnieje")?.limit())
+        Ok(self.accounts.get(u.id)?.context("this account no longer exists")?.limit())
     }
 
     fn room(&self, s: &Session) -> Result<Option<u64>> {
@@ -646,16 +646,16 @@ impl Shared {
         let m = &s.at;
         for op in &mut ops {
             if !valid_path(&op.path) {
-                bail!("niedozwolona ścieżka: {:?}", op.path);
+                bail!("path not allowed: {:?}", op.path);
             }
             op.path = m.full(&op.path);
             op.base = if op.base == 0 { 0 } else { op.base.saturating_add(m.offset) };
         }
         let mut r = self.commit(&s.space, m, &s.device, &ops, self.room(s)?)?;
         if let Resp::Committed { before, after, results } = &mut r {
-            // Starsze programy nie znają tych odpowiedzi.
+            // Older programs do not know these answers.
             if s.proto < 5 && results.iter().any(|r| matches!(r, OpResult::Full | OpResult::Denied)) {
-                bail!("zmiana w folderze udostępnionym tylko do odczytu albo bez wolnego miejsca; zaktualizuj Broccolino na tym urządzeniu");
+                bail!("a change in a folder that is read-only or out of space; update Broccolino on this device");
             }
             *before = before.saturating_sub(m.offset);
             *after = after.saturating_sub(m.offset);
@@ -668,13 +668,13 @@ impl Shared {
         Ok(r)
     }
 
-    /// Numery wersji zostają takie jak w panelu; klient tylko je odsyła.
+    /// The version numbers stay as in the panel; the client only sends them back.
     fn seen_from(&self, m: &Mount, mut items: Vec<Version>) -> Vec<Version> {
         items.iter_mut().for_each(|v| v.path = m.relative(&v.path));
         items
     }
 
-    /// Wysyła listę zmian razem z treścią małych plików.
+    /// Sends the list of changes together with the content of small files.
     fn send_changes(&self, c: &mut Conn, (items, more): (Vec<Change>, bool)) -> Result<()> {
         let (mut small, mut total) = (HashSet::new(), 0);
         for ct in items.iter().filter_map(|i| i.content.as_ref()).filter(|c| c.size <= INLINE_FILE) {
@@ -692,12 +692,12 @@ impl Shared {
     }
 
     fn receive(&self, p: Packed) -> Result<()> {
-        // Weryfikujemy przed zapisem: pod danym hashem nigdy nie leży zła treść.
+        // Verified before writing: wrong content never lies under a given hash.
         chunk::verify(&p)?;
         disk(self.store.put(&p))
     }
 
-    /// Przywrócenie to zwykła zmiana: trafia do historii i na wszystkie urządzenia.
+    /// A restore is an ordinary change: it goes to the history and to all devices.
     fn restore(&self, space: &Space, device: &str, path: &str, rev: Option<u64>) -> Result<u64> {
         let ops = space.meta.restore_ops(path, rev)?;
         if ops.is_empty() {
@@ -707,22 +707,22 @@ impl Shared {
             Resp::Committed { results, .. } => {
                 let done = |(o, r): &(&Op, &OpResult)| matches!(r, OpResult::Accepted(_)) && o.content.as_ref().unwrap().kind == Kind::File;
                 if results.contains(&OpResult::Denied) {
-                    bail!("ten folder jest udostępniony tylko do odczytu");
+                    bail!("this folder is shared as read-only");
                 }
                 if results.contains(&OpResult::Full) {
-                    bail!("właściciel udostępnionego folderu nie ma już miejsca");
+                    bail!("the owner of the shared folder is out of space");
                 }
                 if results.iter().all(|r| *r == OpResult::Conflict) {
-                    bail!("w tym miejscu jest teraz coś innego; zmień temu nazwę i spróbuj ponownie");
+                    bail!("there is something else in this place now; rename it and try again");
                 }
                 Ok(ops.iter().zip(&results).filter(done).count() as u64)
             }
-            _ => bail!("na serwerze brakuje danych tej wersji"),
+            _ => bail!("the data of this version is missing on the server"),
         }
     }
 
     fn commit(&self, space: &Space, m: &Mount, device: &str, ops: &[Op], room: Option<u64>) -> Result<Resp> {
-        // Od tej chwili czyszczenie nie ruszy bloków, na które wskażą nowe metadane.
+        // From now on the cleanup does not touch the chunks the new metadata will point to.
         let contents = || ops.iter().filter_map(|o| o.content.as_ref());
         self.store.touch(contents().flat_map(|c| &c.chunks).map(|c| &c.hash));
         if !space.with_known(|k| contents().flat_map(|c| &c.chunks).all(|c| k.contains(&c.hash)))? {
@@ -734,16 +734,16 @@ impl Shared {
             for ch in &ct.chunks {
                 match self.store.raw_len(&ch.hash) {
                     None => return Ok(Resp::Missing),
-                    Some(n) if n != ch.len => bail!("niespójna długość bloku: {}", op.path),
+                    Some(n) if n != ch.len => bail!("inconsistent chunk length: {}", op.path),
                     _ => {}
                 }
                 size += ch.len as u64;
             }
             if size != ct.size || (ct.kind == Kind::Dir && size > 0) {
-                bail!("niespójny rozmiar: {}", op.path);
+                bail!("inconsistent size: {}", op.path);
             }
         }
-        // Najpierw dane na dysk, dopiero potem metadane, które na nie wskazują.
+        // First the data goes to the disk, and only then the metadata that points to it.
         disk(self.store.sync())?;
         let r = self.apply(space, m, device, ops, room)?;
         if r.after > r.before {
@@ -753,7 +753,8 @@ impl Shared {
         Ok(Resp::Committed { before: r.before, after: r.after, results: r.results })
     }
 
-    /// Zapisuje na serwerze treść przysłaną z przeglądarki i zwraca jej opis. Pliku jeszcze nie tworzy.
+    /// Stores content sent from the browser on the server and returns its description. It does not create a file
+    /// yet.
     fn receive_file(&self, space: &Space, body: &mut dyn Read, limit: u64) -> Result<Option<Content>> {
         let dir = self.data.join("tmp");
         std::fs::create_dir_all(&dir)?;
@@ -777,8 +778,8 @@ impl Shared {
         disk(r)
     }
 
-    /// Zgłasza nowe rewizje. Niewielkie zmiany innych urządzeń wysyła od razu w całości,
-    /// więc odbiorca nie musi o nic pytać.
+    /// Announces new revisions. Small changes from other devices are sent whole right away, so the receiver does
+    /// not have to ask for anything.
     fn watch(&self, c: &mut Conn, s: &Session, since: u64) -> Result<()> {
         let m = &s.at;
         let seen = |rev: u64| Resp::Rev(rev.saturating_sub(m.offset));
@@ -808,7 +809,7 @@ impl Shared {
                     last = p.0.last().map_or(last, |c| (c.rev + m.offset).max(last));
                     self.send_changes(c, p)?;
                 }
-                // Własne zmiany, bardzo duża lista albo znak życia co 30 s.
+                // One's own changes, a very long list, or a sign of life every 30 s.
                 None => c.msg(&seen(last))?,
             }
             c.flush()?;

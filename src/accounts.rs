@@ -1,5 +1,5 @@
-//! Konta użytkowników, ich urządzenia i ustawienia poczty. Osobna baza: pliki każdego konta
-//! leżą w jego własnej, więc pomyłka w zapytaniu nie pokaże ich nikomu innemu.
+//! User accounts, their devices and the mail settings. A separate database: every account's files live in its own
+//! one, so a mistake in a query cannot show them to anyone else.
 use crate::util;
 use anyhow::{bail, Context, Result};
 use ring::pbkdf2;
@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Celowo wolne liczenie skrótu: zgadywanie haseł ma się nie opłacać.
+/// Hashing is slow on purpose: guessing passwords must not pay off.
 pub const ITERATIONS: u32 = if cfg!(debug_assertions) { 1000 } else { 600_000 };
 pub const MIN_PASSWORD: usize = 10;
 
@@ -34,37 +34,37 @@ const TABLES: &str = "
         read_only INTEGER NOT NULL, created INTEGER NOT NULL, seen INTEGER);
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 ";
-// users.space: katalog z danymi konta; pusty oznacza właściciela serwera i dane sprzed wprowadzenia kont.
-// codes: jednorazowe linki do ustawienia hasła; zapisany jest tylko ich skrót.
+// users.space: the directory with the account's data; empty means the server owner and the data from before
+// accounts existed. codes: one-time links for setting a password; only their hash is stored.
 
-/// Uprawnienia do udostępnionych plików, składane z bitów.
+/// Permissions for shared files, combined from bits.
 pub mod may {
     pub const VIEW: i64 = 1;
     pub const DOWNLOAD: i64 = 2;
-    /// Zmieniać i usuwać to, co jest. W folderze obejmuje też `UPLOAD`: zmiana nazwy to usunięcie
-    /// i nowy plik, więc sama połowa tych praw gubiłaby pliki.
+    /// Change and delete what is there. For a folder it includes `UPLOAD`: a rename is a deletion plus a new file,
+    /// so half of these rights alone would lose files.
     pub const EDIT: i64 = 4;
     pub const SHARE: i64 = 8;
-    /// Dodawać do folderu nowe pliki.
+    /// Add new files to the folder.
     pub const UPLOAD: i64 = 16;
     pub const ALL: i64 = 31;
 
-    /// Dokłada prawa, bez których wybrane nie miałyby sensu.
+    /// Adds the rights without which the chosen ones would make no sense.
     pub fn tidy(p: i64) -> i64 {
         let p = p & ALL;
         p | if p & (DOWNLOAD | EDIT) != 0 { VIEW } else { 0 } | if p & EDIT != 0 { UPLOAD } else { 0 }
     }
 }
 
-/// Dostęp do wybranych plików bez kopiowania ich do czyjegoś drzewa: link publiczny albo,
-/// z `guest`, udostępnienie jednej osobie widoczne tylko w panelu.
+/// Access to selected files without copying them into anyone's tree: a public link or, with `guest`, a share for
+/// one person that is visible only in the web panel.
 #[derive(Clone, Debug)]
 pub struct Link {
     pub id: i64,
     pub token: String,
-    /// W czyim drzewie leżą pliki.
+    /// Whose tree the files are in.
     pub owner: i64,
-    /// Kto udostępnił: właściciel albo osoba, której pozwolił udostępniać dalej.
+    /// Who shared it: the owner, or a person the owner allowed to share further.
     pub maker: i64,
     pub parent: Option<i64>,
     pub guest: Option<i64>,
@@ -75,7 +75,7 @@ pub struct Link {
     pub created: i64,
 }
 
-/// Udział w udostępnionym folderze: czyj, gdzie leży w drzewie tego konta i co wolno.
+/// Membership in a shared folder: whose it is, where it sits in this account's tree and what is allowed.
 #[derive(Clone, Debug)]
 pub struct Member {
     pub share: i64,
@@ -84,9 +84,9 @@ pub struct Member {
     pub path: String,
     pub owner: bool,
     pub perms: i64,
-    /// Kto dodał tę osobę; zero w udostępnieniach sprzed wersji 0.4.1.
+    /// Who added this person; zero in shares made before version 0.4.1.
     pub maker: i64,
-    /// Rewizja w drzewie tego konta, do której zmiany dotarły już do pozostałych.
+    /// The revision in this account's tree up to which changes have already reached the others.
     pub seen: u64,
 }
 
@@ -96,7 +96,7 @@ pub struct User {
     pub email: String,
     pub name: String,
     pub admin: bool,
-    /// Przydzielone miejsce w bajtach; `None` to brak limitu.
+    /// Allotted space in bytes; `None` means no limit.
     pub quota: Option<u64>,
     pub blocked: bool,
     pub space: String,
@@ -105,18 +105,18 @@ pub struct User {
 }
 
 impl User {
-    /// Pierwszy administrator. Nikt inny nie może go usunąć ani odebrać mu uprawnień.
+    /// The first administrator. Nobody else can delete this account or take its rights away.
     pub fn owner(&self) -> bool {
         self.space.is_empty()
     }
 
-    /// Limit obowiązuje zwykłych użytkowników.
+    /// The limit applies to regular users.
     pub fn limit(&self) -> Option<u64> {
         self.quota.filter(|_| !self.admin)
     }
 }
 
-/// Osobne hasło dla dysku sieciowego (WebDAV).
+/// A separate password for the network drive (WebDAV).
 pub struct Dav {
     pub id: i64,
     pub name: String,
@@ -136,12 +136,13 @@ pub struct Device {
 pub struct Mail {
     pub host: String,
     pub port: u16,
-    /// `tls`, `starttls` albo `none`
+    /// `tls`, `starttls` or `none`
     pub security: String,
     pub user: String,
     pub password: String,
     pub from: String,
-    /// Adres panelu wpisywany do linków. Nigdy z nagłówka żądania: podrobiony zaprowadziłby na obcą stronę.
+    /// The panel address written into links. Never taken from a request header: a forged one would lead to somebody
+    /// else's site.
     pub address: String,
 }
 
@@ -169,19 +170,19 @@ pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Adres e-mail w jednej postaci; wielkość liter nie ma znaczenia.
+/// The e-mail address in one canonical form; letter case does not matter.
 pub fn email(s: &str) -> Result<String> {
     let s = s.trim().to_lowercase();
     match s.parse::<lettre::Address>() {
         Ok(_) if s.len() <= 200 => Ok(s),
-        _ => bail!("to nie wygląda na adres e-mail"),
+        _ => bail!("that does not look like an e-mail address"),
     }
 }
 
 pub fn password_rules(p: &str) -> Result<()> {
     match p.chars().count() {
-        0..MIN_PASSWORD => bail!("hasło musi mieć co najmniej {MIN_PASSWORD} znaków"),
-        201.. => bail!("hasło może mieć najwyżej 200 znaków"),
+        0..MIN_PASSWORD => bail!("the password must have at least {MIN_PASSWORD} characters"),
+        201.. => bail!("the password can have at most 200 characters"),
         _ => Ok(()),
     }
 }
@@ -192,8 +193,8 @@ pub fn stretch(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
     h
 }
 
-/// Dowód znajomości hasła ważny tylko w tym jednym połączeniu (`channel` to jego odcisk).
-/// Pośrednik, który je przechwyci, nie wykorzysta go wobec prawdziwego serwera.
+/// Proof of knowing the password, valid only on this one connection (`channel` is its fingerprint). A man in the
+/// middle who captures it cannot use it against the real server.
 pub fn proof(hash: &[u8; 32], who: &str, channel: &[u8]) -> [u8; 32] {
     *blake3::keyed_hash(hash, &[who.as_bytes(), &[0], channel].concat()).as_bytes()
 }
@@ -206,13 +207,13 @@ impl Accounts {
         let db = Connection::open(p)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > 2 {
-            bail!("konta pochodzą z nowszej wersji serwera");
+            bail!("the accounts come from a newer version of the server");
         }
         let old = version == 1;
         if old {
-            let to = p.with_extension("db.uklad1");
+            let to = p.with_extension("db.layout1");
             let _ = std::fs::remove_file(&to);
-            db.execute("VACUUM INTO ?", [to.to_str().context("ścieżka spoza Unicode")?])?;
+            db.execute("VACUUM INTO ?", [to.to_str().context("the path is not valid Unicode")?])?;
         }
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -243,8 +244,8 @@ impl Accounts {
         self.one("email=?", [email.trim().to_lowercase()])
     }
 
-    /// Konta, których imię albo nazwisko pasuje do wpisanych znaków; te, które się od nich
-    /// zaczynają, na początku. Adres trzeba podać w całości.
+    /// Accounts whose first or last name matches the typed characters, with those that start with them first. An
+    /// address has to be given in full.
     pub fn find(&self, text: &str, me: i64) -> Result<Vec<User>> {
         let q = plain(text);
         if q.contains('@') {
@@ -260,7 +261,7 @@ impl Accounts {
                 v.push((!format!(" {name}").contains(&format!(" {q}")), u));
             }
         }
-        v.sort_by_key(|x| x.0); // stabilnie, więc dalej alfabetycznie
+        v.sort_by_key(|x| x.0); // stable, so otherwise alphabetical
         Ok(v.into_iter().take(8).map(|x| x.1).collect())
     }
 
@@ -274,11 +275,11 @@ impl Accounts {
         Ok(v)
     }
 
-    /// Zakłada konto bez hasła; ustawia je właściciel adresu przez jednorazowy link.
+    /// Creates an account without a password; the owner of the address sets it through a one-time link.
     pub fn create(&self, mail: &str, name: &str, admin: bool, quota: Option<u64>, owner: bool) -> Result<User> {
         let mail = email(mail)?;
         if self.by_email(&mail)?.is_some() {
-            bail!("konto z tym adresem już istnieje");
+            bail!("an account with this address already exists");
         }
         let space = if owner { String::new() } else { util::to_hex(&util::random::<16>()) };
         let id = {
@@ -289,13 +290,13 @@ impl Accounts {
             )?;
             c.last_insert_rowid()
         };
-        self.get(id)?.context("konto nie powstało")
+        self.get(id)?.context("the account was not created")
     }
 
     pub fn update(&self, u: &User) -> Result<()> {
         let mail = email(&u.email)?;
         if self.by_email(&mail)?.is_some_and(|x| x.id != u.id) {
-            bail!("konto z tym adresem już istnieje");
+            bail!("an account with this address already exists");
         }
         let c = self.db.lock().unwrap();
         c.execute(
@@ -325,8 +326,8 @@ impl Accounts {
         Ok(tx.commit()?)
     }
 
-    /// Sól, liczba powtórzeń i skrót hasła. Dla nieznanego adresu zmyślone, ale zawsze te same,
-    /// więc z odpowiedzi nie wynika, czy konto istnieje.
+    /// Salt, iteration count and password hash. Made up for an unknown address, but always the same, so the answer
+    /// does not reveal whether the account exists.
     pub fn secrets(&self, email: &str) -> Result<([u8; 16], u32, [u8; 32], Option<User>)> {
         let u = self.by_email(email)?.filter(|u| u.has_password && !u.blocked);
         let c = self.db.lock().unwrap();
@@ -341,12 +342,12 @@ impl Accounts {
 
     pub fn check_password(&self, email: &str, password: &str) -> Result<Option<User>> {
         let (salt, n, hash, u) = self.secrets(email)?;
-        // Liczymy także dla nieznanego adresu, żeby odpowiedź trwała tyle samo.
+        // We compute it for an unknown address too, so the answer takes equally long.
         let good = blake3::Hash::from(stretch(password, &salt, n)) == blake3::Hash::from(hash);
         Ok(u.filter(|_| good))
     }
 
-    /// Jednorazowy kod do ustawienia hasła.
+    /// A one-time code for setting a password.
     pub fn new_code(&self, id: i64, secs: i64) -> Result<String> {
         let code = util::to_hex(&util::random::<24>());
         let c = self.db.lock().unwrap();
@@ -355,7 +356,7 @@ impl Accounts {
         Ok(code)
     }
 
-    /// Czyj jest ten kod? Zużywa go dopiero ustawienie hasła.
+    /// Whose code is this? Only setting the password uses it up.
     pub fn code_user(&self, code: &str) -> Result<Option<User>> {
         self.one("blocked=0 AND id=(SELECT user FROM codes WHERE hash=? AND until>=?)", params![blake3::hash(code.as_bytes()).as_bytes(), now()])
     }
@@ -367,7 +368,7 @@ impl Accounts {
         Ok((id, key))
     }
 
-    /// Klucz urządzenia i jego konto; `None`, gdy odłączono je albo zablokowano konto.
+    /// The device key and its account; `None` when the device was disconnected or the account blocked.
     pub fn device(&self, id: &[u8; 16]) -> Result<Option<([u8; 32], User)>> {
         let Some(u) = self.one("blocked=0 AND id=(SELECT user FROM devices WHERE id=?)", [id])? else { return Ok(None) };
         let c = self.db.lock().unwrap();
@@ -375,7 +376,7 @@ impl Accounts {
         Ok(key.map(|k| (k, u)))
     }
 
-    /// Odnotowuje połączenie, najwyżej raz na minutę.
+    /// Records a connection, at most once a minute.
     pub fn seen(&self, id: &[u8; 16]) -> Result<()> {
         self.db.lock().unwrap().prepare_cached("UPDATE devices SET seen=?1 WHERE id=?2 AND seen<?1-60")?.execute(params![now(), id])?;
         Ok(())
@@ -392,11 +393,11 @@ impl Accounts {
         Ok(self.db.lock().unwrap().execute("DELETE FROM devices WHERE id=? AND user=?", params![id, user])? > 0)
     }
 
-    /// Tworzy hasło dysku sieciowego: 100 losowych bitów, w grupach łatwych do przepisania.
+    /// Creates a network drive password: 100 random bits in groups that are easy to copy by hand.
     pub fn add_dav(&self, user: i64, name: &str, read_only: bool) -> Result<String> {
         let code: String = util::random::<20>().iter().map(|b| b"abcdefghijkmnpqrstuvwxyz23456789"[*b as usize % 32] as char).collect();
         let name: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
-        let name = if name.is_empty() { "dysk sieciowy".into() } else { name };
+        let name = if name.is_empty() { "network drive".into() } else { name };
         self.db.lock().unwrap().execute("INSERT INTO dav(user, name, hash, read_only, created) VALUES(?, ?, ?, ?, ?)", params![user, name, blake3::hash(code.as_bytes()).as_bytes(), read_only, now()])?;
         Ok(code.as_bytes().chunks(5).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-"))
     }
@@ -412,7 +413,8 @@ impl Accounts {
         self.dav_where("user=?", [user])
     }
 
-    /// Konto i rodzaj dostępu dla e-maila i hasła dysku. Szybki skrót wystarcza, bo hasło jest w całości losowe.
+    /// The account and the kind of access for an e-mail and a drive password. A fast hash is enough, because the
+    /// password is entirely random.
     pub fn dav_user(&self, email: &str, password: &str) -> Result<Option<(User, Dav)>> {
         let Some(u) = self.by_email(email)?.filter(|u| !u.blocked) else { return Ok(None) };
         let code: String = password.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
@@ -450,7 +452,7 @@ impl Accounts {
         Ok(())
     }
 
-    /// Linki i udostępnienia panelowe spełniające warunek.
+    /// Links and panel-only shares that match a condition.
     fn links_where(&self, filter: &str, p: impl rusqlite::Params) -> Result<Vec<Link>> {
         let c = self.db.lock().unwrap();
         let get = |r: &Row| {
@@ -466,7 +468,7 @@ impl Accounts {
         Ok(v)
     }
 
-    /// Wszystko, co ta osoba udostępniła albo co udostępniono jej.
+    /// Everything this person shared or was given.
     pub fn links_of(&self, user: i64) -> Result<Vec<Link>> {
         self.links_where("?1 IN (owner, maker, guest)", [user])
     }
@@ -479,7 +481,7 @@ impl Accounts {
         Ok(self.links_where("token=?", [token])?.pop())
     }
 
-    /// Zapisuje link; z zerowym `id` zakłada nowy i nadaje mu adres.
+    /// Saves a link; with a zero `id` it creates a new one and gives it an address.
     pub fn save_link(&self, l: &Link) -> Result<Link> {
         let paths = serde_json::to_string(&l.paths)?;
         let (salt, hash) = l.password.unzip();
@@ -508,7 +510,7 @@ impl Accounts {
         Ok(())
     }
 
-    /// Usuwa link razem z tymi, które powstały na jego podstawie.
+    /// Deletes a link together with those made on its basis.
     pub fn remove_link(&self, id: i64) -> Result<()> {
         self.db.lock().unwrap().execute(
             "WITH RECURSIVE x(id) AS (VALUES(?) UNION SELECT l.id FROM links l JOIN x ON l.parent=x.id) DELETE FROM links WHERE id IN (SELECT id FROM x)",
@@ -533,17 +535,17 @@ impl Accounts {
     }
 }
 
-/// Małe litery bez polskich znaków i zbędnych odstępów: „Łukasz” znajdzie też „luk”.
+/// Lowercase without accents and extra spaces: "Łukasz" is found by "luk" too.
 fn plain(s: &str) -> String {
     util::fold(s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Ziarno, z którego panel rysuje awatar: stałe dla konta i nic o nim niemówiące.
+/// The seed from which the panel draws the avatar: constant for the account and telling nothing about it.
 pub fn avatar(u: &User) -> String {
     crate::util::to_hex(&blake3::hash(format!("awatar {} {}", u.id, u.created).as_bytes()).as_bytes()[..12])
 }
 
-/// Adres, po którym odróżnisz dwie osoby o tym samym imieniu, ale go nie poznasz.
+/// An address that lets you tell apart two people with the same name without revealing it.
 pub fn masked(mail: &str) -> String {
     let (name, host) = mail.split_once('@').unwrap_or((mail, ""));
     format!("{}…@{host}", name.chars().next().unwrap_or(' '))
@@ -557,11 +559,11 @@ fn tidy_name(name: &str, mail: &str) -> String {
 impl Mail {
     pub fn check(&self) -> Result<()> {
         if self.host.is_empty() || self.port == 0 || !["tls", "starttls", "none"].contains(&self.security.as_str()) {
-            bail!("podaj serwer poczty, port i rodzaj szyfrowania");
+            bail!("enter the mail server, the port and the kind of encryption");
         }
-        self.from.parse::<lettre::message::Mailbox>().ok().context("adres nadawcy jest nieprawidłowy")?;
+        self.from.parse::<lettre::message::Mailbox>().ok().context("the sender address is not valid")?;
         if !(self.address.starts_with("http://") || self.address.starts_with("https://")) || self.address.contains(char::is_whitespace) {
-            bail!("adres panelu musi zaczynać się od http:// albo https://");
+            bail!("the panel address must start with http:// or https://");
         }
         Ok(())
     }
@@ -587,13 +589,13 @@ impl Mail {
         if !self.user.is_empty() {
             b = b.credentials(Credentials::new(self.user.clone(), self.password.clone()));
         }
-        b.build().send(&m).context("serwer poczty odmówił")?;
+        b.build().send(&m).context("the mail server refused")?;
         Ok(())
     }
 
-    /// Link otwierający w panelu ustawianie hasła.
+    /// The link that opens the page for setting a password in the panel.
     pub fn link(&self, code: &str) -> String {
-        format!("{}/#/haslo/{code}", self.address.trim_end_matches('/'))
+        format!("{}/#/password/{code}", self.address.trim_end_matches('/'))
     }
 }
 
@@ -605,41 +607,41 @@ mod tests {
     fn passwords_codes_and_devices() {
         let d = tempfile::tempdir().unwrap();
         let a = Accounts::open(&d.path().join("a.db")).unwrap();
-        let o = a.create("Ala@Dom.pl", "", true, None, true).unwrap();
-        assert!(o.owner() && o.email == "ala@dom.pl" && o.name == "ala");
-        assert!(a.create("ala@dom.pl", "x", false, None, false).is_err());
-        assert!(a.create("zły adres", "x", false, None, false).is_err());
-        let u = a.create("bob@dom.pl", "Bob", false, Some(5), false).unwrap();
-        assert!(a.check_password("bob@dom.pl", "").unwrap().is_none(), "konto bez hasła");
+        let o = a.create("Ala@Example.com", "", true, None, true).unwrap();
+        assert!(o.owner() && o.email == "ala@example.com" && o.name == "ala");
+        assert!(a.create("ala@example.com", "x", false, None, false).is_err());
+        assert!(a.create("bad address", "x", false, None, false).is_err());
+        let u = a.create("bob@example.com", "Bob", false, Some(5), false).unwrap();
+        assert!(a.check_password("bob@example.com", "").unwrap().is_none(), "account without a password");
 
         let code = a.new_code(u.id, 60).unwrap();
         assert_eq!(a.code_user(&code).unwrap().unwrap().id, u.id);
-        assert!(a.set_password(u.id, "krótkie").is_err());
-        a.set_password(u.id, "długie hasło").unwrap();
-        assert!(a.code_user(&code).unwrap().is_none(), "kod jest jednorazowy");
-        assert!(a.code_user(&a.new_code(u.id, -5).unwrap()).unwrap().is_none(), "po terminie");
-        assert_eq!(a.check_password(" BOB@dom.pl", "długie hasło").unwrap().unwrap().id, u.id);
-        assert!(a.check_password("bob@dom.pl", "długie hasło!").unwrap().is_none());
-        // Nieznany adres wygląda jak znany: ta sama sól przy każdym pytaniu.
-        assert_eq!(a.secrets("nikt@dom.pl").unwrap().0, a.secrets("nikt@dom.pl").unwrap().0);
+        assert!(a.set_password(u.id, "short").is_err());
+        a.set_password(u.id, "long password").unwrap();
+        assert!(a.code_user(&code).unwrap().is_none(), "the code works once");
+        assert!(a.code_user(&a.new_code(u.id, -5).unwrap()).unwrap().is_none(), "expired");
+        assert_eq!(a.check_password(" BOB@example.com", "long password").unwrap().unwrap().id, u.id);
+        assert!(a.check_password("bob@example.com", "long password!").unwrap().is_none());
+        // An unknown address looks like a known one: the same salt every time you ask.
+        assert_eq!(a.secrets("nobody@example.com").unwrap().0, a.secrets("nobody@example.com").unwrap().0);
 
-        a.create("l@dom.pl", "Łucja Żak", false, None, false).unwrap();
-        a.create("z@dom.pl", "Jan Lucjan", false, None, false).unwrap();
+        a.create("l@example.com", "Łucja Żak", false, None, false).unwrap();
+        a.create("z@example.com", "Jan Lucjan", false, None, false).unwrap();
         let find = |q: &str| a.find(q, o.id).unwrap().into_iter().map(|u| u.name).collect::<Vec<_>>();
         assert_eq!(find(" luc"), ["Jan Lucjan", "Łucja Żak"]);
         assert_eq!(find("ucja"), ["Jan Lucjan", "Łucja Żak"]);
         assert_eq!((find("ŻA"), find("łucja  ż")), (vec!["Łucja Żak".into()], vec!["Łucja Żak".into()]));
-        assert_eq!((find("a").len(), find("ala").len(), find("bob@dom").len(), find("BOB@dom.pl")), (0, 0, 0, vec!["Bob".into()]));
-        assert_eq!(masked("bob@dom.pl"), "b…@dom.pl");
+        assert_eq!((find("a").len(), find("ala").len(), find("bob@example").len(), find("BOB@example.com")), (0, 0, 0, vec!["Bob".into()]));
+        assert_eq!(masked("bob@example.com"), "b…@example.com");
 
         let (id, key) = a.add_device(u.id, "laptop").unwrap();
         assert_eq!(a.device(&id).unwrap().unwrap().0, key);
         a.update(&User { blocked: true, ..u.clone() }).unwrap();
-        assert!(a.device(&id).unwrap().is_none() && a.check_password("bob@dom.pl", "długie hasło").unwrap().is_none());
+        assert!(a.device(&id).unwrap().is_none() && a.check_password("bob@example.com", "long password").unwrap().is_none());
         a.update(&u).unwrap();
-        assert!(!a.remove_device(o.id, &id).unwrap(), "cudze urządzenie");
+        assert!(!a.remove_device(o.id, &id).unwrap(), "somebody else's device");
         assert!(a.remove_device(u.id, &id).unwrap() && a.device(&id).unwrap().is_none());
         a.delete(u.id).unwrap();
-        assert!(a.create("bob@dom.pl", "", false, None, false).unwrap().id > u.id);
+        assert!(a.create("bob@example.com", "", false, None, false).unwrap().id > u.id);
     }
 }

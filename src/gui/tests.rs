@@ -1,0 +1,295 @@
+//! The windows with a real server behind them, driven like a person would do it: by what is written on them. With the
+//! variable BROCCOLINO_PICTURES set to a folder, their pictures are saved there.
+use super::service::{Mood, Row};
+use super::*;
+use crate::client::{init, login, Client, Config};
+use crate::i18n::Lang;
+use crate::server::{Keep, Server};
+use crate::util::to_hex;
+use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::{Harness, TestRenderer};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// The language belongs to the whole program, so tests that depend on it take turns.
+pub static LANGUAGE: Mutex<()> = Mutex::new(());
+
+/// The test harness adds an empty edge around each window.
+const EDGE: f32 = 8.0;
+
+const PASS: &str = "a test password";
+
+struct World {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+    server: String,
+}
+
+/// A request to the panel; gives the answer and the cookie.
+fn ask(web: std::net::SocketAddr, cookie: &str, path: &str, body: Value) -> (Value, String) {
+    let mut s = std::net::TcpStream::connect(web).unwrap();
+    let body = body.to_string();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Broccolino: 1\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut b = String::new();
+    s.read_to_string(&mut b).unwrap();
+    let (head, body) = b.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(" 200 "), "{path}: {b}");
+    let cookie = head.split("Set-Cookie: ").nth(1).map_or(cookie, |c| c.split(';').next().unwrap());
+    (serde_json::from_str(body).unwrap(), cookie.into())
+}
+
+impl World {
+    /// Ada has a connected folder; Eve has an account.
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Server::bind(&dir.path().join("server"), "127.0.0.1:0", Keep::default()).unwrap();
+        let (server, key, web) = (s.addr().to_string(), s.key(), s.web("127.0.0.1:0").unwrap());
+        std::thread::spawn(move || s.run());
+        let (_, ada) = ask(web, "", "/api/setup", json!({ "key": to_hex(&key), "email": "ada@example.com", "name": "Ada", "password": PASS }));
+        for (mail, name) in [("eve@example.com", "Eve Moss"), ("evan@example.com", "Evan Reed")] {
+            let (code, _) = ask(web, &ada, "/api/admin/add_user", json!({ "email": mail, "name": name, "quota": null }));
+            ask(web, "", "/api/use_code", json!({ "code": code["code"], "password": PASS }));
+        }
+        let root = dir.path().join("Broccolino");
+        for d in ["Photos/Lake", "Work"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for (f, n) in [("Photos/Lake/morning.jpg", 2_400_000usize), ("Photos/Lake/boat.jpg", 1_900_000), ("Work/report.docx", 48_000), ("Work/budget.xlsx", 21_500), ("notes.txt", 900)] {
+            std::fs::write(root.join(f), crate::util::random::<16>().repeat(n / 16)).unwrap();
+        }
+        let key = login(&server, "ada@example.com", PASS, "laptop").unwrap();
+        init(&root, &Config { server: server.clone(), remote: "/".into(), device: "laptop".into(), key }).unwrap();
+        let w = World { dir, root, server };
+        w.sync();
+        std::fs::write(w.root.join("notes.txt"), "the second version").unwrap();
+        std::fs::remove_file(w.root.join("Photos/Lake/boat.jpg")).unwrap();
+        w.sync();
+        w
+    }
+
+    fn sync(&self) {
+        Client::open(&self.root).unwrap().sync().unwrap();
+    }
+}
+
+#[derive(Default, Clone)]
+struct Paint(Arc<Mutex<raster::Textures>>);
+
+impl TestRenderer for Paint {
+    fn handle_delta(&mut self, d: &mut egui::TexturesDelta) {
+        self.0.lock().unwrap().load(d);
+        self.0.lock().unwrap().free(d);
+    }
+}
+
+struct Shown_ {
+    h: Harness<'static, Box<dyn View>>,
+    paint: Paint,
+    height: Arc<Mutex<f32>>,
+}
+
+impl Shown_ {
+    fn new(view: impl View + 'static) -> Shown_ {
+        let (paint, height) = (Paint::default(), Arc::new(Mutex::new(0.0)));
+        let (size, h2, mut ready) = (view.size(), height.clone(), false);
+        let h = Harness::builder().with_size([size.width + 2.0 * EDGE, size.height.unwrap_or(400.0) + 2.0 * EDGE]).with_pixels_per_point(1.5).renderer(paint.clone()).build_ui_state(
+            move |ui, v: &mut Box<dyn View>| {
+                if !std::mem::replace(&mut ready, true) {
+                    theme::apply(ui.ctx());
+                    ui.ctx().request_repaint();
+                    return; // the font works from the next frame
+                }
+                *h2.lock().unwrap() = frame(v.as_mut(), ui);
+            },
+            Box::new(view) as Box<dyn View>,
+        );
+        Shown_ { h, paint, height }
+    }
+
+    /// Goes on until the text is on the screen.
+    fn wait(&mut self, text: &str) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.h.query_all_by_label_contains(text).next().is_none() {
+            assert!(Instant::now() < end, "there is no {text:?} in {:#?}", self.h.root());
+            self.h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.fit();
+    }
+
+    /// Makes the window as high as its content, like the program does.
+    fn fit(&mut self) {
+        for _ in 0..3 {
+            if self.h.state().size().height.is_none() {
+                let size = egui::vec2(self.h.state().size().width, self.height.lock().unwrap().ceil()) + egui::Vec2::splat(2.0 * EDGE);
+                self.h.set_size(size);
+            }
+            self.h.run_steps(2);
+        }
+    }
+
+    fn click(&mut self, text: &str) {
+        self.wait(text);
+        let all: Vec<_> = self.h.query_all_by_label(text).filter(|n| clickable(n)).collect();
+        match all.first() {
+            Some(n) => n.click(),
+            None => self.h.query_all_by_label_contains(text).find(|n| clickable(n)).unwrap_or_else(|| panic!("{text:?} cannot be clicked")).click(),
+        }
+        self.h.run_steps(3);
+    }
+
+    fn type_in(&mut self, nth: usize, text: &str) {
+        let n = self.h.query_all_by_role(egui::accesskit::Role::TextInput).chain(self.h.query_all_by_role(egui::accesskit::Role::PasswordInput)).nth(nth).expect("no such field");
+        n.focus();
+        n.type_text(text);
+        self.h.run_steps(3);
+    }
+
+    fn picture(&mut self, name: &str) {
+        let Ok(to) = std::env::var("BROCCOLINO_PICTURES") else { return };
+        self.fit();
+        let (size, scale) = (self.h.ctx.content_rect().size(), 1.5);
+        let (w, h) = ((size.x * scale) as usize, (size.y * scale) as usize);
+        let all = self.h.ctx.tessellate(self.h.output().shapes.clone(), scale);
+        let mut px = vec![0u32; w * h];
+        raster::draw(&mut px, w, h, scale, theme::BG, &all, &self.paint.0.lock().unwrap());
+        let cut = (EDGE * scale) as usize;
+        let file = std::fs::File::create(PathBuf::from(to).join(format!("{name}-{}.png", Lang::own().code()))).unwrap();
+        let mut e = png::Encoder::new(file, (w - 2 * cut) as u32, (h - 2 * cut) as u32);
+        e.set_color(png::ColorType::Rgb);
+        let rows = px.chunks(w).skip(cut).take(h - 2 * cut);
+        let rgb: Vec<u8> = rows.flat_map(|r| &r[cut..w - cut]).flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+        e.write_header().unwrap().write_image_data(&rgb).unwrap();
+    }
+}
+
+fn in_all_languages(test: impl Fn()) {
+    let _turn = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+    for l in Lang::all() {
+        l.make_own();
+        test();
+    }
+}
+
+#[test]
+fn sharing() {
+    use crate::i18n::tr;
+    in_all_languages(|| {
+        let w = World::new();
+        let mut s = Shown_::new(Share::new(vec![w.root.join("Photos")]));
+        s.wait(&tr("With whom?"));
+        s.type_in(0, "eve");
+        s.wait("Eve Moss");
+        s.click(&tr("Can edit"));
+        s.picture("share-person");
+        s.click(&tr("Share"));
+        s.wait(&crate::i18n::fill("Shared with: {}.", &["Eve Moss"]));
+        s.click(&tr("Public link"));
+        s.click(&tr("Copy link"));
+        s.wait(&tr("Link copied."));
+        s.picture("share-link");
+        // Both are on the list now, and access can be taken back.
+        s.click("Eve Moss");
+        s.click(&tr("Take access away"));
+        s.wait(&crate::i18n::fill("{} no longer has access.", &["Eve Moss"]));
+        assert!(s.h.query_all_by_label_contains("Eve Moss,").next().is_none());
+    });
+}
+
+#[test]
+fn restoring_a_version() {
+    use crate::i18n::tr;
+    in_all_languages(|| {
+        let w = World::new();
+        let mut s = Shown_::new(Versions::new(w.root.join("notes.txt")));
+        s.wait("laptop");
+        s.picture("versions");
+        s.click(&tr("Restore"));
+        s.wait(&tr("The version from {} was restored. It will reach all devices.").split("{}").next().unwrap().to_string());
+        w.sync();
+        assert_eq!(std::fs::metadata(w.root.join("notes.txt")).unwrap().len(), 896);
+        // A file from outside is refused in the language of the user.
+        let mut s = Shown_::new(Versions::new(w.dir.path().join("else.txt")));
+        s.wait(tr("{} is not in a folder connected with a server").trim_start_matches("{} "));
+    });
+}
+
+#[test]
+fn pages() {
+    use crate::i18n::tr;
+    in_all_languages(|| {
+        let w = World::new();
+        let mut s = Shown_::new(Page::new(What::Recent, w.root.clone()));
+        s.wait("Work/report.docx");
+        s.click("notes.txt");
+        s.picture("recent");
+        let mut s = Shown_::new(Page::new(What::Trash, w.root.clone()));
+        s.click("Photos/Lake/boat.jpg");
+        s.picture("trash");
+        s.click(&tr("Restore"));
+        s.wait(&tr("Restored: {}. They will reach all devices.").split("{}").next().unwrap().to_string());
+        w.sync();
+        assert!(w.root.join("Photos/Lake/boat.jpg").exists());
+        std::fs::remove_file(w.root.join("Work/budget.xlsx")).unwrap();
+        w.sync();
+        let mut s = Shown_::new(Page::new(What::Trash, w.root.clone()));
+        s.wait("Work/budget.xlsx");
+        s.click(&tr("Empty trash"));
+        s.wait(&tr("Cancel"));
+        s.picture("trash-question");
+        s.h.key_press(egui::Key::Escape);
+        s.h.run_steps(3);
+        assert!(s.h.query_by_label(&tr("Cancel")).is_none());
+        s.wait("Work/budget.xlsx");
+        s.click(&tr("Empty trash"));
+        s.wait(&tr("Cancel"));
+        // The button in the question is the last one with this text.
+        s.h.query_all_by_label(&tr("Empty trash")).last().unwrap().click();
+        s.wait(&tr("The trash is empty."));
+        let mut s = Shown_::new(Page::new(What::Shares, w.root.clone()));
+        s.wait(&tr("Public links"));
+        s.picture("shares");
+    });
+}
+
+#[test]
+fn connecting() {
+    use crate::i18n::tr;
+    in_all_languages(|| {
+        let w = World::new();
+        let mut s = Shown_::new(Setup::new(None));
+        s.wait(&tr("Server address"));
+        s.picture("setup");
+        s.click(&tr("Connect"));
+        s.wait(&tr("Fill in all the fields; the folder needs its full path."));
+        let linked = setup::Linked { root: w.root.clone(), server: w.server.clone(), email: "ada@example.com".into(), device: "laptop".into() };
+        let mut s = Shown_::new(Setup::new(Some(linked)));
+        s.wait(&tr("Disconnect"));
+        s.picture("setup-connected");
+        s.click(&tr("Disconnect"));
+        s.wait(&tr("The files on the server will not change."));
+        s.picture("setup-question");
+        s.click(&tr("Cancel"));
+        assert!(w.root.join(".broccolino").exists());
+        let mut s = Shown_::new(Notice(tr("the windows cannot be shown")));
+        s.wait(&tr("Close"));
+        s.picture("notice");
+    });
+}
+
+#[test]
+fn menu() {
+    in_all_languages(|| {
+        // No folder is connected in tests: the menu offers to connect one and to quit.
+        let rows = service::rows();
+        assert!(matches!(&rows[0], Row::Status(Mood::Busy, _)));
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Item(..))).count(), 2);
+        assert!(service::summary().1.starts_with("Broccolino: "));
+    });
+}
+
+fn clickable(n: &egui_kittest::Node<'_>) -> bool {
+    n.accesskit_node().data().supports_action(egui::accesskit::Action::Click)
+}

@@ -1,8 +1,7 @@
-//! Menu ikony przy zegarze, rysowane tak jak menu konta w panelu.
-use super::autostart::wide;
-use super::remote::Account;
-use super::setup::{rgb, CARD, INK, LEAF, RED, STEM};
-use crate::util::size;
+//! The menu of the icon in the notification area of Windows, drawn like the account menu in the panel.
+use super::service::{used, Command, Mood, Row};
+use super::theme;
+use crate::client::registry::wide;
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -12,27 +11,25 @@ use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const RAISED: u32 = rgb(22, 35, 26);
-const HOVER: u32 = rgb(38, 56, 43);
-const SOFT: u32 = rgb(143, 178, 150);
-const LINE: u32 = rgb(38, 56, 43);
-const AMBER: u32 = rgb(255, 179, 0);
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+const fn of(c: egui::Color32) -> u32 {
+    rgb(c.r(), c.g(), c.b())
+}
+
+const CARD: u32 = of(theme::CARD);
+const RAISED: u32 = of(theme::RAISED);
+const HOVER: u32 = of(theme::LINE);
+const LINE: u32 = of(theme::LINE);
+const INK: u32 = of(theme::INK);
+const LEAF: u32 = of(theme::LEAF);
+const STEM: u32 = of(theme::STEM);
+const SOFT: u32 = of(theme::SOFT);
+const RED: u32 = of(theme::RED);
+const AMBER: u32 = of(theme::AMBER);
 const WIDTH: i32 = 290;
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Mood {
-    Fine,
-    Busy,
-    Bad,
-}
-
-pub enum Row {
-    Account(Account),
-    /// Stan synchronizacji; długi zajmuje kilka wierszy.
-    Status(Mood, String),
-    Item(usize, String),
-    Line,
-}
 
 struct View {
     rows: Vec<Row>,
@@ -44,23 +41,23 @@ struct View {
 
 thread_local!(static VIEW: RefCell<Option<View>> = const { RefCell::new(None) });
 
-/// Rysuje brokuła w kwadracie o boku `side`.
-pub unsafe fn picture(dc: HDC, p: &crate::broccoli::Picture, x: i32, y: i32, side: i32) {
+/// Draws a broccoli in a square with sides of `side`.
+unsafe fn picture(dc: HDC, p: &crate::broccoli::Picture, x: i32, y: i32, side: i32) {
     let n = p.side as i32;
     let at = |i: i32| i * side / n;
     for (i, c) in p.cells.iter().enumerate() {
         if let Some([r, g, b]) = *c {
             let (cx, cy) = (i as i32 % n, i as i32 / n);
-            fill(dc, RECT { left: x + at(cx), top: y + at(cy), right: x + at(cx + 1), bottom: y + at(cy + 1) }, rgb(r as u32, g as u32, b as u32));
+            fill(dc, RECT { left: x + at(cx), top: y + at(cy), right: x + at(cx + 1), bottom: y + at(cy + 1) }, rgb(r, g, b));
         }
     }
 }
 
-/// Pokazuje menu przy kursorze i zwraca wybraną pozycję albo 0.
-pub unsafe fn track(w: HWND, rows: Vec<Row>) -> usize {
+/// Shows the menu at the cursor and gives the chosen command.
+pub unsafe fn track(w: HWND, rows: Vec<Row>) -> Option<Command> {
     let mut at: POINT = zeroed();
     GetCursorPos(&mut at);
-    // Okno programu leży na głównym ekranie; menu dostaje jego skalę.
+    // The window of the program lies on the main screen; the menu gets its scale.
     let dpi = GetDpiForWindow(w).max(96) as i32;
     let font = |h: i32, weight: u32| CreateFontW(-h * dpi / 96, 0, 0, 0, weight as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Consolas").as_ptr());
     let v = View { rows, dpi, font: font(15, FW_NORMAL), bold: font(15, FW_BOLD), small: font(13, FW_NORMAL) };
@@ -68,12 +65,12 @@ pub unsafe fn track(w: HWND, rows: Vec<Row>) -> usize {
     let m = CreatePopupMenu();
     for (i, r) in v.rows.iter().enumerate() {
         let (id, state, text) = match r {
-            Row::Item(id, t) => (*id, MFS_ENABLED, t.clone()),
+            Row::Item(_, t) => (i + 1, MFS_ENABLED, t.clone()),
             Row::Account(a) => (0, MFS_DISABLED, format!("{}, {}", a.name, a.email)),
             Row::Status(_, t) => (0, MFS_DISABLED, t.clone()),
             Row::Line => (0, MFS_DISABLED, String::new()),
         };
-        // Tekst nie jest rysowany przez system, ale czyta go czytnik ekranu.
+        // The system does not draw the text, but a screen reader reads it.
         let mut text = wide(&text);
         let mut d: MENUITEMINFOW = zeroed();
         d.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -88,16 +85,19 @@ pub unsafe fn track(w: HWND, rows: Vec<Row>) -> usize {
     (info.cbSize, info.fMask, info.dwStyle, info.hbrBack) = (size_of::<MENUINFO>() as u32, MIM_BACKGROUND | MIM_STYLE, MNS_NOCHECK, back);
     SetMenuInfo(m, &info);
     VIEW.with(|x| *x.borrow_mut() = Some(v));
-    SetForegroundWindow(w); // inaczej menu nie zniknie po kliknięciu obok
+    SetForegroundWindow(w); // otherwise the menu would not disappear after a click beside it
     let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, 0, w, null()) as usize;
     PostMessageW(w, WM_NULL, 0, 0);
     DestroyMenu(m);
-    VIEW.with(|x| *x.borrow_mut() = None);
+    let chosen = VIEW.with(|x| x.borrow_mut().take()).and_then(|v| match v.rows.get(id.wrapping_sub(1)) {
+        Some(Row::Item(c, _)) => Some(*c),
+        _ => None,
+    });
     for f in fonts {
         DeleteObject(f);
     }
     DeleteObject(back);
-    id
+    chosen
 }
 
 unsafe fn put(dc: HDC, font: HFONT, color: u32, text: &str, r: &mut RECT, how: u32) {
@@ -112,14 +112,7 @@ unsafe fn fill(dc: HDC, r: RECT, color: u32) {
     DeleteObject(b);
 }
 
-fn used(a: &Account) -> String {
-    match a.limit {
-        Some(l) => format!("Zajęte: {} z {}", size(a.used), size(l)),
-        None => format!("Zajęte: {}", size(a.used)),
-    }
-}
-
-/// Obsługa WM_MEASUREITEM.
+/// Handles WM_MEASUREITEM.
 pub unsafe fn measure(d: &mut MEASUREITEMSTRUCT) {
     VIEW.with(|v| {
         let v = v.borrow();
@@ -143,7 +136,7 @@ pub unsafe fn measure(d: &mut MEASUREITEMSTRUCT) {
     })
 }
 
-/// Obsługa WM_DRAWITEM.
+/// Handles WM_DRAWITEM.
 pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
     VIEW.with(|v| {
         let v = v.borrow();
@@ -193,8 +186,7 @@ pub unsafe fn draw(d: &DRAWITEMSTRUCT) {
             _ => fill(dc, RECT { left: r.left + px(8), top: r.top + px(4), right: r.right - px(8), bottom: r.top + px(4) + 1 }, LINE),
         }
         RestoreDC(dc, saved);
-        // System rysowałby jeszcze swoją kreskę oddzielającą.
+        // Otherwise the system would draw a separating line of its own.
         ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
     });
-
 }

@@ -3,11 +3,11 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 
-/// Najprostsza przeglądarka: adres panelu i ciasteczko.
+/// The simplest browser: the address of the panel and a cookie.
 pub struct Http(pub SocketAddr, pub String);
 
 impl Http {
-    /// Zwraca kod, nagłówki i treść.
+    /// Gives the code, the headers and the body.
     pub fn raw(&self, method: &str, path: &str, extra: &str, body: &str) -> (u16, String, Vec<u8>) {
         let mut s = TcpStream::connect(self.0).unwrap();
         let cookie = &self.1;

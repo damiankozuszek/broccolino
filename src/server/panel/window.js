@@ -1,13 +1,15 @@
 "use strict";
-// Okna otwierane przez program na komputerze: `#/okno/KOD/co/ścieżka/ścieżka…`.
-// Kod wpuszcza raz. „-” przed nim oznacza zwykłą kartę: zalogowane w niej konto ma pierwszeństwo.
+// Windows opened by the program on a computer: `#/window/CODE/what/path/path…`. The code lets in once. A "-" before
+// it means an ordinary tab: the account signed in there goes first.
 
-/** Okno z jedną rzeczą, np. udostępnianiem; zamyka się razem z nią. */
+/** A window with a single thing, e.g. sharing; it closes together with it. */
 let solo = null;
 
 async function openWindow() {
-  const [, , code, what = "", ...rest] = location.hash.split("/"), paths = rest.map(decodeURIComponent);
-  const tab = code.startsWith("-"), pages = { zmiany: "#/zmiany", udostepnione: "#/udostepnione", kosz: "#/kosz" };
+  const [, , code, asked = "", ...rest] = location.hash.split("/"), paths = rest.map(decodeURIComponent);
+  // Programs from before version 0.6 ask in Polish.
+  const what = asked === "wersje" ? "versions" : OLD[asked] || asked;
+  const tab = code.startsWith("-"), pages = { changes: "#/changes", shares: "#/shares", trash: "#/trash" };
   if (tab) sessionStorage.removeItem("window"); else sessionStorage.window = "1";
   if (!tab || !(await api("state").catch(() => ({}))).user) {
     try { await api("window", null, { code: tab ? code.slice(1) : code }); } catch (e) {
@@ -17,7 +19,7 @@ async function openWindow() {
   }
   if (pages[what] || !paths.length) { history.replaceState(null, "", pages[what] || "#/"); return start(); }
   if (tab) {
-    history.replaceState(null, "", at("pliki", parent(paths[0])));
+    history.replaceState(null, "", at("files", parent(paths[0])));
     await start();
     return me ? showSolo(what, paths) : undefined;
   }
@@ -28,23 +30,23 @@ async function openWindow() {
 
 async function showSolo(what, paths) {
   try {
-    if (what === "wersje") return await details(paths[0]);
+    if (what === "versions") return await details(paths[0]);
     const lists = new Map(), items = [];
     for (const p of paths) {
       const d = parent(p);
       if (!lists.has(d)) lists.set(d, await api("list", { path: d || undefined }).catch(e => { if (e.code === 404) return []; throw e; }));
       const f = lists.get(d).find(f => f.name.toLowerCase() === base(p).toLowerCase());
-      if (!f) throw new Error("Serwer nie ma jeszcze „" + base(p) + "”. Poczekaj, aż plik się zsynchronizuje, i spróbuj ponownie.");
+      if (!f) throw new Error(T("The server does not have “{}” yet. Wait until the file is synchronized and try again.", base(p)));
       items.push({ ...f, path: inside(d, f.name) });
     }
     await shareDialog(items);
   } catch (e) {
-    if (e.message) openDialog("Nie udało się otworzyć", el("p", {}, e.message), el("div", { class: "foot" }, closeButton()));
+    if (e.message) openDialog(T("It could not be opened"), el("p", {}, e.message), el("div", { class: "foot" }, closeButton()));
   }
 }
 dialog.addEventListener("close", () => {
   if (!solo) return;
   window.close();
-  // Zwykła karta nie pozwala się zamknąć; pokazujemy w niej wtedy panel.
+  // An ordinary tab does not let itself be closed; we show the panel in it then.
   setTimeout(() => { solo = null; document.body.classList.remove("solo"); render(); }, 300);
 });

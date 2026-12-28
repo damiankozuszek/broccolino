@@ -1,4 +1,4 @@
-"""Rysuje zielone karty do README: python tools/readme.py. Brokuł pochodzi ze strony logowania panelu."""
+"""Draws the green cards for the README: python tools/readme.py. The broccoli comes from the sign-in page of the panel."""
 import html
 import pathlib
 import re
@@ -12,7 +12,7 @@ FONT = "'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans
 
 
 def text(x, y, s, size, fill=INK, weight=400, anchor="start"):
-    # Szerokość z góry ustalona: na każdym komputerze może być inna czcionka.
+    # The width is fixed in advance: each computer may have another font.
     w = round(len(s) * size * 0.6, 1)
     return (f'<text x="{x}" y="{y}" font-size="{size}" fill="{fill}" font-weight="{weight}" text-anchor="{anchor}" '
             f'textLength="{w}" lengthAdjust="spacingAndGlyphs">{html.escape(s)}</text>')
@@ -46,21 +46,21 @@ def broccoli(x0, y0, size):
 
 def hero():
     x, h = 530, 436
-    save("hero", "Broccolino: Twoje pliki na Twoim serwerze", W, h, box(W, h, r=16), broccoli(54, 56, 14),
+    save("hero", "Broccolino: your files on your server", W, h, box(W, h, r=16), broccoli(54, 56, 14),
          text(x, 158, "broccolino", 50, STEM, 700),
          f'<rect x="{x + 306}" y="120" width="26" height="44" fill="{INK}"><animate attributeName="opacity" values="1;0" calcMode="discrete" dur="1.1s" repeatCount="indefinite"/></rect>',
-         text(x, 208, "Twoje pliki na Twoim serwerze.", 21, INK, 600),
-         text(x, 252, "$ szybka synchronizacja", 17, SOFT), text(x, 280, "$ dysk wirtualny w Windows", 17, SOFT),
-         text(x, 308, "$ panel w przeglądarce", 17, SOFT), text(x, 336, "$ jedno docker compose up -d", 17, SOFT))
+         text(x, 208, "Your files on your server.", 21, INK, 600),
+         text(x, 252, "$ fast synchronization", 17, SOFT), text(x, 280, "$ Windows, macOS and Linux", 17, SOFT),
+         text(x, 308, "$ a panel in the browser", 17, SOFT), text(x, 336, "$ one docker compose up -d", 17, SOFT))
 
 
 FEATURES = [
-    ("szybkość", "Zmiana w dużym pliku wysyła", "tylko zmieniony fragment."),
-    ("dysk wirtualny", "Wszystkie pliki w Eksploratorze,", "a miejsce zajmują te potrzebne."),
-    ("panel www", "Edytor Markdown, obrazy, kosz,", "wersje i wyszukiwanie w treści."),
-    ("udostępnianie", "Osobom albo linkiem: z hasłem,", "terminem i uprawnieniami."),
-    ("webdav", "Dysk sieciowy bez instalowania,", "także tylko do odczytu."),
-    ("bezpieczeństwo", "Szyfrowane połączenia, osobne", "konta i klucze urządzeń."),
+    ("speed", "A change in a big file sends", "only the changed piece."),
+    ("on every system", "Windows, macOS and Linux:", "the same look everywhere."),
+    ("web panel", "Editor, PDF and Office files,", "trash, versions and search."),
+    ("sharing", "With people or by a link: with", "a password, expiry and rights."),
+    ("webdav", "A network drive with nothing", "to install, also read-only."),
+    ("security", "Encrypted connections, separate", "accounts and device keys."),
 ]
 
 
@@ -71,7 +71,7 @@ def features():
         x, y = i % 3 * (cw + gap + .5), i // 3 * (ch + gap)
         body += [box(cw, ch, CARD, 10, x, y), text(x + 20, y + 38, "▸", 17, GREEN, 700), text(x + 42, y + 38, name, 19, STEM, 700),
                  text(x + 20, y + 76, a, 14.5), text(x + 20, y + 100, b, 14.5)]
-    save("mozliwosci", "Możliwości: " + "; ".join(f"{n} – {a} {b}" for n, a, b in FEATURES), W, 2 * ch + gap, *body)
+    save("features", "Features: " + "; ".join(f"{n} – {a} {b}" for n, a, b in FEATURES), W, 2 * ch + gap, *body)
 
 
 def head(name, title):
@@ -86,7 +86,7 @@ def button(name, title):
 OUT.mkdir(parents=True, exist_ok=True)
 hero()
 features()
-for n, t in [("instalacja", "instalacja serwera"), ("windows", "program dla windows"), ("instrukcja", "instrukcja"), ("plany", "lista zadań")]:
+for n, t in [("server", "installing the server"), ("programs", "programs for the computer"), ("manual", "manual"), ("to-do", "to do")]:
     head(n, t)
-for n, t in [("instalacja", "instalacja"), ("windows", "windows"), ("instrukcja", "instrukcja"), ("plany", "lista zadań")]:
-    button("p-" + n, t)
+for n, t in [("server", "server"), ("programs", "programs"), ("manual", "manual"), ("to-do", "to do")]:
+    button("b-" + n, t)

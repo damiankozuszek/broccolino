@@ -17,22 +17,22 @@ fn panel_guards_and_serves_files() {
     std::thread::spawn(move || s.run());
 
     let root = d.path().join("a");
-    fs::create_dir_all(root.join("żółty folder")).unwrap();
-    init(&root, &Config { server, remote: "Dom".into(), device: "a".into(), key: key.into() }).unwrap();
+    fs::create_dir_all(root.join("ż folder")).unwrap();
+    init(&root, &Config { server, remote: "Home".into(), device: "a".into(), key: key.into() }).unwrap();
     let mut a = Client::open(&root).unwrap();
     let big: Vec<u8> = (0..9_000_000u32).flat_map(|i| (i.wrapping_mul(2654435761) >> 13).to_le_bytes()).take(9_000_000).collect();
-    fs::write(root.join("żółty folder/duży #1.bin"), &big).unwrap();
-    fs::write(root.join("t"), "pierwsza").unwrap();
+    fs::write(root.join("ż folder/big #1.bin"), &big).unwrap();
+    fs::write(root.join("t"), "first").unwrap();
     a.sync().unwrap();
-    fs::write(root.join("t"), "druga wersja").unwrap();
+    fs::write(root.join("t"), "second version").unwrap();
     a.sync().unwrap();
 
-    // Bez logowania nic poza stroną; samo ciasteczko nie wystarczy do zmian.
+    // Without signing in there is nothing but the page; the cookie alone is not enough for changes.
     assert_eq!(h.raw("GET", "/", "", "").0, 200);
     assert_eq!(h.raw("GET", "/theme.js", "", "").0, 200);
     let (code, head, font) = h.raw("GET", "/mono.woff2", "", "");
     assert!(code == 200 && font.starts_with(b"wOF2") && head.contains("max-age") && !head.contains("no-store"));
-    // Podgląd dokumentów korzysta tylko z bibliotek podawanych przez ten serwer.
+    // The document preview uses only libraries served by this server.
     for (p, kind) in [("pdf/pdf.mjs", "text/javascript"), ("pdf/pdf.worker.mjs", "text/javascript"), ("docx/docx-preview.js", "text/javascript"), ("docx/jszip.js", "text/javascript"), ("pdf/FoxitSans.pfb", ""), ("pdf/LiberationSans-Regular.ttf", "application/octet-stream")] {
         let (code, head, body) = h.raw("GET", &format!("/{p}"), "", "");
         if kind.is_empty() {
@@ -41,67 +41,67 @@ fn panel_guards_and_serves_files() {
         }
         assert!(code == 200 && head.contains(kind) && head.to_lowercase().contains("content-encoding: gzip") && body.starts_with(&[0x1f, 0x8b]), "{p}: {head}");
     }
-    for p in ["overview", "list", "trash", "recent", "versions?path=Dom%2Ft", "download?path=Dom%2Ft"] {
+    for p in ["overview", "list", "trash", "recent", "versions?path=Home%2Ft", "download?path=Home%2Ft"] {
         assert_eq!(h.get(&format!("/api/{p}")).0, 401, "{p}");
     }
     for p in ["restore", "empty_trash", "delete"] {
-        assert_eq!(h.post(&format!("/api/{p}"), json!({ "path": "Dom/t" })).0, 401, "{p}");
+        assert_eq!(h.post(&format!("/api/{p}"), json!({ "path": "Home/t" })).0, 401, "{p}");
     }
-    let ja = "ja@dom.pl";
+    let ja = "ja@example.com";
     assert_eq!(h.get("/api/state").1["setup"], true);
     assert_eq!(h.post("/api/login", json!({ "email": ja, "password": "" })).0, 403);
-    assert_eq!(h.post("/api/setup", json!({ "key": "0".repeat(64), "email": ja, "password": "testowe hasło" })).0, 403);
-    assert_eq!(h.post("/api/setup", json!({ "key": to_hex(&key), "email": ja, "password": "krótkie" })).0, 400);
-    assert_eq!(h.post("/api/setup", json!({ "key": to_hex(&key), "email": "ja", "password": "testowe hasło" })).0, 400);
-    let (code, _, head) = h.post("/api/setup", json!({ "key": to_hex(&key), "email": ja, "password": "testowe hasło" }));
+    assert_eq!(h.post("/api/setup", json!({ "key": "0".repeat(64), "email": ja, "password": "test password" })).0, 403);
+    assert_eq!(h.post("/api/setup", json!({ "key": to_hex(&key), "email": ja, "password": "short" })).0, 400);
+    assert_eq!(h.post("/api/setup", json!({ "key": to_hex(&key), "email": "ja", "password": "test password" })).0, 400);
+    let (code, _, head) = h.post("/api/setup", json!({ "key": to_hex(&key), "email": ja, "password": "test password" }));
     assert!(code == 200 && head.contains("HttpOnly; SameSite=Strict"));
     let old = head.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string();
-    assert_eq!(h.post("/api/login", json!({ "email": ja, "password": "testowe hasło!" })).0, 403);
+    assert_eq!(h.post("/api/login", json!({ "email": ja, "password": "test password!" })).0, 403);
     h.1 = old;
-    assert_eq!(h.raw("POST", "/api/empty_trash", "", "{}").0, 403, "żądanie obcej strony");
+    assert_eq!(h.raw("POST", "/api/empty_trash", "", "{}").0, 403, "a request of a foreign page");
 
     let (_, o) = h.get("/api/list");
-    assert_eq!((&o[0]["name"], &o[0]["files"], &o[0]["size"]), (&json!("Dom"), &json!(2), &json!(9_000_012)));
+    assert_eq!((&o[0]["name"], &o[0]["files"], &o[0]["size"]), (&json!("Home"), &json!(2), &json!(9_000_014)));
     assert!(o[0]["time"].as_i64().unwrap() > 1_700_000_000);
-    let (_, head, body) = h.raw("GET", "/api/download?path=Dom%2F%C5%BC%C3%B3%C5%82ty%20folder%2Fdu%C5%BCy%20%231.bin", "", "");
+    let (_, head, body) = h.raw("GET", "/api/download?path=Home%2F%C5%BC%20folder%2Fbig%20%231.bin", "", "");
     assert!(body == big && head.contains("application/octet-stream") && head.contains("Content-Length: 9000000"));
-    let (_, v) = h.get("/api/versions?path=Dom%2Ft");
+    let (_, v) = h.get("/api/versions?path=Home%2Ft");
     let first = v["items"][1]["rev"].as_u64().unwrap();
-    assert_eq!(h.raw("GET", &format!("/api/download?path=Dom%2Ft&rev={first}"), "", "").2, "pierwsza".as_bytes());
-    let other = &h.get("/api/versions?path=Dom%2F%C5%BC%C3%B3%C5%82ty%20folder%2Fdu%C5%BCy%20%231.bin").1["items"][0]["rev"];
-    let foreign = format!("path=Dom%2Ft&rev={other}");
-    for p in ["path=..%2Fkey.txt", "path=", &foreign, "path=Dom%2Ft&rev=9999"] {
+    assert_eq!(h.raw("GET", &format!("/api/download?path=Home%2Ft&rev={first}"), "", "").2, "first".as_bytes());
+    let other = &h.get("/api/versions?path=Home%2F%C5%BC%20folder%2Fbig%20%231.bin").1["items"][0]["rev"];
+    let foreign = format!("path=Home%2Ft&rev={other}");
+    for p in ["path=..%2Fkey.txt", "path=", &foreign, "path=Home%2Ft&rev=9999"] {
         assert_eq!(h.get(&format!("/api/download?{p}")).0, 404, "{p}");
     }
 
-    // Przywrócenie z panelu trafia na urządzenie.
-    assert_eq!(h.post("/api/restore", json!({ "path": "Dom/t", "rev": first })).1["count"], 1);
+    // Restoring in the panel reaches the device.
+    assert_eq!(h.post("/api/restore", json!({ "path": "Home/t", "rev": first })).1["count"], 1);
     a.sync().unwrap();
-    assert_eq!(fs::read_to_string(root.join("t")).unwrap(), "pierwsza");
+    assert_eq!(fs::read_to_string(root.join("t")).unwrap(), "first");
     fs::remove_file(root.join("t")).unwrap();
     a.sync().unwrap();
-    assert_eq!(h.get("/api/trash?path=Dom").1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(h.get("/api/trash?path=Home").1["items"].as_array().unwrap().len(), 1);
     assert_eq!(h.post("/api/empty_trash", json!({ "path": "" })).1["count"], 1);
 
-    // Folder usunięty w panelu trafia do kosza; połączone z nim urządzenie staje z błędem i nic nie traci.
+    // A folder deleted in the panel goes to the trash; the device connected with it stops with an error and loses nothing.
     assert_eq!(h.post("/api/delete", json!({ "path": "" })).0, 400);
-    assert_eq!(h.post("/api/delete", json!({ "path": "Dom" })).0, 200);
+    assert_eq!(h.post("/api/delete", json!({ "path": "Home" })).0, 200);
     assert_eq!(h.get("/api/list").1, json!([]));
     assert_eq!(h.get("/api/trash").1["items"].as_array().unwrap().len(), 1);
-    fs::write(root.join("nowy"), "x").unwrap();
+    fs::write(root.join("new"), "x").unwrap();
     assert!(a.sync().is_err());
     drop(a);
     let e = Client::open(&root).unwrap().sync().unwrap_err().to_string();
-    assert!(e.contains("nie ma już folderu"), "{e}");
-    assert!(root.join("żółty folder/duży #1.bin").exists());
+    assert!(e.contains("is no longer"), "{e}");
+    assert!(root.join("ż folder/big #1.bin").exists());
 
-    // Nowe hasło unieważnia dawne logowania.
+    // A new password ends the earlier sign-ins.
     let stale = Http(h.0, h.1.clone());
-    assert_eq!(h.post("/api/setup", json!({ "key": to_hex(&key), "password": "inne testowe hasło" })).0, 200);
+    assert_eq!(h.post("/api/setup", json!({ "key": to_hex(&key), "password": "other test password" })).0, 200);
     assert_eq!(stale.get("/api/overview").0, 401);
 }
 
-/// Udawany serwer poczty: oddaje treść wiadomości.
+/// A pretended mail server: gives the content of the message.
 fn mailbox() -> (u16, std::sync::mpsc::Receiver<String>) {
     use std::io::{BufRead, BufReader};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -117,7 +117,7 @@ fn mailbox() -> (u16, std::sync::mpsc::Receiver<String>) {
                 let reply = match line.trim_end() {
                     "." if data => { data = false; tx.send(std::mem::take(&mut text)).unwrap(); "250 ok\r\n" }
                     _ if data => { text += &line; continue }
-                    "DATA" => { data = true; "354 dalej\r\n" }
+                    "DATA" => { data = true; "354 go on\r\n" }
                     "QUIT" => "221 pa\r\n",
                     _ => "250 ok\r\n",
                 };
@@ -128,12 +128,12 @@ fn mailbox() -> (u16, std::sync::mpsc::Receiver<String>) {
     (port, rx)
 }
 
-/// Kod z linku w wiadomości (treść jest w quoted-printable, z łamaniem wierszy) albo z odpowiedzi.
+/// The code from the link in the message (in quoted-printable, with broken lines) or from the answer.
 fn code_in(mail: &str) -> String {
     let t = mail.replace("=\r\n", "");
     let body = t.split("\r\n\r\n").nth(1).unwrap().replace("\r\n", "");
     let text = if t.contains("base64") { String::from_utf8_lossy(&unbase64(&body)).into_owned() } else { t };
-    text.split("/#/haslo/").nth(1).unwrap().chars().take_while(|c| c.is_ascii_hexdigit()).collect()
+    text.split("/#/password/").nth(1).unwrap().chars().take_while(|c| c.is_ascii_hexdigit()).collect()
 }
 fn unbase64(s: &str) -> Vec<u8> {
     let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -155,138 +155,138 @@ fn accounts_are_separate_and_limited() {
         Http(web, head.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string())
     };
     let anyone = Http(web, String::new());
-    let admin = enter("/api/setup", json!({ "key": to_hex(&key), "email": "Szef@dom.pl", "password": "hasło szefa" }));
-    // Bez poczty: administrator dostaje link do przekazania.
-    assert_eq!(anyone.post("/api/forgot", json!({ "email": "szef@dom.pl" })).0, 409);
+    let admin = enter("/api/setup", json!({ "key": to_hex(&key), "email": "Boss@example.com", "password": "the boss's word" }));
+    // Without mail: the administrator gets a link to pass on.
+    assert_eq!(anyone.post("/api/forgot", json!({ "email": "boss@example.com" })).0, 409);
     let add = |email: &str, quota: u64| {
-        let (code, v, _) = admin.post("/api/admin/add_user", json!({ "email": email, "name": "Ola", "quota": quota }));
+        let (code, v, _) = admin.post("/api/admin/add_user", json!({ "email": email, "name": "Eve", "quota": quota }));
         assert_eq!((code, &v["sent"]), (200, &Value::Null), "{v}");
         v["code"].as_str().unwrap().to_string()
     };
-    let code = add("ola@dom.pl", 1_000_000);
-    assert_eq!(admin.post("/api/admin/add_user", json!({ "email": "OLA@dom.pl" })).0, 400);
+    let code = add("eve@example.com", 1_000_000);
+    assert_eq!(admin.post("/api/admin/add_user", json!({ "email": "EVE@example.com" })).0, 400);
     assert_eq!(anyone.post("/api/code", json!({ "code": code })).1["first"], true);
-    assert_eq!(anyone.post("/api/use_code", json!({ "code": code, "password": "krótkie" })).0, 400);
-    let ola = enter("/api/use_code", json!({ "code": code, "password": "hasło oli!" }));
-    assert_eq!(anyone.post("/api/use_code", json!({ "code": code, "password": "inne hasło 1" })).0, 410);
-    // Zwykły użytkownik nie administruje.
+    assert_eq!(anyone.post("/api/use_code", json!({ "code": code, "password": "short" })).0, 400);
+    let eve = enter("/api/use_code", json!({ "code": code, "password": "eve's word!!" }));
+    assert_eq!(anyone.post("/api/use_code", json!({ "code": code, "password": "another word 1" })).0, 410);
+    // An ordinary user does not administer.
     for p in ["users", "mail"] {
-        assert_eq!((ola.get(&format!("/api/admin/{p}")).0, anyone.get(&format!("/api/admin/{p}")).0), (403, 401));
+        assert_eq!((eve.get(&format!("/api/admin/{p}")).0, anyone.get(&format!("/api/admin/{p}")).0), (403, 401));
     }
     for p in ["add_user", "edit_user", "delete_user", "link", "mail"] {
-        assert_eq!(ola.post(&format!("/api/admin/{p}"), json!({ "id": 1 })).0, 403, "{p}");
+        assert_eq!(eve.post(&format!("/api/admin/{p}"), json!({ "id": 1 })).0, 403, "{p}");
     }
 
-    // Urządzenia: hasło wymienia się na klucz.
+    // Devices: the password is exchanged for a key.
     let folder = |n: &str, key| {
         let root = d.path().join(n);
         fs::create_dir_all(&root).unwrap();
         init(&root, &Config { server: server.clone(), remote: "/".into(), device: n.into(), key }).unwrap();
         (Client::open(&root).unwrap(), root)
     };
-    assert!(login(&server, "ola@dom.pl", "hasło szefa", "x").err().unwrap().to_string().contains("nieprawidłowy"));
-    assert!(login(&server, "nikt@dom.pl", "hasło oli!", "x").err().unwrap().to_string().contains("nieprawidłowy"));
-    let (mut a, ra) = folder("stary-komputer", key.into()); // klucz serwera to pliki właściciela
-    let (mut b, rb) = folder("szef-laptop", login(&server, "szef@dom.pl", "hasło szefa", "szef-laptop").unwrap());
-    let (mut o, ro) = folder("ola-laptop", login(&server, " Ola@dom.pl", "hasło oli!", "ola-laptop").unwrap());
+    assert!(login(&server, "eve@example.com", "the boss's word", "x").err().unwrap().to_string().contains("wrong"));
+    assert!(login(&server, "nobody@example.com", "eve's word!!", "x").err().unwrap().to_string().contains("wrong"));
+    let (mut a, ra) = folder("old-computer", key.into()); // the server key means the owner's files
+    let (mut b, rb) = folder("boss-laptop", login(&server, "boss@example.com", "the boss's word", "boss-laptop").unwrap());
+    let (mut o, ro) = folder("eve-laptop", login(&server, " Eve@example.com", "eve's word!!", "eve-laptop").unwrap());
     let same = vec![7u8; 700_000];
-    fs::write(ra.join("tajne.bin"), &same).unwrap();
+    fs::write(ra.join("secret.bin"), &same).unwrap();
     a.sync().unwrap();
     b.sync().unwrap();
-    assert_eq!(fs::read(rb.join("tajne.bin")).unwrap(), same);
+    assert_eq!(fs::read(rb.join("secret.bin")).unwrap(), same);
     o.sync().unwrap();
-    assert!(!ro.join("tajne.bin").exists());
-    // Ten sam plik na innym koncie: serwer nie zdradza, że już go zna.
-    fs::write(ro.join("moje.bin"), &same).unwrap();
+    assert!(!ro.join("secret.bin").exists());
+    // The same file in another account: the server does not reveal that it already knows it.
+    fs::write(ro.join("mine.bin"), &same).unwrap();
     let st = o.sync().unwrap();
     assert!(st.uploaded_files == 1 && st.bytes_up > 0, "{st:?}");
-    assert_eq!(ola.get("/api/list").1[0]["name"], "moje.bin");
-    assert_eq!(admin.get("/api/list").1[0]["name"], "tajne.bin");
-    assert_eq!((ola.get("/api/download?path=tajne.bin").0, ola.get("/api/versions?path=tajne.bin").1["items"].as_array().unwrap().len()), (404, 0));
+    assert_eq!(eve.get("/api/list").1[0]["name"], "mine.bin");
+    assert_eq!(admin.get("/api/list").1[0]["name"], "secret.bin");
+    assert_eq!((eve.get("/api/download?path=secret.bin").0, eve.get("/api/versions?path=secret.bin").1["items"].as_array().unwrap().len()), (404, 0));
 
-    // Limit: plik się nie mieści, ale reszta zmian przechodzi, a usunięcia zawsze.
+    // The limit: the file does not fit, but the other changes go through, and deletions always do.
     let big: Vec<u8> = (0..500_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
-    fs::write(ro.join("duży.bin"), &big).unwrap();
-    fs::write(ro.join("notatka"), "x").unwrap();
+    fs::write(ro.join("big.bin"), &big).unwrap();
+    fs::write(ro.join("note"), "x").unwrap();
     let st = o.sync().unwrap();
-    assert_eq!((st.uploaded_files, st.over_quota, o.pending()), (1, 1, vec!["duży.bin"]));
-    let huge = fs::File::create(ro.join("ogromny.bin")).unwrap();
+    assert_eq!((st.uploaded_files, st.over_quota, o.pending()), (1, 1, vec!["big.bin"]));
+    let huge = fs::File::create(ro.join("huge.bin")).unwrap();
     huge.set_len(20_000_000).unwrap();
     drop(huge);
     let st = o.sync().unwrap();
-    assert_eq!((st.over_quota, st.bytes_up), (2, 0), "bez próby wysyłania");
-    fs::remove_file(ro.join("ogromny.bin")).unwrap();
-    fs::remove_file(ro.join("moje.bin")).unwrap();
+    assert_eq!((st.over_quota, st.bytes_up), (2, 0), "without trying to send");
+    fs::remove_file(ro.join("huge.bin")).unwrap();
+    fs::remove_file(ro.join("mine.bin")).unwrap();
     assert_eq!(o.sync().unwrap().deleted_remote, 1);
-    let me = ola.get("/api/me").1;
-    assert_eq!((&me["used"], &me["limit"]), (&json!(700_001), &json!(1_000_000)), "kosz zajmuje miejsce");
-    ola.post("/api/empty_trash", json!({ "path": "" }));
+    let me = eve.get("/api/me").1;
+    assert_eq!((&me["used"], &me["limit"]), (&json!(700_001), &json!(1_000_000)), "the trash takes up space");
+    eve.post("/api/empty_trash", json!({ "path": "" }));
     assert_eq!(o.sync().unwrap().uploaded_files, 1);
     assert!(o.pending().is_empty());
 
-    // Ranga i limit zmieniają się od razu; właściciela serwera nikt inny nie ruszy.
+    // The rank and the limit change at once; nobody else can touch the server owner.
     let users = admin.get("/api/admin/users").1["users"].clone();
     let id = |mail: &str| users.as_array().unwrap().iter().find(|u| u["email"] == mail).unwrap()["id"].clone();
     let edit = |h: &Http, mail: &str, extra: Value| {
-        let mut v = json!({ "id": id(mail), "email": mail, "name": "Ola", "quota": 1000 });
+        let mut v = json!({ "id": id(mail), "email": mail, "name": "Eve", "quota": 1000 });
         v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         h.post("/api/admin/edit_user", v).0
     };
-    assert_eq!(edit(&admin, "ola@dom.pl", json!({ "admin": true })), 200);
-    assert_eq!((ola.get("/api/admin/users").0, &ola.get("/api/me").1["limit"]), (200, &Value::Null));
-    assert_eq!(edit(&ola, "szef@dom.pl", json!({ "admin": false })), 403);
-    assert_eq!(ola.post("/api/admin/link", json!({ "id": id("szef@dom.pl") })).0, 403);
-    assert_eq!(ola.post("/api/admin/delete_user", json!({ "id": id("szef@dom.pl") })).0, 403);
-    assert_eq!(edit(&admin, "szef@dom.pl", json!({ "admin": false })), 400);
-    assert_eq!(edit(&admin, "ola@dom.pl", json!({})), 200);
-    assert_eq!(ola.get("/api/admin/users").0, 403);
+    assert_eq!(edit(&admin, "eve@example.com", json!({ "admin": true })), 200);
+    assert_eq!((eve.get("/api/admin/users").0, &eve.get("/api/me").1["limit"]), (200, &Value::Null));
+    assert_eq!(edit(&eve, "boss@example.com", json!({ "admin": false })), 403);
+    assert_eq!(eve.post("/api/admin/link", json!({ "id": id("boss@example.com") })).0, 403);
+    assert_eq!(eve.post("/api/admin/delete_user", json!({ "id": id("boss@example.com") })).0, 403);
+    assert_eq!(edit(&admin, "boss@example.com", json!({ "admin": false })), 400);
+    assert_eq!(edit(&admin, "eve@example.com", json!({})), 200);
+    assert_eq!(eve.get("/api/admin/users").0, 403);
 
-    // Zablokowanie: panel i urządzenie tracą dostęp od razu, pliki na komputerze zostają.
-    assert_eq!(edit(&admin, "ola@dom.pl", json!({ "blocked": true })), 200);
-    assert_eq!(ola.get("/api/me").0, 401);
-    assert!(login(&server, "ola@dom.pl", "hasło oli!", "x").is_err());
-    let err = (0..3).find_map(|_| o.sync().err().map(|e| format!("{e:#}")).filter(|e| e.contains("nie zna już"))).unwrap();
-    assert!(err.contains("nie zna już") && ro.join("duży.bin").exists());
-    assert_eq!(edit(&admin, "ola@dom.pl", json!({})), 200);
+    // Blocking: the panel and the device lose access at once, and the files on the computer stay.
+    assert_eq!(edit(&admin, "eve@example.com", json!({ "blocked": true })), 200);
+    assert_eq!(eve.get("/api/me").0, 401);
+    assert!(login(&server, "eve@example.com", "eve's word!!", "x").is_err());
+    let err = (0..3).find_map(|_| o.sync().err().map(|e| format!("{e:#}")).filter(|e| e.contains("no longer knows"))).unwrap();
+    assert!(err.contains("no longer knows") && ro.join("big.bin").exists());
+    assert_eq!(edit(&admin, "eve@example.com", json!({})), 200);
     o.sync().unwrap();
-    assert_eq!(ola.get("/api/me").0, 200);
+    assert_eq!(eve.get("/api/me").0, 200);
 
-    // Poczta: najpierw próba, potem zaproszenia i odzyskiwanie hasła.
+    // Mail: first a test, then invitations and password recovery.
     let (port, mails) = mailbox();
-    let mail = json!({ "host": "127.0.0.1", "port": port, "security": "none", "from": "broc@dom.pl", "address": "http://panel:7421/" });
+    let mail = json!({ "host": "127.0.0.1", "port": port, "security": "none", "from": "broc@example.com", "address": "http://panel:7421/" });
     let mut wrong = mail.clone();
     wrong["port"] = json!(1);
     assert_eq!(admin.post("/api/admin/mail", wrong).0, 400);
     assert_eq!(admin.get("/api/admin/mail").1, Value::Null);
     assert_eq!(admin.post("/api/admin/mail", mail).0, 200);
     let wait = || mails.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-    assert!(wait().contains("szef@dom.pl"));
-    assert_eq!(anyone.post("/api/forgot", json!({ "email": "nikt@dom.pl" })).0, 200, "nie zdradza, że konta nie ma");
-    assert_eq!(anyone.post("/api/forgot", json!({ "email": "OLA@dom.pl" })).0, 200);
+    assert!(wait().contains("boss@example.com"));
+    assert_eq!(anyone.post("/api/forgot", json!({ "email": "nobody@example.com" })).0, 200, "does not reveal that there is no account");
+    assert_eq!(anyone.post("/api/forgot", json!({ "email": "EVE@example.com" })).0, 200);
     let m = wait();
-    assert!(m.contains("To: ola@dom.pl"), "{m}");
-    let fresh = enter("/api/use_code", json!({ "code": code_in(&m), "password": "nowe hasło oli" }));
-    assert_eq!((fresh.get("/api/me").0, ola.get("/api/me").0), (200, 401), "stare logowania wygasły");
-    assert_eq!(anyone.post("/api/login", json!({ "email": "ola@dom.pl", "password": "hasło oli!" })).0, 403);
-    o.sync().unwrap(); // urządzenie ma własny klucz
-    assert_eq!(fresh.post("/api/password", json!({ "old": "nie to", "password": "jeszcze inne" })).0, 403);
+    assert!(m.contains("To: eve@example.com"), "{m}");
+    let fresh = enter("/api/use_code", json!({ "code": code_in(&m), "password": "eve's new word" }));
+    assert_eq!((fresh.get("/api/me").0, eve.get("/api/me").0), (200, 401), "the old sign-ins have ended");
+    assert_eq!(anyone.post("/api/login", json!({ "email": "eve@example.com", "password": "eve's word!!" })).0, 403);
+    o.sync().unwrap(); // the device has a key of its own
+    assert_eq!(fresh.post("/api/password", json!({ "old": "not this", "password": "yet another" })).0, 403);
 
-    // Odłączenie urządzenia i usunięcie konta.
+    // Disconnecting a device and deleting an account.
     let dev = fresh.get("/api/me").1["devices"][0]["id"].clone();
-    assert_eq!(admin.post("/api/remove_device", json!({ "id": dev })).0, 404, "cudze urządzenie");
+    assert_eq!(admin.post("/api/remove_device", json!({ "id": dev })).0, 404, "a device of another person");
     assert_eq!(fresh.post("/api/remove_device", json!({ "id": dev })).0, 200);
     assert!(o.sync().is_err() && o.sync().is_err());
     drop(o);
     let spaces = || fs::read_dir(d.path().join("srv/spaces")).unwrap().count();
     assert_eq!(spaces(), 1);
-    assert_eq!(admin.post("/api/admin/delete_user", json!({ "id": id("ola@dom.pl") })).0, 200);
+    assert_eq!(admin.post("/api/admin/delete_user", json!({ "id": id("eve@example.com") })).0, 200);
     assert_eq!((spaces(), fresh.get("/api/me").0), (0, 401));
     b.sync().unwrap();
     a.sync().unwrap();
 
-    // Zgadywanie hasła: po dziesięciu próbach także dobre jest odrzucane.
-    std::thread::scope(|s| (0..5).for_each(|_| drop(s.spawn(|| (0..2).for_each(|_| drop(anyone.post("/api/login", json!({ "email": "szef@dom.pl", "password": "zgaduję" }))))))));
-    assert_eq!(anyone.post("/api/login", json!({ "email": "szef@dom.pl", "password": "hasło szefa" })).0, 429);
-    // Klucz serwera odzyskuje konto właściciela.
-    enter("/api/setup", json!({ "key": to_hex(&key), "password": "odzyskane hasło" }));
+    // Guessing the password: after ten attempts even the right one is refused.
+    std::thread::scope(|s| (0..5).for_each(|_| drop(s.spawn(|| (0..2).for_each(|_| drop(anyone.post("/api/login", json!({ "email": "boss@example.com", "password": "guessing" }))))))));
+    assert_eq!(anyone.post("/api/login", json!({ "email": "boss@example.com", "password": "the boss's word" })).0, 429);
+    // The server key recovers the owner's account.
+    enter("/api/setup", json!({ "key": to_hex(&key), "password": "a recovered word" }));
 }

@@ -1,7 +1,7 @@
 "use strict";
-// Osobny plik w nagłówku strony: motyw jest znany przed pierwszym narysowaniem, więc nic nie mignie.
+// A separate file in the page header: the theme is known before anything is drawn, so nothing flashes.
 const lightSystem = matchMedia("(prefers-color-scheme: light)");
-/** Wybór użytkownika: `dark`, `light` albo `system`, czyli taki jak w przeglądarce. */
+/** The user's choice: `dark`, `light` or `system`, i.e. the same as in the browser. */
 function themeChoice() {
   try { const t = localStorage.getItem("theme"); return t === "light" || t === "system" ? t : "dark"; } catch { return "dark"; }
 }

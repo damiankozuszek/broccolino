@@ -1,14 +1,14 @@
-//! Archiwum ZIP układane w trakcie wysyłania, bez kompresji i bez pliku tymczasowego.
+//! A ZIP archive assembled while it is being sent, without compression and without a temporary file.
 use super::*;
 use std::collections::VecDeque;
 
 enum Part {
     Bytes(Vec<u8>),
-    /// Treść pliku o tym numerze.
+    /// The content of the file with this number.
     Body(usize),
-    /// Suma kontrolna, znana dopiero po wysłaniu treści.
+    /// The checksum, known only after the content was sent.
     Sum(usize),
-    /// Spis treści na końcu.
+    /// The table of contents at the end.
     Index,
 }
 
@@ -31,7 +31,7 @@ pub struct Zip {
 
 const BIG: u64 = 0xffff_ffff;
 
-/// CRC-32 używane przez ZIP, po osiem bajtów naraz.
+/// The CRC-32 used by ZIP, eight bytes at a time.
 struct Crc(u32);
 
 fn tables() -> &'static [[u32; 256]; 8] {
@@ -75,7 +75,7 @@ fn put(b: &mut Vec<u8>, fields: &[(u64, usize)]) {
 }
 
 impl Zip {
-    /// Nazwy folderów kończą się ukośnikiem.
+    /// Folder names end with a slash.
     pub fn new(sh: Arc<Shared>, files: Vec<(String, Content)>) -> Zip {
         let items = files.into_iter().map(|(name, content)| Item { name, content, at: 0, crc: 0 }).collect();
         let mut z = Zip { items, parts: VecDeque::new(), cur: Default::default(), body: None, sh, size: 0, index_at: 0 };
@@ -84,7 +84,7 @@ impl Zip {
             let x = &z.items[i];
             let (size, file) = (x.content.size, x.content.kind == Kind::File);
             let mut b = Vec::new();
-            // Bit 3: suma i rozmiar są za treścią; bit 11: nazwa w UTF-8.
+            // Bit 3: the checksum and the size follow the content; bit 11: the name is in UTF-8.
             put(&mut b, &[(0x0403_4b50, 4), (if size >= BIG { 45 } else { 20 }, 2), (if file { 0x808 } else { 0x800 }, 2), (0, 2), (dos_time(x.content.mtime) as u64, 4), (0, 4)]);
             let shown = if size >= BIG { BIG } else { 0 };
             put(&mut b, &[(shown, 4), (shown, 4), (x.name.len() as u64, 2), (if size >= BIG { 20 } else { 0 }, 2)]);

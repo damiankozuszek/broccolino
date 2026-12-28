@@ -1,4 +1,5 @@
-// Edytor panelu: CodeMirror 6 i markdown-it w jednym pliku. Buduje go build.sh; wynik leży w src/server/panel.
+// The panel's editor: CodeMirror 6 and markdown-it in one file. build.py builds it; the result is in
+// src/server/panel.
 import { EditorState, Compartment, EditorSelection } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab, undo, redo } from "@codemirror/commands";
@@ -56,14 +57,7 @@ const look = EditorView.theme({
   ".cm-tooltip-autocomplete ul li[aria-selected]": { background: "var(--hover)", color: "var(--stem)" },
 });
 
-const polish = EditorState.phrases.of({
-  Find: "Znajdź", Replace: "Zamień na", next: "następne", previous: "poprzednie", all: "zaznacz wszystkie",
-  "match case": "wielkość liter", regexp: "regex", "by word": "całe słowa", replace: "zamień", "replace all": "zamień wszystkie", close: "zamknij",
-  "current match": "bieżące trafienie", "on line": "w wierszu", "replaced match on line $": "zamieniono w wierszu $", "replaced $ matches": "zamieniono: $",
-  "Go to line": "Idź do wiersza", go: "idź", "Folded lines": "Zwinięte wiersze", "Unfolded lines": "Rozwinięte wiersze", to: "do", "folded code": "zwinięte", unfold: "rozwiń", "Fold line": "Zwiń", "Unfold line": "Rozwiń", "Control character": "Znak sterujący", "Selection deleted": "Usunięto zaznaczenie", Completions: "Podpowiedzi",
-});
-
-/** Otacza zaznaczenie znacznikami albo je zdejmuje. */
+/** Surrounds the selection with marks, or takes them off. */
 const wrap = mark => view => {
   view.dispatch(view.state.changeByRange(r => {
     const d = view.state.doc, n = mark.length, text = d.sliceString(r.from, r.to);
@@ -74,7 +68,7 @@ const wrap = mark => view => {
   }), { userEvent: "input", scrollIntoView: true });
   return true;
 };
-/** Dodaje znacznik na początku każdego zaznaczonego wiersza albo go usuwa. */
+/** Adds a mark at the start of every selected line, or removes it. */
 const lines = (mark, any) => view => {
   const { doc, selection } = view.state, all = [];
   for (const r of selection.ranges) for (let n = doc.lineAt(r.from).number; n <= doc.lineAt(r.to).number; n++) all.push(doc.line(n));
@@ -86,10 +80,10 @@ const lines = (mark, any) => view => {
   return true;
 };
 const listMark = /^(- \[[ x]\] |[-*+] |\d+\. )/;
-const insert = (text, from, to) => view => {
-  const r = view.state.selection.main, chosen = view.state.sliceDoc(r.from, r.to);
-  const out = text.replace("$", chosen || "tekst");
-  view.dispatch({ changes: { from: r.from, to: r.to, insert: out }, selection: { anchor: r.from + out.indexOf(from), head: r.from + out.indexOf(from) + to }, userEvent: "input", scrollIntoView: true });
+const insert = (text, select) => view => {
+  const r = view.state.selection.main, chosen = view.state.sliceDoc(r.from, r.to), own = view.state.phrase("Column");
+  const out = text.replaceAll("Column", own).replace("$", chosen || view.state.phrase("text")), what = select.replace("Column", own), at = r.from + out.indexOf(what);
+  view.dispatch({ changes: { from: r.from, to: r.to, insert: out }, selection: { anchor: at, head: at + what.length }, userEvent: "input", scrollIntoView: true });
   return true;
 };
 const commands = {
@@ -100,10 +94,10 @@ const commands = {
     return true;
   },
   list: lines("- ", listMark), numbers: lines("1. ", listMark), task: lines("- [ ] ", listMark), quote: lines("> ", /^> ?/),
-  link: insert("[$](https://)", "https://", 8), table: insert("\n| Kolumna | Kolumna |\n| --- | --- |\n|  |  |\n", "Kolumna", 7),
+  link: insert("[$](https://)", "https://"), table: insert("\n| Column | Column |\n| --- | --- |\n|  |  |\n", "Column"),
 };
 
-/** Opis prostego języka: komentarze, napisy, liczby i słowa kluczowe. */
+/** The description of a simple language: comments, strings, numbers and keywords. */
 function simple({ comment, block, words, builtin, word, strings, number = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i, first, extra, caseless = true, lineComment }) {
   const set = s => new Set(s.split(" ")), key = set(words), known = set(builtin || "");
   function token(s, st) {
@@ -152,12 +146,12 @@ const log = () => simple({
   first: s => s.match(/^\[?\d{4}-\d\d-\d\d[T ]?[\d:.,]*(Z|[+-]\d\d:?\d\d)?\]?/) ? "meta" : null, extra: s => s.match(/^\b(info|debug|trace)\b/i) ? "atom" : null,
 });
 const own = (name, make) => LanguageDescription.of({ name, load: async () => new LanguageSupport(make()) });
-/** Wszystkie języki; własne na początku, bo o nie pyta się najczęściej. */
-const all = [own("AutoLISP", autolisp), own("Batch (cmd)", batch), own("Dziennik (log)", log), ...languages];
+/** All languages; our own first, because they are asked about most often. */
+const all = [own("AutoLISP", autolisp), own("Batch (cmd)", batch), own("Log", log), ...languages];
 
-// Rozszerzenia, których nie zna lista CodeMirror, i pliki rozpoznawane po całej nazwie.
+// Extensions the CodeMirror list does not know, and files recognized by the whole name.
 const byEnding = {
-  AutoLISP: "lsp mnl", C: "dcl ino pde", "Batch (cmd)": "bat cmd btm nt", "Dziennik (log)": "log out trace", "C++": "inl ipp tpp glsl hlsl vert frag comp metal cu", "C#": "csx cake", PowerShell: "ps1xml pssc psrc",
+  AutoLISP: "lsp mnl", C: "dcl ino pde", "Batch (cmd)": "bat cmd btm nt", "Log": "log out trace", "C++": "inl ipp tpp glsl hlsl vert frag comp metal cu", "C#": "csx cake", PowerShell: "ps1xml pssc psrc",
   Shell: "zsh fish ash dash command profile envrc ebuild install", "Common Lisp": "lsp.txt asd emacs", Scheme: "rkt sld", Python: "pyi pyx pxd pyt wsgi gyp gypi sage", Rust: "ron",
   XML: "xaml csproj vbproj fsproj vcxproj filters props targets config resx settings manifest plist kml gpx xslt wsdl xsd rss atom opf ncx rels drawio fodt fods fb2 xul qrc ui tmx dae x3d mxl musicxml nuspec wxs cui rng sch",
   JSON: "geojson topojson webmanifest har ipynb jsonc json5 jsonl ndjson avsc code-workspace excalidraw gltf arb", YAML: "yml.dist clang-format cff sls",
@@ -169,7 +163,7 @@ const endings = new Map(Object.entries(byEnding).flatMap(([name, list]) => list.
 const byName = [[/^(Dockerfile|Containerfile)(\..+)?$/i, "Dockerfile"], [/^\.?(bash(rc|_profile|_aliases|_history)|zshrc|zprofile|profile|kshrc)$/i, "Shell"], [/^(Makefile|GNUmakefile|Kbuild)$/i, "Shell"], [/^(Jenkinsfile)$/i, "Groovy"], [/^(Gemfile|Rakefile|Vagrantfile|Podfile|Brewfile)$/i, "Ruby"], [/^\.(env|gitignore|dockerignore|gitattributes)(\..+)?$/i, "Properties files"], [/^(nginx\.conf)$/i, "Nginx"], [/^(crontab|fstab|hosts|sshd?_config)$/i, "Properties files"], [/^\.?(emacs)$/i, "Common Lisp"], [/^acad\w*\.(lsp|mnl)$/i, "AutoLISP"]];
 const shebang = [[/python/, "Python"], [/\b(ba|z|k|da|a)?sh\b/, "Shell"], [/pwsh|powershell/, "PowerShell"], [/node|deno|bun/, "JavaScript"], [/perl/, "Perl"], [/ruby/, "Ruby"], [/php/, "PHP"], [/lua/, "Lua"], [/sbcl|clisp|emacs/, "Common Lisp"], [/guile|racket/, "Scheme"], [/Rscript/, "R"], [/tclsh|wish/, "Tcl"], [/groovy/, "Groovy"], [/rust-script|cargo/, "Rust"]];
 
-/** Rodzaj pliku po nazwie, a gdy ona nic nie mówi, po treści. Pusty napis to zwykły tekst. */
+/** The file type by the name, and when that says nothing, by the content. An empty string is plain text. */
 function guess(name, text) {
   if (isMarkdown(name)) return "Markdown";
   const known = byName.find(x => x[0].test(name))?.[1] || endings.get(name.toLowerCase().split(".").at(-1)) || LanguageDescription.matchFilename(languages, name)?.name;
@@ -179,7 +173,7 @@ function guess(name, text) {
   if (/^\s*<\?xml|^\s*<(svg|project|configuration)\b/i.test(top)) return "XML";
   if (/^\s*<(!doctype html|html)\b/i.test(top)) return "HTML";
   if (/^\s*<\?php/.test(top)) return "PHP";
-  if (/^\s*[[{]/.test(top) && /["\]}]\s*[:,\]}]/.test(top)) { try { JSON.parse(text); return "JSON"; } catch { /* to nie JSON */ } }
+  if (/^\s*[[{]/.test(top) && /["\]}]\s*[:,\]}]/.test(top)) { try { JSON.parse(text); return "JSON"; } catch { /* not JSON */ } }
   if (/^(diff --git|--- .+\n\+\+\+ |Index: )/m.test(top)) return "diff";
   if (/^\s*(;.*\n|\s)*\((defun|setq|vl-load-com|princ|command)\b/i.test(top)) return /\(defun\s+c:|\bvl(ax?|r)?-|\((ssget|entget|getvar|princ\))/i.test(text) ? "AutoLISP" : "Common Lisp";
   if (/^\s*(@echo off|rem |setlocal)/im.test(top)) return "Batch (cmd)";
@@ -188,11 +182,11 @@ function guess(name, text) {
   if (/^(from [\w.]+ import |import \w+(\.\w+)*( as \w+)?\s*$|def \w+\(.*\).*:\s*$)/m.test(top)) return "Python";
   if (/^\s*(select .+ from|create (table|view|database)|insert into)\b/im.test(top)) return "SQL";
   if (/^\[[^\]\n]+\]\s*$/m.test(top) && /^[\w. -]+\s*=/m.test(top)) return "Properties files";
-  if (/^\[?\d{4}-\d\d-\d\d[T ]\d\d:\d\d/m.test(top)) return "Dziennik (log)";
+  if (/^\[?\d{4}-\d\d-\d\d[T ]\d\d:\d\d/m.test(top)) return "Log";
   return "";
 }
 
-/** Wcięcie używane w pliku, żeby nowe wiersze do niego pasowały. */
+/** The indentation used in the file, so that new lines match it. */
 function indentOf(text) {
   const n = {};
   let last = 0;
@@ -209,12 +203,13 @@ function indentOf(text) {
 
 const isMarkdown = name => /\.(md|markdown|mdown|mkd)$/i.test(name);
 
-/** Zakłada edytor w `host`. Własny korzeń cienia, bo tylko tam styl może wejść bez „unsafe-inline”. */
-function open(host, { text, name, language, wrap = true, readOnly, changed, moved, save }) {
+/** Sets the editor up in `host`; `phrases` are the texts of CodeMirror and of the commands above in the user's language. */
+// It has a shadow root of its own, because only there can a style get in without "unsafe-inline". */
+function open(host, { text, name, language, wrap = true, readOnly, changed, moved, save, phrases, label }) {
   const root = host.attachShadow({ mode: "open" }), box = document.createElement("div");
   root.append(box);
   const sheet = new CSSStyleSheet();
-  sheet.replaceSync(":host{display:block;min-height:0;min-width:0} div:first-child{height:100%}");
+  sheet.replaceSync(":host{display:block;min-height:0;min-width:0} :host>div{height:100%}");
   root.adoptedStyleSheets = [sheet];
   const md = isMarkdown(name), lang = new Compartment(), lines = new Compartment();
   const keys = md ? [{ key: "Mod-b", run: commands.bold }, { key: "Mod-i", run: commands.italic }, { key: "Mod-k", run: commands.link }] : [];
@@ -225,11 +220,11 @@ function open(host, { text, name, language, wrap = true, readOnly, changed, move
       extensions: [
         lineNumbers(), highlightActiveLineGutter(), highlightSpecialChars(), history(), foldGutter(), drawSelection(), dropCursor(),
         EditorState.allowMultipleSelections.of(true), indentOnInput(), bracketMatching(), closeBrackets(), autocompletion(), EditorState.languageData.of(() => [{ autocomplete: completeAnyWord }]), rectangularSelection(), crosshairCursor(),
-        highlightActiveLine(), highlightSelectionMatches(), search({ top: true }), syntaxHighlighting(colors), look, polish, lines.of(wrap ? EditorView.lineWrapping : []), indentUnit.of(indentOf(text)),
+        highlightActiveLine(), highlightSelectionMatches(), search({ top: true }), syntaxHighlighting(colors), look, EditorState.phrases.of(phrases || {}), lines.of(wrap ? EditorView.lineWrapping : []), indentUnit.of(indentOf(text)),
         keymap.of([{ key: "Mod-s", preventDefault: true, run: () => { save?.(); return true; } }, ...keys, ...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, ...completionKeymap, indentWithTab]),
         lang.of([]),
         EditorState.readOnly.of(!!readOnly), readOnly ? EditorView.contentAttributes.of({ inputmode: "none" }) : [],
-        EditorView.contentAttributes.of({ "aria-label": "Treść pliku " + name, spellcheck: md ? "true" : "false" }),
+        EditorView.contentAttributes.of({ "aria-label": label || name, spellcheck: md ? "true" : "false" }),
         EditorView.updateListener.of(u => { if (u.docChanged) changed?.(); if (u.docChanged || u.selectionSet) tell(); }),
       ],
     }),
@@ -249,7 +244,7 @@ function open(host, { text, name, language, wrap = true, readOnly, changed, move
   setLanguage(language ?? guess(name, text));
   setTimeout(tell);
   return {
-    // Końce wierszy zostają takie, jakie były w pliku.
+    // Line endings stay the way they were in the file.
     text: crlf => view.state.sliceDoc().replace(/\r?\n/g, crlf ? "\r\n" : "\n"),
     setLanguage, wrap: on => view.dispatch({ effects: lines.reconfigure(on ? EditorView.lineWrapping : []) }),
     run: cmd => { commands[cmd](view); if (cmd !== "find") view.focus(); },
@@ -260,7 +255,7 @@ function open(host, { text, name, language, wrap = true, readOnly, changed, move
 }
 
 const parser = new MarkdownIt({ html: false, linkify: true, breaks: false });
-// Wyrównanie kolumn jako klasa: atrybutu style nie przepuszcza polityka bezpieczeństwa strony.
+// Column alignment as a class: the page's security policy does not let the style attribute through.
 parser.core.ruler.push("align", ({ tokens }) => {
   for (const x of tokens) {
     const s = x.attrGet("style");
@@ -268,14 +263,14 @@ parser.core.ruler.push("align", ({ tokens }) => {
   }
 });
 
-/** Podgląd Markdown jako gotowe węzły. HTML z pliku zostaje zwykłym tekstem. `image` zamienia adres obrazu z pliku. */
+/** A Markdown preview as ready nodes. HTML from the file stays plain text. `image` replaces the address of an image from the file. */
 function preview(text, image) {
   const body = new DOMParser().parseFromString(parser.render(text), "text/html").body;
   for (const a of body.querySelectorAll("a")) { a.target = "_blank"; a.rel = "noopener noreferrer"; }
   for (const i of body.querySelectorAll("img")) {
     const src = image(i.getAttribute("src"));
     if (src) { i.src = src; i.loading = "lazy"; continue; }
-    // Obrazów z obcych stron nie pobieramy, żeby otwarcie pliku nikogo o tym nie powiadamiało.
+    // Images from foreign sites are not fetched, so that opening a file does not tell anyone about it.
     const a = document.createElement("a");
     a.href = i.src; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = i.alt || i.getAttribute("src");
     i.replaceWith(a);
@@ -295,4 +290,4 @@ function preview(text, image) {
   return [...body.childNodes].map(n => document.importNode(n, true));
 }
 
-window.Edytor = { open, preview, isMarkdown, guess, languages: all.map(l => l.name).sort((a, b) => a.localeCompare(b, "pl")) };
+window.Editor = { open, preview, isMarkdown, guess, languages: all.map(l => l.name).sort((a, b) => a.localeCompare(b)) };

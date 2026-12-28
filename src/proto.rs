@@ -1,15 +1,14 @@
-//! Typy wspólne dla klienta i serwera oraz komunikaty protokołu.
+//! Types shared by the client and the server, and the protocol messages.
 use serde::{Deserialize, Serialize};
 
-/// Zwiększaj, gdy bez nowych komunikatów klient nie może synchronizować. Te, bez których się
-/// obejdzie (`Me`, `Window`), po prostu nie działają ze starszym serwerem. Serwer aktualizuje się pierwszy i nadal
-/// obsługuje klientów od `MIN_PROTO`, więc nowe warianty `Req` i `Resp` dopisuj wyłącznie
-/// na końcu, a istniejących nie zmieniaj. Klient nie może dostać wariantu, którego nie zna.
-/// Gdy zgodności nie da się zachować, podnieś też `MIN_PROTO`.
+/// Increase it when a client cannot synchronize without the new messages. Those it can do without (`Me`, `Window`)
+/// simply do not work with an older server. The server is updated first and still supports clients from `MIN_PROTO`
+/// on, so add new variants of `Req` and `Resp` only at the end and do not change the existing ones. A client must
+/// not receive a variant it does not know. When compatibility cannot be kept, raise `MIN_PROTO` too.
 pub const PROTO: u32 = 5;
 pub const MIN_PROTO: u32 = 3;
 
-/// Pliki do tego rozmiaru podróżują razem z listą zmian lub commitem, bez osobnej rundy.
+/// Files up to this size travel with the list of changes or the commit, without a separate round trip.
 pub const INLINE_FILE: u64 = 64 << 10;
 pub const INLINE_TOTAL: u64 = 256 << 10;
 pub type Hash = [u8; 32];
@@ -30,18 +29,18 @@ pub enum Kind {
 pub struct Content {
     pub kind: Kind,
     pub size: u64,
-    pub mtime: i64, // ns od epoki
+    pub mtime: i64, // ns since the epoch
     pub chunks: Vec<ChunkRef>,
 }
 
 impl Content {
-    /// Ta sama treść; czas modyfikacji nie ma znaczenia.
+    /// The same content; the modification time does not matter.
     pub fn same(&self, kind: Kind, chunks: &[ChunkRef]) -> bool {
         self.kind == kind && self.chunks == chunks
     }
 }
 
-/// Aktualny stan ścieżki na serwerze. `content == None` oznacza usunięcie.
+/// The current state of a path on the server. `content == None` means a deletion.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Change {
     pub path: String,
@@ -49,7 +48,7 @@ pub struct Change {
     pub content: Option<Content>,
 }
 
-/// Zmiana zgłaszana przez klienta. `base` to rewizja, na której klient pracował.
+/// A change submitted by a client. `base` is the revision the client worked on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Op {
     pub path: String,
@@ -61,40 +60,39 @@ pub struct Op {
 pub enum OpResult {
     Accepted(u64),
     Conflict,
-    /// Na koncie nie ma już miejsca. Dostają to tylko urządzenia połączone przez logowanie.
+    /// The account is out of space. Only devices connected by signing in get this.
     Full,
-    /// Folder udostępniono tylko do odczytu.
+    /// The folder was shared as read-only.
     Denied,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Req {
-    /// Idzie w pierwszym komunikacie uzgadniania klucza. Z `since` serwer od razu
-    /// dosyła też odpowiedź jak na `Changes`. `folder` to miejsce na serwerze: `/` albo
-    /// `/Dom/Zdjęcia`; bez ukośnika na początku to nazwa biblioteki sprzed wersji 0.3.
-    /// Ścieżki i rewizje w dalszych komunikatach są liczone względem tego folderu.
+    /// Travels in the first message of the key exchange. With `since` the server also sends the answer to `Changes`
+    /// right away. `folder` is a place on the server: `/` or `/Home/Photos`; without the leading slash it is a
+    /// library name from before version 0.3. Paths and revisions in later messages are relative to this folder.
     Hello { proto: u32, folder: String, device: String, since: Option<u64> },
-    /// Których z tych bloków serwer nie ma?
+    /// Which of these chunks does the server not have?
     Have(Vec<Hash>),
-    /// Potwierdź przetworzenie wszystkich wysłanych dotąd bloków.
+    /// Confirm that all chunks sent so far were processed.
     Barrier,
     Get(Vec<Hash>),
     Commit(Vec<Op>),
     Changes { since: u64 },
     Watch { since: u64 },
-    /// Zapisane wersje pliku, także sprzed zmiany nazwy.
+    /// The saved versions of a file, also from before a rename.
     Versions(String),
     Trash,
-    /// Przywraca wskazaną wersję albo, bez `rev`, wszystko z kosza pod tą ścieżką.
+    /// Restores the given version or, without `rev`, everything from the trash under this path.
     Restore { path: String, rev: Option<u64> },
     EmptyTrash,
-    /// Ile miejsca zajmuje to konto i ile mu przydzielono?
+    /// How much space does this account use and how much is it allotted?
     Room,
-    /// To urządzenie odłącza się od konta na stałe.
+    /// This device disconnects from the account for good.
     Forget,
-    /// Czyje to konto i ile zajmuje?
+    /// Whose account is this and how much does it use?
     Me,
-    /// Jednorazowe wejście do panelu dla okna otwieranego przez program.
+    /// One-time access to the panel for a window opened by the program.
     Window,
 }
 
@@ -104,23 +102,25 @@ pub enum Resp {
     Have(Vec<bool>),
     Done,
     Committed { before: u64, after: u64, results: Vec<OpResult> },
-    /// Po tym komunikacie następuje `inline` ramek z treścią małych plików.
+    /// This message is followed by `inline` frames with the content of small files.
     Changes { items: Vec<Change>, more: bool, inline: u32 },
     Rev(u64),
-    /// Commit wskazuje na bloki, których serwer już nie ma; klient musi je wysłać.
+    /// The commit points to chunks the server no longer has; the client must send them.
     Missing,
     Versions { items: Vec<Version>, keep_secs: u64 },
     Count(u64),
     Err(String),
-    /// `room`: ile jeszcze się zmieści. `shared`: cudze foldery, ich prawo zapisu i miejsce u właściciela.
+    /// `room`: how much more fits. `shared`: folders of others, whether they are writable and the owner's free
+    /// space.
     Room { room: Option<u64>, shared: Vec<(String, bool, Option<u64>)> },
     Me { name: String, email: String, avatar: String, used: u64, limit: Option<u64> },
-    /// `path`: gdzie w całym drzewie leży folder klienta. `port`: panelu na serwerze, `address`: z ustawień poczty.
+    /// `path`: where in the whole tree the client's folder is. `port`: of the panel on the server, `address`: from
+    /// the mail settings.
     Window { code: String, path: String, port: u16, address: Option<String> },
 }
 
-/// Logowanie nowego urządzenia hasłem. Samo hasło nie opuszcza urządzenia: obie strony
-/// dowodzą tylko, że znają jego skrót, a dowód jest ważny w tym jednym połączeniu.
+/// Signing a new device in with a password. The password itself never leaves the device: both sides only prove they
+/// know its hash, and the proof is valid on this one connection.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Login {
     Start { proto: u32, email: String, device: String },
@@ -130,26 +130,26 @@ pub enum Login {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum LoginReply {
     Salt { salt: [u8; 16], iterations: u32 },
-    /// Klucz urządzenia. `proof` potwierdza, że to prawdziwy serwer, a nie ktoś po drodze.
+    /// The device key. `proof` confirms that this is the real server and not somebody on the way.
     Welcome { id: [u8; 16], key: [u8; 32], proof: [u8; 32] },
     Refused(String),
 }
 
-/// Zapisana wersja pliku.
+/// A saved version of a file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Version {
     pub path: String,
     pub rev: u64,
     pub kind: Kind,
     pub size: u64,
-    /// Kiedy i z jakiego urządzenia ją zapisano (sekundy od epoki).
+    /// When and from which device it was saved (seconds since the epoch).
     pub time: i64,
     pub device: String,
-    /// Kiedy przestała być aktualna; `None` oznacza bieżącą.
+    /// When it stopped being current; `None` means the current one.
     pub until: Option<i64>,
 }
 
-/// Blok w postaci, w jakiej leży na dysku serwera i podróżuje siecią.
+/// A chunk in the form in which it lies on the server's disk and travels over the network.
 #[derive(Clone, Debug)]
 pub struct Packed {
     pub hash: Hash,
@@ -158,10 +158,10 @@ pub struct Packed {
     pub data: Vec<u8>,
 }
 
-/// Katalog roboczy klienta w synchronizowanym folderze.
+/// The client's working directory in the synchronized folder.
 pub const META_DIR: &str = ".broccolino";
 
-/// Ścieżki przychodzą z sieci, więc obie strony sprawdzają je przed użyciem.
+/// Paths come from the network, so both sides check them before use.
 pub fn valid_path(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 4096
@@ -173,7 +173,7 @@ pub fn valid_path(p: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Zainstalowani klienci znają dokładnie ten układ bajtów.
+    /// Installed clients know exactly this byte layout.
     #[test]
     fn wire_format_is_stable() {
         let req = |r: Req| postcard::to_stdvec(&r).unwrap();
