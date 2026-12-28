@@ -338,7 +338,14 @@ impl Client {
         let root = std::path::absolute(root)?;
         let lock = File::create(root.join(META_DIR).join("lock"))?;
         hide(&root.join(META_DIR)); // folders connected by an older program
-        lock.try_lock().ok().context("this folder is already being synchronized by another process")?;
+        // On Linux and macOS a program just being started by ours holds the lock too, for a moment.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while lock.try_lock().is_err() {
+            if std::time::Instant::now() > end {
+                bail!("this folder is already being synchronized by another process");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let st = State::open(&p)?;
         let cfg = load_config(&root)?;
         std::fs::create_dir_all(root.join(META_DIR).join("tmp"))?;

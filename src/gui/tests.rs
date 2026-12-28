@@ -178,6 +178,11 @@ impl Shown_ {
     }
 }
 
+/// The longest piece of a translated text without its gaps, which some languages have at the very start.
+fn part(text: &str) -> String {
+    crate::i18n::tr(text).split("{}").max_by_key(|p| p.len()).unwrap().to_string()
+}
+
 fn in_all_languages(test: impl Fn()) {
     let _turn = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
     for l in Lang::all() {
@@ -240,12 +245,12 @@ fn restoring_a_version() {
         s.wait("laptop");
         s.picture("versions");
         s.click(&tr("Restore"));
-        s.wait(&tr("The version from {} was restored. It will reach all devices.").split("{}").next().unwrap().to_string());
+        s.wait(&part("The version from {} was restored. It will reach all devices."));
         w.sync();
         assert_eq!(std::fs::metadata(w.root.join("notes.txt")).unwrap().len(), 896);
         // A file from outside is refused in the language of the user.
         let mut s = Shown_::new(Versions::new(w.dir.path().join("else.txt")));
-        s.wait(tr("{} is not in a folder connected with a server").trim_start_matches("{} "));
+        s.wait(&part("{} is not in a folder connected with a server"));
     });
 }
 
@@ -261,7 +266,7 @@ fn pages() {
         s.click("Photos/Lake/boat.jpg");
         s.picture("trash");
         s.click(&tr("Restore"));
-        s.wait(&tr("Restored: {}. They will reach all devices.").split("{}").next().unwrap().to_string());
+        s.wait(&part("Restored: {}. They will reach all devices."));
         w.sync();
         assert!(w.root.join("Photos/Lake/boat.jpg").exists());
         std::fs::remove_file(w.root.join("Work/budget.xlsx")).unwrap();
