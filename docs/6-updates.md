@@ -6,7 +6,7 @@ only the version that its server already has. A newer server works with older pr
 ### How you find out
 
 When there is a new version of the server, the program on an **administrator's** computer tells about it. Click its icon, choose “New version of the server” and then “What is new”:
-the page says what is new. The list of all changes is [here](../CHANGELOG.md).
+the page says what is new. The version that the server has now is at the bottom of the menu under your picture in the web panel. The list of all changes is [here](../CHANGELOG.md).
 
 ### The servers
 
@@ -24,7 +24,7 @@ The line `image` in `compose.yaml` decides which versions you get:
 |---|---|
 | `:0.5` | all fixes of version 0.5; the number has to be changed by hand for 0.6 |
 | `:latest` | always the newest version; the file never has to be changed |
-| `:0.5.3` | exactly this version |
+| `:0.5.4` | exactly this version |
 
 ### The computers
 

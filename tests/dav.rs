@@ -68,10 +68,9 @@ fn env() -> (tempfile::TempDir, Http, Http) {
 fn network_drive() {
     let (_dir, ada, _) = env();
     let d = Dav::new(&ada, false);
-    // Without a password, with the account password or with the panel cookie alone nobody gets in.
+    // Without a password or with the panel cookie alone nobody gets in.
     let (code, head, _) = ada.raw("PROPFIND", "/dav/", "Depth: 0\r\n", "");
     assert!(code == 401 && head.contains("WWW-Authenticate: Basic"), "{head}");
-    assert_eq!(ada.raw("PROPFIND", "/dav/", &format!("Authorization: Basic {}\r\n", base64(&format!("ada@example.com:{PASS}"))), "").0, 401);
     assert!(ada.raw("OPTIONS", "/", "", "").1.contains("DAV: 1, 2"));
 
     // Writing and reading.
@@ -198,6 +197,39 @@ fn locks_rights_and_quota() {
     let id = ada.get("/api/me").1["dav"][0]["id"].clone();
     eve.post("/api/remove_dav", json!({ "id": id }));
     assert_eq!(ro.ask("GET", "Home/b", "", "").0, 200, "a password of another person cannot be removed");
+}
+
+/// The password of the account works too, and a drive that still has the old one harms nothing.
+#[test]
+fn drive_with_the_account_password() {
+    let (_dir, ada, eve) = env();
+    let with = |email: &str, pass: &str| Dav(Http(ada.0, String::new()), format!("Authorization: Basic {}\r\n", base64(&format!("{email}:{pass}"))));
+    let code = |d: &Dav| d.ask("PROPFIND", "", "Depth: 0\r\n", "").0;
+    let d = with("EVE@example.com", PASS);
+    // Many requests at once, as programs send them, with the password not checked yet.
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..16).map(|_| s.spawn(|| code(&d))).collect();
+        assert!(all.into_iter().all(|t| t.join().unwrap() == 207));
+    });
+    assert_eq!((d.ask("PUT", "a", "", "abc").0, d.ask("GET", "a", "", "").2.as_str()), (201, "abc"));
+    assert!(Dav::new(&ada, false).names("").is_empty(), "everyone has their own files");
+    let t = std::time::Instant::now();
+    assert!((0..50).all(|_| code(&d) == 207) && t.elapsed().as_millis() < 2000, "the hash is computed once: {:?}", t.elapsed());
+
+    // An old password repeated by a program counts as one attempt.
+    assert_eq!(eve.post("/api/password", json!({ "old": PASS, "password": "another password" })).0, 200);
+    assert!((0..12).all(|_| code(&d) == 401));
+    let new = with("eve@example.com", "another password");
+    assert_eq!(code(&new), 207);
+    // Guessing is stopped, but whoever is already connected keeps working, and so does signing in to the panel.
+    std::thread::scope(|s| (0..5).for_each(|k| drop(s.spawn(move || (0..2).for_each(|i| assert_eq!(code(&with("ada@example.com", &format!("guess {k} {i}"))), 401))))));
+    assert_eq!((code(&with("ada@example.com", PASS)), code(&with("nobody@example.com", PASS)), code(&with("eve@example.com", ""))), (429, 401, 401));
+    assert_eq!((code(&new), code(&Dav::new(&ada, true))), (207, 207));
+    enter(ada.0, "/api/login", json!({ "email": "ada@example.com", "password": PASS }));
+
+    let id = ada.get("/api/admin/users").1["users"].as_array().unwrap().iter().find(|u| u["email"] == "eve@example.com").unwrap()["id"].clone();
+    assert_eq!(ada.post("/api/admin/edit_user", json!({ "id": id, "email": "eve@example.com", "name": "eve", "blocked": true })).0, 200);
+    assert_eq!(code(&new), 401, "a blocked account");
 }
 
 #[test]

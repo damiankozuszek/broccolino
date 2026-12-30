@@ -28,7 +28,8 @@ files: the arrow expands a folder in place, and its name opens it.
   the meantime, the panel says so and overwrites nothing.
 - **PDF, Word, Excel and PowerPoint** open on the page, read-only, and are not sent to any outside service. PDF has search,
   links and going to a page, and only the viewed parts of a big file are downloaded. Sheets show the saved results, also from
-  `.ods` files. Charts in sheets and presentations are not shown, and the layout may differ slightly from Office. Files from
+  `.ods` files. Documents open at 100%, and smaller only
+  when the window is narrower than the page. Charts in sheets and presentations are not shown, and the layout may differ slightly from Office. Files from
   before 2007 (`.doc`, `.xls`, `.ppt`) and Office documents with a password have to be downloaded.
 - **Unusual files:** `.odt` documents show the text only, ZIP archives a list of their content, and `.gz` is unpacked for
   viewing. Texts over 16 MB open in pieces, and other files as bytes.
@@ -39,7 +40,7 @@ files: the arrow expands a folder in place, and its name opens it.
   code and similar). Letter case and accents do not matter. It does not look inside Word and PDF documents. In very big
   collections it searches for 10 seconds, from the newest files, and says when it did not get through all of them.
 - **The avatar** in the top right corner: recent changes, shares, the trash, devices, password, theme (light, dark or like
-  the system), language, and for administrators also accounts.
+  the system), language, the version of the server, and for administrators also accounts.
 - **Your picture** can be changed on the “Account” page: another drawing, or a photograph, of which you choose a part. People you share files with see it.
 - After a restart of the server you have to sign in again.
 
@@ -115,13 +116,14 @@ Deleting a file with a cloud also deletes it from the server (it goes to the tra
 ## Network drive (WebDAV)
 
 Your own files can be connected as a drive without installing the program: in Windows Explorer, Finder, a file manager on Linux or
-an application on a phone. In the panel, on the “Account” page, choose “Add access”. The panel gives the address
-`https://files.example.com/dav/`, a user name and a separate password. The panel password does not work here.
+an application on a phone. The address is on the “Account” page of the panel, for example
+`https://files.example.com/dav/`. Sign in with your e-mail and the password of your account.
 
-- **Read-only:** with such a password nothing can be changed or deleted.
-- Passwords that allow writing are safe for the files too: deleted ones go to the trash, and replaced ones stay in the version
-  history.
-- Each access can be removed separately. Changing the panel password does not turn them off, and blocking the account does.
+- **A separate password** is worth creating for another person's computer or a phone that is easy to lose: whoever finds it gets the files, but not
+  the account. It can allow only reading, and each one can be removed separately.
+- After the password of the account is changed, drives that used it ask for the new one. Separate passwords keep working.
+- Programs send the password with every request, so outside your own network use only an `https://` address.
+- Deleted files go to the trash, and replaced ones stay in the version history.
 - **Windows** connects only with an `https://` address. It also does not download files over 50 MB until
   `FileSizeLimitInBytes` in the registry is increased (`HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`). For
   everyday work the desktop program is faster and more convenient.

@@ -19,13 +19,13 @@ function script(src) {
   return scripts.get(src);
 }
 
-/** A strip with the zoom and a scrolled field; `scaled(z)` sets the zoom, `fit()` gives the one at which the document fits the width. */
+/** A strip with the zoom and a scrolled field; `scaled(z)` sets the zoom, `fit()` gives the first one: 100%, or less when the document is wider than the window. */
 function viewer(line, { scaled, fit, tools = [], kind = "" }) {
-  const box = el("div", { class: "doc " + kind, tabindex: "0" }), much = el("button", { type: "button", class: "tool", title: T("Fit to width"), onclick: () => set(null) });
+  const box = el("div", { class: "doc " + kind, tabindex: "0" }), much = el("button", { type: "button", class: "tool", title: T("Original size"), onclick: () => set(null) });
   let z = 1, auto = true;
   const set = to => {
     auto = to === null;
-    // We stay in the same place of the document: when zooming the middle counts, when fitting the top.
+    // We stay in the same place of the document: when zooming the middle counts, when going back to the first zoom the top.
     const part = auto ? 0 : box.clientHeight / 2, spot = (box.scrollTop + part) / (box.scrollHeight || 1);
     z = Math.min(5, Math.max(0.1, auto ? fit() : to));
     much.textContent = Math.round(z * 100) + "%";
@@ -80,7 +80,7 @@ async function pdfView(file, head, line) {
   const view = viewer(line, {
     kind: "pdf",
     tools: [el("span", { class: "soft small count" }, count, " / " + pdf.numPages), find],
-    fit: () => Math.min(1.6, (view.box.clientWidth - 24) / (Math.max(...pages.map(p => p.w)) * PX)),
+    fit: () => Math.min(1, (view.box.clientWidth - 24) / (Math.max(...pages.map(p => p.w)) * PX)),
     scaled: z => { zoom = z; pages.forEach(p => { size1(p); if (p.on) draw(p); }); },
   });
   const box = view.box;
@@ -243,7 +243,7 @@ async function officeView(file, name, line, plain) {
 
 /** A view with ready content `inner`, zoomed as a whole. */
 function pageView(line, inner, { kind, tools, natural, closed }) {
-  const view = viewer(line, { kind, tools, scaled: z => { inner.style.zoom = z; }, fit: () => { const w = natural?.(); return w ? Math.min(1.4, (view.box.clientWidth - 16) / w) : 1; } });
+  const view = viewer(line, { kind, tools, scaled: z => { inner.style.zoom = z; }, fit: () => { const w = natural?.(); return w ? Math.min(1, (view.box.clientWidth - 16) / w) : 1; } });
   view.box.append(inner);
   view.ready = () => { closeDoc = () => { view.unwatch(); closed?.(); }; view.watch(); view.fit(); view.box.focus({ preventScroll: true }); };
   return view;

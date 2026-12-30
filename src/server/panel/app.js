@@ -208,7 +208,8 @@ $("me").addEventListener("click", e => openMenu(e.currentTarget, [
   themes(),
   langPicker(),
   el("hr"),
-  item(me.window ? T("Sign in") : T("Sign out"), async () => { await api("logout", null, {}); me = null; await signIn(); })]));
+  item(me.window ? T("Sign in") : T("Sign out"), async () => { await api("logout", null, {}); me = null; await signIn(); }),
+  el("p", { class: "soft small" }, T("Server version: {}", me.version))]));
 
 // ---- signing in ----
 
@@ -620,7 +621,12 @@ async function accountPage() {
           })))),
       ))) : el("p", { class: "soft" }, T("No devices are signed in to this account yet.")),
       me.owner && el("p", { class: "soft small" }, T("Devices connected earlier with the server key still work, but they are not on this list."))),
-    el("section", {}, el("div", { class: "bar" }, el("h2", {}, T("Network drive (WebDAV)")), action(T("Add access"), "quiet", davDialog)),
+    el("section", {}, el("h2", {}, T("Network drive (WebDAV)")),
+      el("p", {}, T("Your files as a drive in Explorer, Finder or a phone app, without installing Broccolino. Files deleted this way go to the trash too.")),
+      copied(T("Address"), davUrl()),
+      el("p", {}, T("Sign in with your e-mail and the password of your account. After you change the password, the drive will ask for the new one.")),
+      ...davHelp(),
+      el("div", { class: "bar" }, el("p", {}, T("For another person's computer or only for reading you can create a separate password. It can be removed at any time.")), action(T("Separate password"), "quiet", davDialog)),
       a.dav.length > 0 && el("ul", { class: "card rows" }, a.dav.map(d => el("li", {},
         el("span", { class: "name" }, d.name, el("span", { class: "sub soft small" }, (d.read_only ? T("read only") : T("read and write")) + " · " + (d.seen ? T("last seen: {}", ago(d.seen)) : T("not used yet")))),
         action(T("Delete"), "quiet", () => openDialog(T("Delete the access “{}”?", d.name),
@@ -629,8 +635,7 @@ async function accountPage() {
             await api("remove_dav", null, { id: d.id });
             dialog.close();
             await render();
-          }))))))),
-      el("p", { class: "soft small end" }, T("Your files as a drive in Explorer, Finder or a phone app, without installing Broccolino. Files deleted this way go to the trash too."))),
+          })))))))),
     el("section", {}, el("h2", {}, T("Password change")), el("div", { class: "card narrow" }, form(T("Change password"), async () => {
       await api("password", null, { old: old.value, password: pass.value });
       toast(T("Password changed. Connected computers keep working."));
@@ -640,21 +645,27 @@ async function accountPage() {
 }
 
 /** A new network drive password. It is shown only once. */
+const davUrl = () => location.origin + "/dav/";
+const davHelp = () => [
+  el("p", { class: "soft small" }, T("Windows: Explorer → This PC → Map network drive → enter the address. Mac: Finder → Go → Connect to Server.")),
+  location.protocol !== "https:" && el("p", { class: "soft small" }, T("Windows connects only with an https:// address, so open the panel through your domain and use its address.")),
+];
+/** A value that can only be read, with a button that copies it. */
+function copied(label, value) {
+  const [line, box] = input(label, { value, readonly: true, onfocus: e => e.target.select() });
+  return el("div", { class: "copied" }, line, action(T("Copy"), "quiet", () => copy(value, T("Copied."), box)));
+}
+
 function davDialog() {
   const [nameRow, name] = input(T("What is this password for?"), { required: true, maxlength: 60, placeholder: T("e.g. laptop or phone"), autocomplete: "off" });
   const only = el("input", { type: "checkbox" });
   openDialog(T("New access to the network drive"), form(T("Create password"), async () => {
     const r = await api("add_dav", null, { name: name.value, read_only: only.checked });
     await render();
-    const field = (label, value) => {
-      const [line, box] = input(label, { value, readonly: true, onfocus: e => e.target.select() });
-      return el("div", { class: "copied" }, line, action(T("Copy"), "quiet", () => copy(value, T("Copied."), box)));
-    };
     openDialog(T("Network drive details"),
-      field(T("Address"), location.origin + "/dav/"), field(T("User"), r.email), field(T("Password"), r.password),
+      copied(T("Address"), davUrl()), copied(T("User"), r.email), copied(T("Password"), r.password),
       el("p", { class: "error" }, T("The password cannot be read later. Enter it now or save it in a password manager.")),
-      el("p", { class: "soft small" }, T("Windows: Explorer → This PC → Map network drive → enter the address. Mac: Finder → Go → Connect to Server.")),
-      location.protocol !== "https:" && el("p", { class: "soft small" }, T("Windows connects only with an https:// address, so open the panel through your domain and use its address.")),
+      ...davHelp(),
       el("div", { class: "foot" }, closeButton(T("Done"))));
   }, nameRow, el("label", { class: "choice" }, only, el("span", {}, T("Read only"), el("span", { class: "sub soft small" }, T("nobody can change or delete anything with this password"))))),
   el("div", { class: "foot" }, closeButton(T("Cancel"))));
@@ -767,6 +778,8 @@ async function adminPage() {
       el("p", {}, T("The name, logo and colours of your company, for everyone who uses this server.")),
       action(T("Change"), "quiet", brandDialog))),
     backupSection(a.backup),
+    el("section", {}, el("h2", {}, T("Server version: {}", me.version)),
+      el("p", {}, el("a", { href: "https://github.com/damiankozuszek/broccolino/releases/tag/v" + me.version, target: "_blank", rel: "noopener noreferrer" }, T("What is new")))),
   ];
 }
 
@@ -873,6 +886,7 @@ async function start() {
   if (!st.user) return signIn();
   me = st.user;
   me.window = st.window;
+  me.version = st.version;
   const own = st.window && !!sessionStorage.window;
   document.body.classList.toggle("window", own);
   document.body.classList.toggle("solo", !!solo);

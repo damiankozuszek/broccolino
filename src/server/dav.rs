@@ -1,5 +1,5 @@
-//! WebDAV: the account's own files as a network drive, without installing the program. It signs in with a separate
-//! access password, which may allow only reading. Every change is an ordinary commit, so deleted files go to the
+//! WebDAV: the account's own files as a network drive, without installing the program. It signs in with the
+//! password of the account or with a separate one, which may allow only reading. Every change is an ordinary commit, so deleted files go to the
 //! trash and previous versions stay in the history.
 use super::files::{image, Scope};
 use super::web::{attachment, common, decode, find, header, refuse, Blocks, Panel, Refuse};
@@ -23,6 +23,22 @@ pub(super) struct Lock {
     deep: bool,
     token: String,
     until: Instant,
+}
+
+/// Account passwords checked a moment ago. Programs send the password with every request, and computing its hash takes a
+/// fraction of a second, so we compute it once. Only marks made with a key drawn at the start are kept, in memory.
+#[derive(Default)]
+pub(super) struct Known(Mutex<Marks>, Condvar);
+
+#[derive(Default)]
+struct Marks {
+    /// The account: the hash from the database with which the password was checked, and the mark of that password.
+    good: HashMap<i64, ([u8; 32], blake3::Hash)>,
+    /// Wrong passwords. A program with an old password repeats it endlessly, and that is not guessing.
+    bad: HashMap<blake3::Hash, [u8; 32]>,
+    /// The addresses whose password is being checked now; other requests for the same one wait for the result.
+    now: HashSet<String>,
+    key: Option<[u8; 32]>,
 }
 
 struct Answer {
@@ -192,19 +208,67 @@ impl Panel {
     /// Who is asking and what they may do. The panel cookie is not enough here, so a foreign site can do nothing
     /// this way.
     fn dav_scope(&self, rq: &Request) -> Res<Scope> {
-        let ask = || Refuse(401, "enter the e-mail and an access password created in the panel, on the \"Account\" page".into());
+        let ask = || Refuse(401, "enter the e-mail and password of your account, or a separate password created in the panel, on the \"Account\" page".into());
         let given = find(rq, "Authorization").ok_or_else(ask)?;
         let pair = given.split_once(' ').filter(|x| x.0.eq_ignore_ascii_case("basic")).and_then(|x| base64::engine::general_purpose::STANDARD.decode(x.1.trim()).ok());
         let pair = pair.and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
         let (email, password) = pair.split_once(':').unwrap_or_default();
-        let Some((user, access)) = self.sh.accounts.dav_user(email, password)? else {
-            // The server draws the passwords at random, so guessing has no chance; the pause only cools down badly
-            // configured programs.
+        let (user, perms, via) = if let Some((user, access)) = self.sh.accounts.dav_user(email, password)? {
+            (user, if access.read_only { may::VIEW | may::DOWNLOAD } else { may::ALL }, format!("WebDAV · {}", access.name))
+        } else if let Some(user) = self.by_account_password(email, password)? {
+            (user, may::ALL, "WebDAV".into())
+        } else {
+            // Cools down badly configured programs.
             std::thread::sleep(Duration::from_millis(500));
             return Err(ask());
         };
-        let perms = if access.read_only { may::VIEW | may::DOWNLOAD } else { may::ALL };
-        Ok(Scope { space: self.sh.space(&user.space)?, owner: user.clone(), user: Some(user), link: None, perms, folder: None, roots: vec![], via: Some(format!("WebDAV · {}", access.name)) })
+        Ok(Scope { space: self.sh.space(&user.space)?, owner: user.clone(), user: Some(user), link: None, perms, folder: None, roots: vec![], via: Some(via) })
+    }
+
+    fn by_account_password(&self, email: &str, password: &str) -> Res<Option<User>> {
+        let email = email.trim().to_lowercase();
+        if email.is_empty() || password.is_empty() {
+            return Ok(None);
+        }
+        let Known(marks, done) = &self.known;
+        let mut g = marks.lock().unwrap();
+        let key = *g.key.get_or_insert_with(util::random);
+        let mark = blake3::keyed_hash(&key, format!("{email}\0{password}").as_bytes());
+        let hash = loop {
+            // Asked every time, so a changed password and a blocked account work at once.
+            let (_, _, hash, user) = self.sh.accounts.secrets(&email)?;
+            // The hash of an unknown address is different every time, and such addresses are to look like the known ones.
+            let hash = if user.is_some() { hash } else { [0; 32] };
+            if let Some(u) = user.filter(|u| g.good.get(&u.id) == Some(&(hash, mark))) {
+                return Ok(Some(u));
+            }
+            if g.bad.get(&mark) == Some(&hash) {
+                return Ok(None);
+            }
+            if g.now.insert(email.clone()) {
+                break hash;
+            }
+            g = done.wait(g).unwrap();
+        };
+        drop(g);
+        // Counted apart from the panel: a drive with an old password must not lock its owner out of the panel.
+        let r = self.sh.tries.guard(&format!("drive {email}"), || self.sh.accounts.check_password(&email, password));
+        let mut g = marks.lock().unwrap();
+        g.now.remove(&email);
+        match &r {
+            Ok(Some(u)) => {
+                g.good.insert(u.id, (hash, mark));
+            }
+            Ok(None) => {
+                if g.bad.len() >= 1000 {
+                    g.bad.clear();
+                }
+                g.bad.insert(mark, hash);
+            }
+            Err(_) => {}
+        }
+        done.notify_all();
+        r.or_else(|e| refuse(429, &format!("{e:#}")))
     }
 
     fn target(&self, s: &Scope, rel: &str) -> Result<Target> {

@@ -3,6 +3,12 @@
 How to update: [step 6 of the guide](https://github.com/damiankozuszek/broccolino/blob/main/docs/6-updates.md). The server goes first, then the
 backup server. The programs on computers offer their own update afterwards.
 
+## 0.5.4
+
+- Documents and sheets open at 100% instead of being enlarged to the width of the window. A page wider than the window is still made smaller to fit.
+- A network drive (WebDAV) can be connected with the e-mail and password of the account. Separate passwords stay for those who want them.
+- The web panel shows the version of the server, in the menu under your picture and in Administration.
+
 ## 0.5.3
 
 - **Your own look.** An administrator can change the name, logo, icon, colours and default theme in Administration → Appearance. They are used in the

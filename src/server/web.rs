@@ -26,6 +26,7 @@ pub struct Panel {
     /// File selections prepared for download.
     pub(super) picks: Mutex<HashMap<String, files::Pick>>,
     pub(super) locks: Mutex<Vec<dav::Lock>>,
+    pub(super) known: dav::Known,
     pub(super) searching: Mutex<()>,
     pub(super) transfers: transfers::Transfers,
 }
@@ -232,7 +233,7 @@ impl Read for Blocks {
 
 impl Panel {
     pub fn new(sh: Arc<Shared>) -> Panel {
-        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default(), locks: Mutex::default(), searching: Mutex::default(), transfers: Default::default() }
+        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default(), locks: Mutex::default(), known: Default::default(), searching: Mutex::default(), transfers: Default::default() }
     }
 
     pub fn run(self: Arc<Self>, http: tiny_http::Server) {
