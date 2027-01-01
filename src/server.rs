@@ -3,6 +3,7 @@ mod shares;
 mod dav;
 mod files;
 mod search;
+pub mod sheets;
 mod transfers;
 mod web;
 mod zip;

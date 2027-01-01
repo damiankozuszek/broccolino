@@ -927,6 +927,8 @@
   "this file is no longer there": "filen finns inte längre",
   "This file is not on this computer.": "Filen finns inte på den här datorn.",
   "This file is outside the folder connected with this computer.": "Filen ligger utanför mappen som är ansluten till datorn.",
+  "this page could not be drawn": "sidan kunde inte ritas",
+  "too many documents are open at once": "för många dokument är öppna samtidigt",
   "this file is too large to be opened here": "filen är för stor för att öppnas här",
   "this folder cannot be deleted here": "mappen kan inte tas bort här",
   "this folder cannot be replaced": "mappen kan inte ersättas",

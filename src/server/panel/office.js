@@ -1,6 +1,6 @@
 "use strict";
-// Viewing documents: PDF (pdf.js), Word (docx-preview), and spreadsheets and presentations read straight from their
-// XML. Everything happens in the browser, read only; the document does not go to any other server.
+// Viewing documents, read only: PDF (drawn by our server, or by pdf.js when the server cannot open it), Word (docx-preview), and
+// spreadsheets and presentations read straight from their XML. The document does not go to any other server.
 
 const DOC_MAX = 64 << 20;
 const wordName = n => /\.(docx|docm|dotx|dotm)$/i.test(n);
@@ -20,19 +20,29 @@ function script(src) {
 }
 
 /** A strip with the zoom and a scrolled field; `scaled(z)` sets the zoom, `fit()` gives the first one: 100%, or less when the document is wider than the window.
- * `wheel()` says whether the mouse wheel zooms also without Ctrl. */
-function viewer(line, { scaled, fit, tools = [], kind = "", wheel = () => false }) {
+ * `wheel()` says whether the mouse wheel zooms also without Ctrl. `table()` is the place where pages lie freely, if there is one, and `range()` the smallest and the largest zoom. */
+function viewer(line, { scaled, fit, tools = [], kind = "", wheel = () => false, table = () => null, range = () => [0.1, 5] }) {
   const box = el("div", { class: "doc " + kind, tabindex: "0" }), much = el("button", { type: "button", class: "tool", title: T("Original size"), onclick: () => set(null) });
   let z = 1, auto = true;
+  const limit = z => { const [least, most] = range(); return Math.min(most, Math.max(least, z)); };
   const set = (to, at) => {
     auto = to === null;
+    const free = table();
+    if (free) {
+      // The point under the pointer stays in place, also when it is beside the pages; for the buttons it is the middle.
+      const r = box.getBoundingClientRect(), back = free.hold(at?.clientX ?? r.left + box.clientWidth / 2, at?.clientY ?? (auto ? r.top : r.top + box.clientHeight / 2));
+      z = limit(auto ? fit() : to);
+      much.textContent = (z < 0.1 ? (z * 100).toFixed(1) : Math.round(z * 100)) + "%";
+      scaled(z);
+      return back(auto);
+    }
     // The place under the pointer stays there. Pages are measured one by one, because the gaps between them do not grow.
     const middle = box.getBoundingClientRect().left + box.clientWidth / 2;
     const held = at && ([0, 10, -10].map(d => document.elementFromPoint(middle, at.clientY + d)?.closest(".sheet")).find(Boolean) || box.firstElementChild), was = held?.getBoundingClientRect();
     // We stay in the same place of the document: when zooming the middle counts, when going back to the first zoom the top.
     const part = auto ? 0 : box.clientHeight / 2, spot = (box.scrollTop + part) / (box.scrollHeight || 1);
-    z = Math.min(5, Math.max(0.1, auto ? fit() : to));
-    much.textContent = Math.round(z * 100) + "%";
+    z = limit(auto ? fit() : to);
+    much.textContent = (z < 0.1 ? (z * 100).toFixed(1) : Math.round(z * 100)) + "%";
     scaled(z);
     if (!was?.width || !was.height) return void (box.scrollTop = spot * box.scrollHeight - part);
     const is = held.getBoundingClientRect();
@@ -42,7 +52,12 @@ function viewer(line, { scaled, fit, tools = [], kind = "", wheel = () => false 
   const by = (label, title, k) => el("button", { type: "button", class: "tool", title, "aria-label": title, onclick: () => set(z * k) }, label);
   box.addEventListener("wheel", e => { if (e.ctrlKey || wheel()) { e.preventDefault(); set(z * Math.exp(-Math.max(-200, Math.min(200, e.deltaY)) / 500), e); } }, { passive: false });
   let width = 0;
-  const watch = new ResizeObserver(() => { if (auto && box.clientWidth && Math.abs(box.clientWidth - width) > 1) { width = box.clientWidth; set(null); } });
+  const watch = new ResizeObserver(() => {
+    const by = box.clientWidth - width;
+    if (!box.clientWidth) return;
+    if (!auto) table()?.resized(width ? by : 0);
+    if (Math.abs(by) > 1) { width = box.clientWidth; if (auto) set(null); }
+  });
   const view = [line(), el("div", { class: "editor paper" }, el("div", { class: "strip" }, by("−", T("Zoom out"), 1 / 1.2), much, by("+", T("Zoom in"), 1.2), ...tools), box)];
   view.box = box;
   view.watch = () => watch.observe(box);
@@ -69,14 +84,14 @@ function choice(key, list, changed) {
 }
 
 /** The left mouse button moves the document like a hand moves paper. With Shift it selects text as usual.
- * `on()` says whether it works now. */
-function hand(box, on) {
+ * `on()` says whether it works now; `spot()` and `place(x, y)` tell and change where the document is. */
+function hand(box, on, spot, place) {
   let from = null, moved = false;
   box.addEventListener("pointerdown", e => {
     const r = box.getBoundingClientRect();
     moved = false;
     if (!on() || e.pointerType !== "mouse" || e.button || e.shiftKey || e.clientX - r.left > box.clientWidth || e.clientY - r.top > box.clientHeight) return;
-    from = { x: e.clientX, y: e.clientY, left: box.scrollLeft, top: box.scrollTop };
+    from = { x: e.clientX, y: e.clientY, at: spot() };
   });
   box.addEventListener("mousedown", e => {
     if (on() && !from && e.shiftKey && !e.button) {
@@ -95,7 +110,7 @@ function hand(box, on) {
     // A small movement is still a click, for example on a link.
     if (!moved && Math.hypot(x, y) < 5) return;
     if (!moved) { moved = true; box.setPointerCapture(e.pointerId); box.classList.add("held"); }
-    box.scrollTo(from.left - x, from.top - y);
+    place(from.at.x + x, from.at.y + y);
   });
   const drop = () => { from = null; box.classList.remove("held"); };
   box.addEventListener("pointerup", drop);
@@ -110,10 +125,32 @@ function outside(url) {
 
 // ---- PDF ----
 
+const PX = 96 / 72;
+
+/** The pages drawn by the server: only the part that is on the screen comes, so the size of the file does not matter. */
+async function serverSheets(path) {
+  const { pages } = await api("sheets", { path, link: scope.token });
+  return {
+    pages: pages.map(([w, h]) => ({ w, h })),
+    async picture(n, part) {
+      const r = await fetch("/api/sheet?" + query({ path, page: n, ...part, link: scope.token })).catch(() => { throw new ApiError(0, T("The server is not responding. Check your connection and try again.")); });
+      if (r.status === 401) signedOut();
+      if (!r.ok) throw new ApiError(r.status, (await r.json().catch(() => ({}))).error || T("Server error {}", r.status));
+      const c = el("canvas", { width: part.w, height: part.h });
+      c.getContext("bitmaprenderer").transferFromImageBitmap(await createImageBitmap(await r.blob()));
+      return c;
+    },
+    words: n => api("sheet_text", { path, page: n, link: scope.token }),
+    find: (q, from, back) => api("sheet_text", { path, page: from, q, back: back ? 1 : undefined, link: scope.token }),
+    close() { },
+  };
+}
+
 let pdfLib = null;
 const loadPdf = () => pdfLib ??= import("/pdf/pdf.mjs").then(m => { m.GlobalWorkerOptions.workerSrc = "/pdf/pdf.worker.mjs"; return m; }, () => { pdfLib = null; throw new Error(T("The PDF viewer could not be loaded.")); });
 
-async function pdfView(file, head, line) {
+/** The same done by the browser, for documents that the server does not open, for example those with a password. */
+async function browserSheets(file, head) {
   const lib = await loadPdf();
   // We download only the pieces that are needed, so a large file opens right away.
   const range = new lib.PDFDataRangeTransport(file.size, head);
@@ -130,40 +167,136 @@ async function pdfView(file, head, line) {
   };
   let pdf;
   try { pdf = await task.promise; } catch (e) { task.destroy(); throw new Error(e.name === "InvalidPDFException" ? T("This PDF file is damaged.") : T("This PDF could not be opened. {}", e.message)); }
-  const first = (await pdf.getPage(1)).getViewport({ scale: 1 }), PX = 96 / 72;
+  const first = (await pdf.getPage(1)).getViewport({ scale: 1 }), texts = [], page = n => pdf.getPage(n + 1);
+  return {
+    pages: Array.from({ length: pdf.numPages }, () => ({ w: first.width, h: first.height })),
+    /** The other pages are measured only when they are seen. */
+    async measure(n) { const v = (await page(n)).getViewport({ scale: 1 }); return { w: v.width, h: v.height }; },
+    async picture(n, { scale, x, y, w, h }) {
+      const p = await page(n), canvas = el("canvas", { width: w, height: h });
+      await p.render({ canvas, viewport: p.getViewport({ scale, offsetX: -x, offsetY: -y }) }).promise;
+      return canvas;
+    },
+    async words(n) {
+      const p = await page(n), v = p.getViewport({ scale: 1 }), m = lib.Util.transform;
+      const text = (await p.getTextContent()).items.filter(t => t.str?.trim()).map(t => { const a = m(v.transform, t.transform); return { t: t.str, x: a[4], y: a[5], a: Math.atan2(a[1], a[0]), w: t.width, h: Math.hypot(a[2], a[3]) }; });
+      const links = (await p.getAnnotations()).filter(a => a.subtype === "Link" && (a.url || a.dest)).map(a => {
+        const [[x1, y1], [x2, y2]] = [v.convertToViewportPoint(a.rect[0], a.rect[1]), v.convertToViewportPoint(a.rect[2], a.rect[3])];
+        return { at: [Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1)], to: a.url ? { url: a.url } : { dest: a.dest } };
+      });
+      return { text, links };
+    },
+    async place(dest) {
+      const d = typeof dest === "string" ? await pdf.getDestination(dest) : dest;
+      return !d ? null : typeof d[0] === "number" ? d[0] : pdf.getPageIndex(d[0]);
+    },
+    async find(q, from, back) {
+      const plain = s => s.toLowerCase().replace(/\s+/g, " "), all = pdf.numPages;
+      for (let i = 0; i < all; i++) {
+        const n = (from + (back ? all - i : i)) % all;
+        texts[n] ??= plain((await (await page(n)).getTextContent()).items.map(t => t.str + (t.hasEOL ? " " : "")).join(""));
+        if (texts[n].includes(plain(q))) return n;
+      }
+      return null;
+    },
+    close: () => task.destroy(),
+  };
+}
+
+/** Points of one picture: a page up to this size is drawn whole, and a larger one only where it is seen. */
+const WHOLE_PAGE = 6e6, PIECE = 12e6, FAR = 1.5e6;
+/** Browsers measure places up to about 17 million points, and the longest side of a page may take this much of it. */
+const LONGEST = 3e6;
+/** The text layer is laid out four times larger than the page, because browsers do not like tiny letters. */
+const FINE = 4;
+
+async function pdfView(file, head, line) {
+  let source;
+  try { source = await serverSheets(file.path); } catch (e) { if (e.code !== 422) throw e; source = await browserSheets(file, head); }
   let zoom = 1, now = 1, query = "", later = 0;
   // Three separate choices, remembered in this browser: the layout of pages, the left mouse button and the wheel.
   const layout = choice("pages", [["strip", "pages", T("All pages in a strip")], ["single", "page", T("One page at a time")]], () => arrange());
   const button = choice("drag", [["pan", "hand", T("The left mouse button moves the document")], ["select", "cursor", T("The left mouse button selects text")]], () => box.classList.toggle("pan", button.value === "pan"));
   const roll = choice("wheel", [["scroll", "scroll", T("The mouse wheel scrolls")], ["zoom", "zoom", T("The mouse wheel zooms")]]);
+  const pages = source.pages.map(({ w, h }, i) => { const ink = el("div", { class: "ink" }); return { n: i + 1, w, h, ink, el: el("div", { class: "sheet", "data-n": i + 1 }, ink) }; });
   const count = el("input", { class: "page-no", inputmode: "numeric", "aria-label": T("Page number"), value: 1, onchange: () => go(Number(count.value) || now) });
-  const find = el("input", { type: "search", placeholder: T("search in the document"), "aria-label": T("Search in the document"), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); search(e.shiftKey ? -1 : 1).catch(failed); } } });
-  const pages = Array.from({ length: pdf.numPages }, (_, i) => ({ n: i + 1, w: first.width, h: first.height, el: el("div", { class: "sheet", "data-n": i + 1 }) }));
-  const size1 = p => { p.el.style.width = p.w * PX * zoom + "px"; p.el.style.height = p.h * PX * zoom + "px"; };
+  const find = el("input", { type: "search", placeholder: T("search in the document"), "aria-label": T("Search in the document"), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); search(e.shiftKey).catch(failed); } } });
+  const size1 = p => {
+    p.el.style.width = p.w * PX * zoom + "px"; p.el.style.height = p.h * PX * zoom + "px";
+    for (const x of [p.far, p.piece]) if (x) lay(x);
+    if (p.layer) p.layer.style.transform = `scale(${zoom * PX / FINE})`;
+  };
   const view = viewer(line, {
     kind: "pdf",
     wheel: () => roll.value === "zoom",
-    tools: [layout.box, button.box, roll.box, el("span", { class: "soft small count" }, count, " / " + pdf.numPages), find],
+    table: () => free && { hold, resized: by => { const s = spot(); place(s.x + by / 2, s.y); sharpen(); } },
+    tools: [layout.box, button.box, roll.box, el("span", { class: "soft small count" }, count, " / " + pages.length), find],
     fit: () => Math.min(1, (view.box.clientWidth - 24) / (Math.max(...pages.map(p => p.w)) * PX)),
+    range: () => [0.01, LONGEST / (Math.max(...pages.map(p => Math.max(p.w, p.h))) * PX)],
     // The pages grow at once, and are drawn sharp when the wheel stops.
-    scaled: z => { zoom = z; pages.forEach(size1); clearTimeout(later); later = setTimeout(() => pages.forEach(p => { if (p.on) show(p); }), 120); },
+    scaled: z => { zoom = z; few(); pages.forEach(size1); clearTimeout(later); later = setTimeout(sharpen, 120); },
   });
   const box = view.box;
-  box.append(...pages.map(p => p.el));
-  const show = p => draw(p).catch(e => { if (closeDoc) failed(e); });
-  const hide = p => { p.on = false; p.job?.cancel(); p.el.replaceChildren(); };
+  const board = el("div", { class: "board" }, ...pages.map(p => p.el));
+  box.append(board);
+  // With a mouse the pages lie on a table without edges: they can be moved and zoomed anywhere, also out of sight. Around them
+  // there is always one empty window, and more when it is needed. Fingers keep the scrolling of the system.
+  const free = matchMedia("(hover: hover)").matches;
+  let pad = { l: 0, r: 0, t: 0, b: 0 };
+  const spot = () => ({ x: pad.l - box.scrollLeft, y: pad.t - box.scrollTop, w: board.offsetWidth - pad.l - pad.r, h: board.offsetHeight - pad.t - pad.b });
+  /** Puts the upper left corner of the pages at this point of the window. */
+  function place(x, y) {
+    if (free) {
+      const { w, h } = spot(), W = box.clientWidth, H = box.clientHeight, far = n => Math.ceil(Math.min(LONGEST, n));
+      const now = { l: far(Math.max(W, x)), r: far(Math.max(W, W - x - w)), t: far(Math.max(H, y)), b: far(Math.max(H, H - y - h)) };
+      if (Object.keys(now).some(k => now[k] !== pad[k])) { pad = now; board.style.padding = [pad.t, pad.r, pad.b, pad.l].map(n => n + "px").join(" "); }
+    }
+    box.scrollTo(pad.l - x, pad.t - y);
+  }
+  /** Remembers what is at this point of the screen; the function returned puts it there again after a change of size. */
+  function hold(X, Y) {
+    let p = null, least = Infinity, was;
+    for (const q of pages) {
+      const r = q.el.getBoundingClientRect(), d = Math.max(r.top - Y, Y - r.bottom);
+      if (r.height && d < least) { least = d; p = q; was = r; }
+    }
+    if (p) held = p.n;
+    return middle => {
+      const s = spot(), is = p?.el.getBoundingClientRect(), W = box.clientWidth, H = box.clientHeight;
+      const x = p ? s.x + X - is.left - (X - was.left) / was.width * is.width : 0, y = p ? s.y + Y - is.top - (Y - was.top) / was.height * is.height : 0;
+      // Going back to the original size also brings back pages that got lost.
+      if (middle) place((W - s.w) / 2, Math.min(0, Math.max(H - s.h, y))); else place(x, y);
+    };
+  }
+  /** At an enormous zoom a strip of all pages would be longer than a browser can measure, so only the neighbours stay in it. */
+  let held = 1, kept = 0;
+  function few() {
+    const long = layout.value !== "single" && pages.reduce((n, p) => n + p.h, 0) * PX * zoom > LONGEST, mid = long ? Math.min(pages.length, Math.max(1, held)) : 0;
+    if (mid === kept) return;
+    kept = mid;
+    pages.forEach(p => p.el.classList.toggle("away", !!mid && Math.abs(p.n - mid) > 1));
+  }
+  const show = p => { p.on = true; sharpen(); };
+  const hide = p => { p.on = false; p.far = p.piece = p.layer = null; p.ink.replaceChildren(); };
   function go(n, end) {
     const p = pages[Math.min(pages.length, Math.max(1, n)) - 1];
-    if (layout.value !== "single") return void (box.scrollTop = p.el.offsetTop - 8);
+    held = p.n;
+    few();
+    const old = spot(), put = y => {
+      const s = spot(), W = box.clientWidth, x = old.x + (old.w - s.w) / 2;
+      place(x < W - 20 && x + s.w > 20 ? x : (W - s.w) / 2, y(s));
+    };
+    if (layout.value !== "single") return put(s => s.y + 8 - p.el.getBoundingClientRect().top + box.getBoundingClientRect().top);
     now = p.n;
     if (document.activeElement !== count) count.value = now;
     for (const q of pages) {
       q.el.classList.toggle("now", q === p);
       // The neighbours are drawn in advance, so turning a page does not blink.
       const on = Math.abs(q.n - now) < 2;
-      if (on && !q.on) { q.on = true; show(q); } else if (!on && q.on) hide(q);
+      if (on && !q.on) show(q); else if (!on && q.on) hide(q);
     }
-    box.scrollTop = end ? box.scrollHeight : 0;
+    put(s => end ? Math.min(0, box.clientHeight - s.h) : 0);
+    sharpen();
   }
   /** Puts the pages in order for the chosen way of viewing, at the page seen now. */
   function arrange() {
@@ -175,13 +308,13 @@ async function pdfView(file, head, line) {
     if (layout.value !== "single") { now = n; count.value = n; pages.forEach(p => near.observe(p.el)); }
   }
   /** With one page at a time: turns the page when there is nothing more to scroll in this direction. */
-  const edge = by => by > 0 ? box.scrollTop + box.clientHeight >= box.scrollHeight - 2 : box.scrollTop <= 1;
+  const edge = by => { const s = spot(); return by > 0 ? s.y + s.h <= box.clientHeight + 2 : s.y >= -1; };
   const turn = by => now + by >= 1 && now + by <= pages.length && (go(now + by, by < 0), true);
   let pushed = 0, turned = 0;
   box.addEventListener("wheel", e => {
     if (layout.value !== "single" || roll.value === "zoom" || e.ctrlKey || e.shiftKey || !e.deltaY) return;
     const by = Math.sign(e.deltaY);
-    if (!edge(by)) { pushed = 0; return; }
+    if (!edge(by) || !pages[now - 1 + by]) { pushed = 0; return; }
     e.preventDefault();
     pushed = Math.sign(pushed) === by ? pushed + e.deltaY : e.deltaY;
     if (Math.abs(pushed) < 40 || e.timeStamp - turned < 150) return;
@@ -192,7 +325,7 @@ async function pdfView(file, head, line) {
     if (layout.value !== "single" || e.target !== box || e.ctrlKey || e.altKey || e.metaKey) return;
     const by = { ArrowDown: 1, PageDown: 1, " ": e.shiftKey ? -1 : 1, ArrowUp: -1, PageUp: -1, ArrowRight: 2, ArrowLeft: -2 }[e.key];
     // The arrows to the sides move a page wider than the window first.
-    if (!by || (Math.abs(by) === 2 ? box.scrollWidth > box.clientWidth + 1 : !edge(by))) return;
+    if (!by || (Math.abs(by) === 2 ? spot().w > box.clientWidth + 1 : !edge(by) || !pages[now - 1 + by])) return;
     e.preventDefault();
     if (Math.abs(by) === 2) go(now + by / 2); else turn(by);
   });
@@ -204,73 +337,155 @@ async function pdfView(file, head, line) {
     finger = null;
   }, { passive: true });
   box.classList.toggle("pan", button.value === "pan");
-  hand(box, () => button.value === "pan");
+  hand(box, () => button.value === "pan", spot, place);
 
-  async function draw(p) {
-    const mine = p.turn = (p.turn || 0) + 1, stale = () => p.turn !== mine || !p.on;
-    p.job?.cancel();
-    const page = await pdf.getPage(p.n);
-    if (stale()) return;
-    const base1 = page.getViewport({ scale: 1 });
-    if (base1.width !== p.w || base1.height !== p.h) { p.w = base1.width; p.h = base1.height; size1(p); }
-    const viewport = page.getViewport({ scale: zoom * PX });
-    // A very large zoom is drawn less densely, because browsers limit the size of an image.
-    const dense = Math.min(window.devicePixelRatio || 1, Math.sqrt(16e6 / (viewport.width * viewport.height)));
-    const canvas = el("canvas", { width: Math.floor(viewport.width * dense), height: Math.floor(viewport.height * dense) });
-    p.job = page.render({ canvas, viewport, transform: dense === 1 ? undefined : [dense, 0, 0, dense, 0, 0] });
-    try { await p.job.promise; } catch (e) { if (e.name === "RenderingCancelledException") return; throw e; }
-    if (stale()) return;
-    const text = el("div", { class: "textLayer" });
-    text.style.setProperty("--total-scale-factor", zoom * PX);
-    p.el.replaceChildren(canvas, text);
-    await new lib.TextLayer({ textContentSource: page.streamTextContent(), container: text, viewport }).render();
-    if (stale()) return;
-    mark(p);
-    for (const a of await page.getAnnotations()) {
-      if (a.subtype !== "Link" || !a.url && !a.dest) continue;
-      const [[x1, y1], [x2, y2]] = [viewport.convertToViewportPoint(a.rect[0], a.rect[1]), viewport.convertToViewportPoint(a.rect[2], a.rect[3])], url = a.url && outside(a.url);
-      if (a.url && !url) continue;
-      const l = url ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", title: url }) : el("button", { type: "button", "aria-label": T("Go to a place in the document"), onclick: () => jump(a.dest).catch(failed) });
-      l.classList.add("spot");
-      Object.assign(l.style, { left: Math.min(x1, x2) + "px", top: Math.min(y1, y2) + "px", width: Math.abs(x2 - x1) + "px", height: Math.abs(y2 - y1) + "px" });
-      if (!stale()) p.el.append(l);
+  // ---- drawing ----
+
+  // Every page on the screen has one picture in exactly its points, aligned to them, so nothing is smoothed by the browser.
+  // When the page is large, the picture covers what is seen and some margin, and under it lies a small picture of the whole
+  // page, seen for a moment when the page is moved quickly.
+
+  /** Lays a picture on its place of the page, whatever the zoom is now. */
+  function lay(x) {
+    const k = zoom * PX / x.scale;
+    Object.assign(x.canvas.style, { left: x.x * k + "px", top: x.y * k + "px", width: x.w * k + "px", height: x.h * k + "px" });
+  }
+  /** Points of the screen in one point of the page layout: fingers can enlarge the whole window too. */
+  const dense = () => (window.devicePixelRatio || 1) * (visualViewport?.scale || 1);
+  /** What of the page is seen, in points of its picture, enlarged by this part of the window on every side. */
+  function seen(p, more) {
+    const b = box.getBoundingClientRect(), v = visualViewport, r = p.el.getBoundingClientRect(), d = dense();
+    const [l, t, R, B] = v && v.scale > 1.01 ? [Math.max(b.left, v.offsetLeft), Math.max(b.top, v.offsetTop), Math.min(b.right, v.offsetLeft + v.width), Math.min(b.bottom, v.offsetTop + v.height)] : [b.left, b.top, b.right, b.bottom];
+    const mx = (R - l) * more, my = (B - t) * more, x = Math.max(r.left, l - mx), y = Math.max(r.top, t - my), x2 = Math.min(r.right, R + mx), y2 = Math.min(r.bottom, B + my);
+    return x2 > x && y2 > y ? { r, d, x: (x - r.left) * d, y: (y - r.top) * d, x2: (x2 - r.left) * d, y2: (y2 - r.top) * d } : null;
+  }
+  /** The picture the page needs now, or nothing when it has it. */
+  function wanted(p) {
+    const r = p.el.getBoundingClientRect(), d = dense(), scale = zoom * PX * d, W = p.w * scale, H = p.h * scale, has = p.piece;
+    if (!r.width) return null;
+    const same = has && Math.abs(has.scale / scale - 1) < 1e-6;
+    let a = { x: 0, y: 0, x2: W, y2: H };
+    if (W * H > WHOLE_PAGE || Math.max(W, H) > 16000) {
+      if (!p.far) return { far: true, scale: Math.min(Math.sqrt(FAR / (p.w * p.h)), 8000 / Math.max(p.w, p.h)) };
+      const s = seen(p, 0.1);
+      if (!s || same && has.x <= s.x + 1 && has.y <= s.y + 1 && has.x + has.w >= s.x2 - 1 && has.y + has.h >= s.y2 - 1) return null;
+      a = seen(p, 0.4);
+      if ((a.x2 - a.x) * (a.y2 - a.y) > PIECE) a = seen(p, 0.1);
+    } else if (same) return null;
+    // The corner of the picture falls exactly on a point of the screen.
+    const align = (v, edge) => Math.floor(v + edge * d + 1e-3) - edge * d, x = align(a.x, r.left), y = align(a.y, r.top);
+    return { scale, x, y, w: Math.min(16000, Math.ceil(a.x2 - x)), h: Math.min(16000, Math.ceil(a.y2 - y)) };
+  }
+  let drawing = 0, open = true;
+  /** Draws what is missing, beginning with the page looked at; a few at once, and each page one picture after another. */
+  function sharpen() {
+    if (!open) return;
+    // On pages the size of a stamp nobody selects text.
+    for (const p of pages) if (p.on && !p.layer && !p.writing && p.w * PX * zoom > 150) { p.writing = true; write(p).finally(() => { p.writing = false; }); }
+    for (const p of pages.filter(p => p.on && !p.busy).sort((a, b) => Math.abs(a.n - now) - Math.abs(b.n - now))) {
+      if (drawing >= 4) return;
+      const part = wanted(p);
+      if (!part) continue;
+      drawing++; p.busy = true;
+      paint(p, part).catch(async e => {
+        if (!open) return;
+        // A page that the server cannot draw: from now on the browser does it.
+        if (e.code === 422 && !source.measure) { const s = source; try { const b = await browserSheets(file, head); if (source === s) source = b; } catch { failed(e); open = false; } return; }
+        p.on = false; // no asking in circles; it is tried again when the page comes back to the window
+        failed(e);
+      }).finally(() => { drawing--; p.busy = false; sharpen(); });
     }
   }
-  async function jump(dest) {
-    const d = typeof dest === "string" ? await pdf.getDestination(dest) : dest;
-    if (d) go((typeof d[0] === "number" ? d[0] : await pdf.getPageIndex(d[0])) + 1);
+  async function paint(p, part) {
+    if (source.measure && !p.known) {
+      const is = await source.measure(p.n - 1);
+      p.known = true;
+      if (Math.abs(is.w - p.w) > 0.01 || Math.abs(is.h - p.h) > 0.01) {
+        const w = spot().w;
+        Object.assign(p, is); size1(p);
+        if (free) box.scrollLeft += (spot().w - w) / 2; // a wider page widens the strip on both sides
+        return;
+      }
+    }
+    const far = part.far, x = far ? { scale: part.scale, x: 0, y: 0, w: Math.ceil(p.w * part.scale), h: Math.ceil(p.h * part.scale) } : part;
+    x.canvas = await source.picture(p.n - 1, { scale: x.scale, x: x.x, y: x.y, w: x.w, h: x.h });
+    if (!p.on || !open) return;
+    const whole = !far && x.w >= p.w * x.scale - 2 && x.h >= p.h * x.scale - 2;
+    if (far || whole) p.far = x;
+    p.piece = far ? p.piece : x;
+    lay(x);
+    p.ink.replaceChildren(...new Set([p.far, p.piece].filter(Boolean).map(x => x.canvas)), ...p.layer ? [p.layer] : []);
+  }
+
+  // ---- text and links ----
+
+  /** Puts invisible text and links over the page, so that it can be selected, searched and clicked. */
+  async function write(p) {
+    try { p.words ??= await source.words(p.n - 1); } catch (e) { p.words = { text: [], links: [] }; if (e.code !== 422) console.warn(e); }
+    if (!p.on || p.layer || !open) return;
+    const pen = el("canvas").getContext("2d"), px = n => n * FINE + "px";
+    pen.font = "100px sans-serif";
+    p.layer = el("div", { class: "words" }, ...p.words.text.flatMap(r => {
+      const s = el("span", {}, r.t), wide = pen.measureText(r.t).width * r.h / 100;
+      Object.assign(s.style, { left: px(r.x), top: px(r.y - r.h * 0.8), fontSize: px(r.h), transform: `rotate(${r.a}rad) scaleX(${wide > 0 && r.w > 0 ? r.w / wide : 1})` });
+      return [s, el("br")];
+    }), ...p.words.links.map(({ at, to }) => {
+      const url = to.url && outside(to.url);
+      if (to.url && !url) return null;
+      const l = url ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", title: url }) : el("button", { type: "button", "aria-label": T("Go to a place in the document"), onclick: () => jump(to).catch(failed) });
+      l.classList.add("spot");
+      Object.assign(l.style, { left: px(at[0]), top: px(at[1]), width: px(at[2]), height: px(at[3]) });
+      return l;
+    }).filter(Boolean));
+    mark(p);
+    size1(p);
+    p.ink.append(p.layer);
+  }
+  async function jump(to) {
+    const n = to.dest === undefined ? to.page : await source.place?.(to.dest);
+    if (n != null) go(n + 1);
   }
   const plain = s => s.toLowerCase().replace(/\s+/g, " ");
   function mark(p) {
-    p.el.querySelectorAll(".textLayer span").forEach(s => s.classList.toggle("hit", !!query && plain(s.textContent).includes(query)));
+    p.layer?.querySelectorAll("span").forEach(s => s.classList.toggle("hit", !!query && plain(s.textContent).includes(query)));
   }
-  async function search(by) {
+  async function search(back) {
     const q = plain(find.value.trim()), again = q === query;
     query = q;
     pages.forEach(mark);
     if (!q) return;
-    for (let i = again ? 1 : 0; i <= pages.length; i++) {
-      const p = pages[(now - 1 + by * i + pages.length * 2) % pages.length];
-      p.text ??= plain((await (await pdf.getPage(p.n)).getTextContent()).items.map(t => t.str + (t.hasEOL ? " " : "")).join(""));
-      if (p.text.includes(q)) return go(p.n);
-    }
-    toast(T("The document does not contain this."));
+    const n = await source.find(q, (now - 1 + (again ? back ? -1 : 1 : 0) + pages.length) % pages.length, back);
+    if (n === null) toast(T("The document does not contain this.")); else go(n + 1);
   }
   const near = new IntersectionObserver(list => {
     for (const x of list) {
       const p = pages[x.target.dataset.n - 1];
-      if (x.isIntersecting) { p.on = true; show(p); } else hide(p);
+      if (x.isIntersecting) { if (!p.on) show(p); } else if (p.on) hide(p);
     }
   }, { root: box, rootMargin: "900px 0px" });
+  let soon = 0;
+  const moved = () => { soon ||= requestAnimationFrame(() => { soon = 0; sharpen(); }); };
   box.addEventListener("scroll", () => {
+    moved();
     if (layout.value === "single") return;
-    const at = box.scrollTop + box.clientHeight / 3;
-    let i = pages.findIndex(p => p.el.offsetTop + p.el.offsetHeight > at);
-    if (i < 0) i = pages.length - 1;
-    if (i + 1 !== now) { now = i + 1; if (document.activeElement !== count) count.value = now; }
+    const at = box.getBoundingClientRect().top + box.clientHeight / 3;
+    let p = null;
+    for (const q of pages) { const r = q.el.getBoundingClientRect(); if (r.height) { p = q; if (r.bottom > at) break; } }
+    if (!p || p.n === now) return;
+    now = p.n;
+    if (document.activeElement !== count) count.value = now;
+    if (kept && kept !== now) {
+      // The next pages take their places while this one stays where it is.
+      const was = p.el.getBoundingClientRect().top;
+      held = now; few();
+      const s = spot();
+      place(s.x, s.y + was - p.el.getBoundingClientRect().top);
+    }
   }, { passive: true });
   view.ready = () => {
-    closeDoc = () => { near.disconnect(); clearTimeout(later); view.unwatch(); task.destroy(); };
+    visualViewport?.addEventListener("resize", moved);
+    visualViewport?.addEventListener("scroll", moved);
+    closeDoc = () => { open = false; near.disconnect(); clearTimeout(later); visualViewport?.removeEventListener("resize", moved); visualViewport?.removeEventListener("scroll", moved); view.unwatch(); source.close(); };
     view.watch();
     view.fit();
     arrange();

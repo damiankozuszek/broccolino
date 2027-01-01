@@ -764,7 +764,7 @@ impl Panel {
 
     /// Actions on files shared by the own tree and links. `None`: this is not one of them.
     pub(super) fn file_api(&self, rq: &Request, post: bool, path: &str, token: &str, at: &str, args: &HashMap<String, String>, body: &Value) -> Res<Option<Value>> {
-        let known = matches!((post, path), (false, "/api/list" | "/api/search" | "/api/tracks") | (true, "/api/pick" | "/api/upload" | "/api/upload_done" | "/api/upload_cancel" | "/api/track_stop" | "/api/mkdir" | "/api/paste" | "/api/rename" | "/api/delete" | "/api/share" | "/api/link"));
+        let known = matches!((post, path), (false, "/api/list" | "/api/search" | "/api/tracks" | "/api/sheets" | "/api/sheet_text") | (true, "/api/pick" | "/api/upload" | "/api/upload_done" | "/api/upload_cancel" | "/api/track_stop" | "/api/mkdir" | "/api/paste" | "/api/rename" | "/api/delete" | "/api/share" | "/api/link"));
         if !known {
             return Ok(None);
         }
@@ -774,6 +774,11 @@ impl Panel {
             "/api/list" => self.list(&s, at)?,
             "/api/search" if s.link.is_some() => return refuse(400, "searching is not possible here"),
             "/api/search" => self.search(&s, args.get("q").map_or("", String::as_str), args.contains_key("inside"))?,
+            "/api/sheets" => self.sheets(&s, at)?,
+            "/api/sheet_text" => {
+                let page = args.get("page").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
+                self.sheet_text(&s, at, page, args.get("q").map(|q| (q.clone(), args.contains_key("back"))))?
+            }
             "/api/pick" => self.pick(&s, paths(body))?,
             "/api/upload" => self.upload_start(&s, at, body)?,
             "/api/upload_done" => self.upload_done(&s, body["id"].as_str().unwrap_or(""))?,

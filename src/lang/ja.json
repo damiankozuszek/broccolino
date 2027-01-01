@@ -927,6 +927,8 @@
   "this file is no longer there": "このファイルはもうありません",
   "This file is not on this computer.": "このファイルはこのコンピューターにありません。",
   "This file is outside the folder connected with this computer.": "このファイルは、このコンピューターに接続したフォルダーの外にあります。",
+  "this page could not be drawn": "このページを描画できませんでした",
+  "too many documents are open at once": "同時に開いているドキュメントが多すぎます",
   "this file is too large to be opened here": "このファイルは大きすぎてここで開けません",
   "this folder cannot be deleted here": "このフォルダーはここでは削除できません",
   "this folder cannot be replaced": "このフォルダーは置き換えられません",

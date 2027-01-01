@@ -927,6 +927,8 @@
   "this file is no longer there": "ce fichier n’existe plus",
   "This file is not on this computer.": "Ce fichier n’est pas sur cet ordinateur.",
   "This file is outside the folder connected with this computer.": "Ce fichier est en dehors du dossier connecté à cet ordinateur.",
+  "this page could not be drawn": "cette page n’a pas pu être dessinée",
+  "too many documents are open at once": "trop de documents sont ouverts en même temps",
   "this file is too large to be opened here": "ce fichier est trop volumineux pour être ouvert ici",
   "this folder cannot be deleted here": "ce dossier ne peut pas être supprimé ici",
   "this folder cannot be replaced": "ce dossier ne peut pas être remplacé",

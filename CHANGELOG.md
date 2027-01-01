@@ -3,6 +3,16 @@
 How to update: [step 6 of the guide](https://github.com/damiankozuszek/broccolino/blob/main/docs/6-updates.md). The server goes first, then the
 backup server. The programs on computers offer their own update afterwards.
 
+## 0.5.6
+
+- **PDF files are drawn by the server**, with an engine written in Rust. The browser gets only the part of the page that is on the screen, in exactly
+  the points of the screen. Drawings of hundreds of megabytes open in a moment, pages appear many times faster, and the picture is sharp at every zoom.
+  The drawing runs in a separate process with limits of time and memory, so a damaged file cannot stop the server. Documents with a password and those
+  that the server cannot read are still opened by the browser.
+- The zoom of a PDF goes from 1% to tens of thousands of percent.
+- PDF pages lie on a table without edges: they can be moved anywhere, and the wheel zooms at the pointer also beside the pages. A click on the percentage
+  brings them back.
+
 ## 0.5.5
 
 - In a PDF file you choose the layout (all pages in a strip or one at a time), what the left mouse button does (moves the page or selects text) and what

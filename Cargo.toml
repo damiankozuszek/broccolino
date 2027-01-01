@@ -1,6 +1,6 @@
 [package]
 name = "broccolino"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/damiankozuszek/broccolino"
@@ -25,7 +25,7 @@ required-features = ["desktop"]
 [features]
 default = ["desktop"]
 # The windows and the tray icon. Without them (`--no-default-features`) only `broc` and `broc-server` are built.
-desktop = ["dep:egui", "dep:egui-winit", "dep:memmap2", "dep:png", "dep:pollster", "dep:rfd", "dep:skrifa", "dep:softbuffer", "dep:tray-icon"]
+desktop = ["dep:egui", "dep:egui-winit", "dep:memmap2", "dep:pollster", "dep:rfd", "dep:skrifa", "dep:softbuffer", "dep:tray-icon"]
 
 [dependencies]
 anstream = "1"
@@ -38,10 +38,11 @@ egui = { version = "0.38", default-features = false, features = ["default_fonts"
 egui-winit = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "wayland", "x11"], optional = true }
 fastcdc = "3"
 getrandom = "0.2"
+hayro = "0.10"
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "rustls", "ring", "webpki-roots"] }
 memmap2 = { version = "0.9", optional = true }
 notify = "6"
-png = { version = "0.18", optional = true }
+png = "0.18"
 pollster = { version = "1", optional = true }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rayon = "1"

@@ -1,9 +1,13 @@
-use broccolino::server::{mirror::Copy, Keep, Server};
+use broccolino::server::{mirror::Copy, sheets, Keep, Server};
 use clap::Parser;
 use anyhow::{Context, Result};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Watches the memory of the process that draws documents.
+#[global_allocator]
+static MEMORY: sheets::Fence = sheets::Fence;
 
 /// Broccolino server
 #[derive(Parser)]
@@ -36,6 +40,9 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).is_some_and(|a| a == sheets::ARG) {
+        sheets::work();
+    }
     let a = Args::parse();
     let Some(data) = a.data.filter(|_| !a.check) else {
         let port = a.listen.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).context("no port number")?;

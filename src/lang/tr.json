@@ -927,6 +927,8 @@
   "this file is no longer there": "bu dosya artık yok",
   "This file is not on this computer.": "Bu dosya bu bilgisayarda değil.",
   "This file is outside the folder connected with this computer.": "Bu dosya, bu bilgisayara bağlı klasörün dışında.",
+  "this page could not be drawn": "bu sayfa çizilemedi",
+  "too many documents are open at once": "aynı anda çok fazla belge açık",
   "this file is too large to be opened here": "bu dosya burada açılamayacak kadar büyük",
   "this folder cannot be deleted here": "bu klasör burada silinemez",
   "this folder cannot be replaced": "bu klasör değiştirilemez",

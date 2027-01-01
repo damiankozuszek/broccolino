@@ -24,7 +24,7 @@ The line `image` in `compose.yaml` decides which versions you get:
 |---|---|
 | `:0.5` | all fixes of version 0.5; the number has to be changed by hand for 0.6 |
 | `:latest` | always the newest version; the file never has to be changed |
-| `:0.5.5` | exactly this version |
+| `:0.5.6` | exactly this version |
 
 ### The computers
 

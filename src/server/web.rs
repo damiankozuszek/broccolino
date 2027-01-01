@@ -28,6 +28,7 @@ pub struct Panel {
     pub(super) locks: Mutex<Vec<dav::Lock>>,
     pub(super) known: dav::Known,
     pub(super) searching: Mutex<()>,
+    pub(super) sheets: sheets::Sheets,
     pub(super) transfers: transfers::Transfers,
 }
 
@@ -233,7 +234,7 @@ impl Read for Blocks {
 
 impl Panel {
     pub fn new(sh: Arc<Shared>) -> Panel {
-        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default(), locks: Mutex::default(), known: Default::default(), searching: Mutex::default(), transfers: Default::default() }
+        Panel { sh, sessions: Mutex::default(), mailed: Mutex::default(), busy: AtomicUsize::new(0), picks: Mutex::default(), locks: Mutex::default(), known: Default::default(), searching: Mutex::default(), sheets: Default::default(), transfers: Default::default() }
     }
 
     pub fn run(self: Arc<Self>, http: tiny_http::Server) {
@@ -357,6 +358,13 @@ impl Panel {
             ("/api/view", Method::Get) => Some(self.scope(&rq, token).and_then(|s| {
                 let n = |k: &str| args.get(k).map(|v| v.parse()).transpose();
                 self.view(&s, args.get("path").map_or("", String::as_str), n("from")?.zip(n("len")?))
+            })),
+            ("/api/sheet", Method::Get) => Some(self.scope(&rq, token).and_then(|s| {
+                fn n<T: std::str::FromStr>(args: &HashMap<String, String>, k: &str) -> files::Res<T> {
+                    args.get(k).and_then(|v| v.parse().ok()).map_or_else(|| refuse(400, "this page could not be drawn"), Ok)
+                }
+                let part = sheets::Part { scale: n(&args, "scale")?, x: n(&args, "x")?, y: n(&args, "y")?, w: n(&args, "w")?, h: n(&args, "h")? };
+                self.sheet(&s, args.get("path").map_or("", String::as_str), n(&args, "page")?, part)
             })),
             _ => None,
         };

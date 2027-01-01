@@ -927,6 +927,8 @@
   "this file is no longer there": "tento soubor už neexistuje",
   "This file is not on this computer.": "Tento soubor není v tomto počítači.",
   "This file is outside the folder connected with this computer.": "Tento soubor je mimo složku připojenou k tomuto počítači.",
+  "this page could not be drawn": "tuto stránku se nepodařilo vykreslit",
+  "too many documents are open at once": "je otevřeno příliš mnoho dokumentů najednou",
   "this file is too large to be opened here": "tento soubor je na otevření příliš velký",
   "this folder cannot be deleted here": "tuto složku tu nelze smazat",
   "this folder cannot be replaced": "tuto složku nelze nahradit",

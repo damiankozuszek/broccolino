@@ -927,6 +927,8 @@
   "this file is no longer there": "此文件已不存在",
   "This file is not on this computer.": "此文件不在此电脑上。",
   "This file is outside the folder connected with this computer.": "此文件位于与此电脑连接的文件夹之外。",
+  "this page could not be drawn": "无法绘制此页面",
+  "too many documents are open at once": "同时打开的文档太多",
   "this file is too large to be opened here": "此文件太大，无法在这里打开",
   "this folder cannot be deleted here": "无法在这里删除此文件夹",
   "this folder cannot be replaced": "无法替换此文件夹",

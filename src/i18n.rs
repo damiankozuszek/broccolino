@@ -361,7 +361,7 @@ mod tests {
                     missing.push(text);
                 }
             }
-            let calls = ["bail!(", "anyhow!(", ".context(", "refuse(400, ", "refuse(401, ", "refuse(403, ", "refuse(404, ", "refuse(409, ", "refuse(410, ", "refuse(413, ", "refuse(429, ", "refuse(500, ", "refuse(503, ", "refuse(507, ", "tr(", "fill(", "count("];
+            let calls = ["bail!(", "anyhow!(", ".context(", "refuse(400, ", "refuse(401, ", "refuse(403, ", "refuse(404, ", "refuse(409, ", "refuse(410, ", "refuse(413, ", "refuse(422, ", "refuse(429, ", "refuse(500, ", "refuse(503, ", "refuse(507, ", "tr(", "fill(", "count("];
             for text in rs.iter().flat_map(|s| texts(s, &calls)) {
                 if text.chars().any(char::is_alphabetic) && t.exact(&text).is_none() {
                     missing.push(text);
