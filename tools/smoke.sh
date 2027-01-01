@@ -28,6 +28,11 @@ backup logs | grep "up to date"
 docker compose exec -T broccolino sh -c 'echo later > /tmp/b/later'
 sync b
 sleep 3
+# A downloaded program works in this container too, and is used after a restart.
+backup exec -T broccolino sh -c 'mkdir -p /data/program && cp /usr/local/bin/broc-server /data/program/broc-server-99.0.0'
+backup up -d --force-recreate --wait --wait-timeout 60
+sleep 3
+backup exec -T broccolino sh -c 'readlink /proc/[0-9]*/exe | grep -qx /data/program/broc-server-99.0.0'
 backup down
 backup run -d --rm --name broccolino-taken broccolino --listen 0.0.0.0:7420
 sleep 3

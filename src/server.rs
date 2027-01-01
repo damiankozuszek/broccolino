@@ -1,4 +1,5 @@
 pub mod mirror;
+pub mod renew;
 mod shares;
 mod dav;
 mod files;
@@ -635,7 +636,7 @@ impl Shared {
                     }
                     return self.serve_copy(c, format, id, at);
                 }
-                Req::Hello { .. } | Req::Fetch { .. } | Req::Copied(_) => bail!("unexpected answer"),
+                Req::Hello { .. } | Req::Fetch { .. } | Req::Copied(_) | Req::Program { .. } => bail!("unexpected answer"),
             }
             c.flush()?;
         }

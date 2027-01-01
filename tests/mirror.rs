@@ -4,13 +4,16 @@ use broccolino::server::{mirror::Copy, Keep, Server};
 use broccolino::util::to_hex;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod common;
 use common::Http;
 
 const PASS: &str = "test password";
+const PROGRAM: &str = env!("CARGO_BIN_EXE_broc-server");
 
 struct Running {
     addr: String,
@@ -34,14 +37,18 @@ fn start(data: &Path) -> Running {
 }
 
 /// The program of the backup server as a separate process, because it has to be stoppable at any moment.
-struct Backup(std::process::Child);
+struct Backup(std::process::Child, PathBuf);
 
 impl Backup {
     fn start(data: &Path, s: &Running) -> Backup {
+        Backup::start_with(data, s, |c| c)
+    }
+    fn start_with(data: &Path, s: &Running, more: impl Fn(&mut Command) -> &mut Command) -> Backup {
         fs::create_dir_all(data).unwrap();
         fs::write(data.join("key.txt"), to_hex(&s.key)).unwrap();
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_broc-server"));
-        Backup(c.arg("--data").arg(data).args(["--listen", "127.0.0.1:0", "--copy-of", &s.addr]).spawn().unwrap())
+        let mut c = Command::new(PROGRAM);
+        c.arg("--data").arg(data).args(["--listen", "127.0.0.1:0", "--copy-of", &s.addr]);
+        Backup(more(&mut c).spawn().unwrap(), data.join("lock"))
     }
 }
 
@@ -49,6 +56,12 @@ impl Drop for Backup {
     fn drop(&mut self) {
         self.0.kill().unwrap();
         self.0.wait().unwrap();
+        // The process that keeps the copy notices that the one watching over it is gone.
+        let end = Instant::now() + Duration::from_secs(20);
+        while fs::File::open(&self.1).is_ok_and(|f| f.try_lock().is_err()) {
+            assert!(Instant::now() < end, "the copy is still working");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -325,4 +338,90 @@ fn copy_survives_interruptions() {
     s2.client(&rb, s2.key.into(), false).sync().unwrap();
     let files = |r: &Path| fs::read_dir(r).unwrap().flatten().filter(|e| e.path().is_file()).map(|e| (e.file_name(), fs::read(e.path()).unwrap())).collect::<std::collections::BTreeMap<_, _>>();
     assert!(files(&ra) == files(&rb));
+}
+
+/// A page with one release, whose only file is this one.
+fn releases(name: String, file: Vec<u8>, digest: String) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let head = broccolino::net::read_head(&mut s).unwrap();
+            let found = head.starts_with(&format!("GET /tags/v{} ", broccolino::VERSION));
+            let list = json!({ "tag_name": format!("v{}", broccolino::VERSION), "assets": [{ "name": name, "size": file.len(), "digest": format!("sha256:{digest}"), "browser_download_url": format!("http://{at}/file") }] });
+            let b = if head.starts_with("GET /file ") { file.clone() } else if found { list.to_string().into_bytes() } else { b"{}".to_vec() };
+            let _ = write!(s, "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", b.len()).and_then(|_| s.write_all(&b));
+        }
+    });
+    format!("http://{at}/latest")
+}
+
+/// An older backup server takes the version of the main one; when that is impossible, it says why and goes on copying.
+#[test]
+fn copy_takes_the_version_of_the_server() {
+    let d = tempfile::tempdir().unwrap();
+    let s = start(&d.path().join("srv"));
+    let mut a = s.client(&d.path().join("a"), s.key.into(), false);
+    let name = format!("broc-server-{}-{}-{}.zst", broccolino::VERSION, std::env::consts::OS, std::env::consts::ARCH);
+    let sum = |b: &[u8]| to_hex(ring::digest::digest(&ring::digest::SHA256, b).as_ref());
+    let good = zstd::encode_all(&fs::read(PROGRAM).unwrap()[..], 1).unwrap();
+    let junk = zstd::encode_all(&b"this is not a program"[..], 1).unwrap();
+    let wait = |what: &str, ok: &dyn Fn(&Value) -> bool| {
+        let end = Instant::now() + Duration::from_secs(40);
+        while !ok(&s.state()) {
+            assert!(Instant::now() < end, "{what}: {}", s.state());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let old = |copy: &Path, place: String, more: &'static [&'static str]| {
+        Backup::start_with(copy, &s, |c| c.args(more).env("BROCCOLINO_VERSION", "0.5.0").env("BROCCOLINO_UPDATES", &place))
+    };
+    let copy = d.path().join("copy");
+    let program = copy.join("program").join(format!("broc-server-{}{}", broccolino::VERSION, std::env::consts::EXE_SUFFIX));
+    let mut round = 0;
+    let mut change = || {
+        round += 1;
+        fs::write(d.path().join("a/file"), noise(50_000, round)).unwrap();
+        a.sync().unwrap();
+        s.copied();
+        same_databases(&d.path().join("srv"), &copy);
+    };
+    // What cannot be used is never started.
+    for (trouble, name, file, digest) in [
+        ("there is no program of this version", "other".to_string(), &good, sum(&good)),
+        ("the downloaded file is damaged", name.clone(), &good, sum(&junk)),
+        ("this version does not start", name.clone(), &junk, sum(&junk)),
+    ] {
+        let _b = old(&copy, releases(name, file.clone(), digest), &[]);
+        wait(trouble, &|v| v["trouble"].as_str().is_some_and(|t| t.starts_with(trouble)) && v["version"] == "0.5.0");
+        assert!(!program.exists());
+        change();
+    }
+    let place = releases(name, good.clone(), sum(&good));
+    {
+        let _b = old(&copy, place.clone(), &["--no-updates"]);
+        wait("without updates", &|v| v["version"] == "0.5.0" && v["current"] == true);
+        change();
+        assert!(!program.exists() && s.state()["trouble"] == "");
+    }
+    {
+        let _b = old(&copy, place.clone(), &[]);
+        wait("the new version", &|v| v["version"] == broccolino::VERSION && v["current"] == true && v["trouble"] == "");
+        assert!(program.exists());
+        change();
+    }
+    // After a restart it is used at once, and a damaged one is left aside.
+    {
+        let _b = old(&copy, "http://127.0.0.1:1/latest".into(), &[]);
+        wait("the same version again", &|v| v["version"] == broccolino::VERSION && v["current"] == true);
+    }
+    fs::write(&program, "this is not a program").unwrap();
+    {
+        let _b = old(&copy, place, &[]);
+        wait("the previous version", &|v| v["version"] == "0.5.0" && v["trouble"].as_str().is_some_and(|t| t.starts_with("this version does not start")));
+        change();
+    }
+    // In the place of the main server it is an ordinary one.
+    start(&copy);
+    assert!(!copy.join("program").exists());
 }

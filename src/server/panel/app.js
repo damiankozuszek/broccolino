@@ -791,7 +791,9 @@ function backupSection(first) {
       : b.current ? T("The copy is up to date.")
       : b.online ? T("Copying. Left: {}.", size(b.left))
       : b.last ? T("There is no connection. The last complete copy is from {}.", date(b.last))
-      : T("There is no connection, and the copy has never been complete.")),
+      : T("There is no connection, and the copy has never been complete."),
+      b && b.current && el("span", { class: "soft small" }, el("br"), !b.version ? T("The backup server has an older version. Update it by hand once, and later it will update itself.")
+        : [T("Version of the backup server: {}", b.version), b.trouble && el("br"), b.trouble && T("It could not be updated to version {}: {}", me.version, b.trouble)])),
     b && !b.online && action(T("Forget"), "quiet", async () => { await api("admin/forget_backup", null, {}); draw(null); }),
   ].filter(Boolean));
   draw(first);

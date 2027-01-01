@@ -1,16 +1,16 @@
 # 6. Keep it up to date
 
-The order is: the main server, the backup server, then the computers. You do not have to watch over it: the program on a computer takes
-only the version that its server already has. A newer server works with older programs.
+You update **only the main server**. The backup server and the programs on computers then take the same version: the backup server by itself,
+the programs after one click. They do not wait for each other, and a newer server works with older programs.
 
 ### How you find out
 
 When there is a new version of the server, the program on an **administrator's** computer tells about it. Click its icon, choose “New version of the server” and then “What is new”:
 the page says what is new. The version that the server has now is at the bottom of the menu under your picture in the web panel. The list of all changes is [here](../CHANGELOG.md).
 
-### The servers
+### The main server
 
-In the directory with `compose.yaml`, first on the main server and then on the backup server:
+In the directory with `compose.yaml`:
 
 ```bash
 docker compose pull && docker compose up -d
@@ -24,7 +24,18 @@ The line `image` in `compose.yaml` decides which versions you get:
 |---|---|
 | `:0.5` | all fixes of version 0.5; the number has to be changed by hand for 0.6 |
 | `:latest` | always the newest version; the file never has to be changed |
-| `:0.5.6` | exactly this version |
+| `:0.5.7` | exactly this version |
+
+### The backup server
+
+From version 0.5.7 on it updates itself. When it sees a newer version on the main server, it downloads the same one from GitHub, checks it and starts
+again, usually within a minute. If that version does not start, the previous one goes on copying. Its version, and the reason when an
+update did not succeed, are in **Administration** on the main server.
+
+- **An older backup server** has to be updated by hand once, in its own directory: `docker compose pull && docker compose up -d`.
+- It needs access to github.com and a computer with an x86-64 processor. Otherwise update it by hand, after the main server.
+- Only Broccolino is replaced, in `data/program`, not the rest of the image. Run the command above every few months to get the corrections of the system too.
+- To update it only by hand, add `"--no-updates"` at the end of the line `command` in its `compose.yaml`.
 
 ### The computers
 

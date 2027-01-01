@@ -38,7 +38,7 @@ is not sent.
 ## Code
 
 `chunk` chunks · `store` packs · `meta` revisions and conflict rules · `net` encryption and frames · `accounts` accounts and mail ·
-`server` · `server/mirror` backup server · `server/web` panel · `server/dav` WebDAV · `server/search` search · `look`, `palette` own name, pictures and colours · `face` the broccoli and colours of the terminal ·
+`server` · `server/mirror` backup server · `server/renew` its updates · `server/web` panel · `server/dav` WebDAV · `server/search` search · `look`, `palette` own name, pictures and colours · `face` the broccoli and colours of the terminal ·
 `i18n` languages · `client/scan` finding changes · `client/push` · `client/pull` · `client/transfer` parallel transfers ·
 `client/watch` · `client/rejoin` after a server failure · `client/update` new versions · `client/cloud` files on demand · `client/autostart`, `client/explorer`, `client/filemenu` ties with the system ·
 `gui` windows and the icon

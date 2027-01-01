@@ -54,7 +54,7 @@ fn bare(v: &str) -> &str {
     v.trim_start_matches('v')
 }
 
-fn numbers(v: &str) -> Option<[u32; 3]> {
+pub(crate) fn numbers(v: &str) -> Option<[u32; 3]> {
     let v: Vec<u32> = bare(v).split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
     v.try_into().ok()
 }
@@ -122,20 +122,46 @@ fn parse(json: &[u8]) -> Result<Release> {
     } else {
         format!("broccolino-client_{version}_{}.deb", if cfg!(target_arch = "x86_64") { "amd64" } else { "arm64" })
     };
-    let file = v["assets"].as_array().into_iter().flatten().find(|a| a["name"] == name.as_str()).and_then(|a| {
-        let sum = a["digest"].as_str()?.strip_prefix("sha256:")?;
-        Some((name, a["browser_download_url"].as_str()?.into(), a["size"].as_u64()?, sum.to_ascii_lowercase()))
-    });
+    let file = attached(&v, name);
     Ok(Release { version, file })
 }
 
-fn release(version: Option<&str>) -> Result<Release> {
+fn attached(v: &serde_json::Value, name: String) -> Option<(String, String, u64, String)> {
+    let a = v["assets"].as_array()?.iter().find(|a| a["name"] == name.as_str())?;
+    let sum = a["digest"].as_str()?.strip_prefix("sha256:")?;
+    Some((name, a["browser_download_url"].as_str()?.into(), a["size"].as_u64()?, sum.to_ascii_lowercase()))
+}
+
+/// Downloads a program of the server, for a backup server.
+pub(crate) fn server_program(version: &str, name: &str, to: &Path) -> Result<()> {
+    let mut b = Vec::new();
+    get(&address(Some(version)), 4 << 20, &mut b, |_| true)?;
+    let file = attached(&serde_json::from_slice(&b)?, name.into());
+    save(&file.context("there is no program of this version for this kind of computer; update the backup server by hand")?, to, |_| true)
+}
+
+/// The downloaded file has to be exactly the one from the list.
+fn save((_, url, size, sum): &(String, String, u64, String), to: &Path, step: impl FnMut(u64) -> bool) -> Result<()> {
+    let mut out = Summed(File::create(to)?, ring::digest::Context::new(&ring::digest::SHA256));
+    get(url, *size, &mut out, step)?;
+    out.0.sync_all()?;
+    if out.0.metadata()?.len() != *size || util::to_hex(out.1.finish().as_ref()) != *sum {
+        bail!("the downloaded file is damaged");
+    }
+    Ok(())
+}
+
+fn address(version: Option<&str>) -> String {
     let mut url = other_place().unwrap_or(LATEST.into());
     if let Some(v) = version {
         url = format!("{}tags/v{}", url.strip_suffix("latest").unwrap_or(&url), bare(v));
     }
+    url
+}
+
+fn release(version: Option<&str>) -> Result<Release> {
     let mut b = Vec::new();
-    get(&url, 4 << 20, &mut b, |_| true)?;
+    get(&address(version), 4 << 20, &mut b, |_| true)?;
     parse(&b)
 }
 
@@ -163,20 +189,11 @@ impl Release {
     }
 
     /// Downloads the installer into a new temporary folder.
-    pub fn download(&self, mut step: impl FnMut(u64) -> bool) -> Result<PathBuf> {
-        let (name, url, size, sum) = self.file.as_ref().context("unexpected answer")?;
+    pub fn download(&self, step: impl FnMut(u64) -> bool) -> Result<PathBuf> {
+        let file = self.file.as_ref().context("unexpected answer")?;
         let dir = std::env::temp_dir().join(format!("{PREFIX}{}", util::to_hex(&util::random::<8>())));
         new_folder(&dir)?;
-        let r = (|| {
-            let mut out = Summed(File::create_new(dir.join(name))?, ring::digest::Context::new(&ring::digest::SHA256));
-            get(url, *size, &mut out, &mut step)?;
-            out.0.sync_all()?;
-            if out.0.metadata()?.len() != *size || util::to_hex(out.1.finish().as_ref()) != *sum {
-                bail!("the downloaded file is damaged");
-            }
-            Ok(())
-        })();
-        if let Err(e) = r {
+        if let Err(e) = save(file, &dir.join(&file.0), step) {
             clean(&dir);
             return Err(e);
         }

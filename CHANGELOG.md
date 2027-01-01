@@ -1,7 +1,16 @@
 # What is new
 
-How to update: [step 6 of the guide](https://github.com/damiankozuszek/broccolino/blob/main/docs/6-updates.md). The server goes first, then the
-backup server. The programs on computers offer their own update afterwards.
+How to update: [step 6 of the guide](https://github.com/damiankozuszek/broccolino/blob/main/docs/6-updates.md). You update the main server;
+the backup server follows by itself, and the programs on computers offer their own update.
+
+## 0.5.7
+
+- **The backup server updates itself.** It takes the version of the main server, downloads it from GitHub, checks it and starts again. If the new version
+  does not start, the previous one goes on copying. Only the main server has to be updated by hand now. `--no-updates` turns this off.
+- Administration shows the version of the backup server and why an update did not succeed.
+- A copy made by a newer version that an older program could not read does not start as the main server, and says what to do.
+
+Update the backup server by hand for the last time, after the main one: `docker compose pull && docker compose up -d`.
 
 ## 0.5.6
 

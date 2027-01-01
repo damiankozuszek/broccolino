@@ -44,6 +44,8 @@ When you see `the copy of … is up to date`, it is ready. Ctrl+C ends watching,
 The page **Administration** on the main server shows the state of the copy. If [mail](3-setup.md#mail) is set up, the owner gets a message
 when there has been no complete copy for over a day.
 
+Later you update only the main server; the copy [takes its version by itself](6-updates.md#the-backup-server).
+
 > [!NOTE]
 > A live copy repeats deletions too. Files deleted or overwritten by mistake are in the trash and in previous versions for 30 days, on both servers.
 
@@ -55,6 +57,7 @@ when there has been no complete copy for over a day.
    ```bash
    docker compose down
    curl -fsSL -o compose.yaml https://raw.githubusercontent.com/damiankozuszek/broccolino/main/compose.yaml
+   docker compose pull
    docker compose up -d
    ```
 
@@ -80,7 +83,7 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-Turn it on with `systemctl enable --now broccolino-backup`. To make it the main server, remove `--copy-of …`, listen on `0.0.0.0:7420` and restart the
+Turn it on with `systemctl enable --now broccolino-backup`. It [updates itself](6-updates.md#the-backup-server) like the one in Docker. To make it the main server, put the newest `broc-server` in place, remove `--copy-of …`, listen on `0.0.0.0:7420` and restart the
 service.
 
 ---

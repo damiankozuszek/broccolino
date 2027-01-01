@@ -187,6 +187,8 @@ jobs:
           cp installer/broccolino.desktop out/broccolino-Linux
           cp installer/icons/256.png out/broccolino-Linux/broccolino.png
           tar -czf broccolino-linux-x86_64.tar.gz -C out/broccolino-Linux .
+          # Backup servers download this one by themselves; the name is in src/server/renew.rs.
+          zstd -q -19 out/broccolino-Linux/broc-server -o "broc-server-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-linux-x86_64.zst"
           tar -czf broccolino-macos-universal.tar.gz -C out/broccolino-macOS .
           (cd out/broccolino-Windows && ls broc.exe broc-server.exe broc-tray.exe && zip -q ../../broccolino-windows-x86_64.zip *)
           ls out/installer-Windows/*.exe out/installer-Linux/*.deb out/installer-macOS/*.dmg
@@ -217,4 +219,4 @@ jobs:
             echo "**How to update:** [the server](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/6-updates.md) first; the programs on computers offer it afterwards."; } > notes.md
           gh release create "$GITHUB_REF_NAME" --title "Broccolino $GITHUB_REF_NAME" --notes-file notes.md \
             out/installer-Windows/*.exe out/installer-Linux/*.deb out/installer-macOS/*.dmg \
-            broccolino-linux-x86_64.tar.gz broccolino-macos-universal.tar.gz broccolino-windows-x86_64.zip compose.yaml compose.backup.yaml
+            broccolino-linux-x86_64.tar.gz broccolino-macos-universal.tar.gz broccolino-windows-x86_64.zip broc-server-*.zst compose.yaml compose.backup.yaml

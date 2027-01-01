@@ -1,4 +1,4 @@
-use broccolino::server::{mirror::Copy, sheets, Keep, Server};
+use broccolino::server::{mirror::Copy, renew, sheets, Keep, Server};
 use clap::Parser;
 use anyhow::{Context, Result};
 use std::net::{TcpListener, TcpStream};
@@ -31,6 +31,9 @@ struct Args {
     /// directory. Started later without this option, the copy takes the place of the main server
     #[arg(long, value_name = "ADDRESS")]
     copy_of: Option<String>,
+    /// Do not take the version of the main server by itself (only with --copy-of)
+    #[arg(long)]
+    no_updates: bool,
     /// Reclaim space right after start (normally once a day)
     #[arg(long)]
     clean_now: bool,
@@ -52,6 +55,9 @@ fn main() -> Result<()> {
     let days = |d: u32| Duration::from_secs(d as u64 * 86400);
     let keep = Keep { deleted: days(a.keep_deleted), versions: days(a.keep_versions), ..Default::default() };
     if let Some(server) = &a.copy_of {
+        if !a.no_updates {
+            renew::watch(&data)?;
+        }
         let c = Copy::open(&data, server, keep)?;
         println!("Broccolino {} keeps a copy of {server}", broccolino::VERSION);
         // Only for --check: nobody can work with a copy.

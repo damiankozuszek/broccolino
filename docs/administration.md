@@ -51,6 +51,7 @@ They are in `compose.yaml`. After a change run `docker compose up -d`.
 | `meta.db`, `spaces` | names, versions and the trash |
 | `accounts.db` | accounts, devices and shares |
 | `look.db` | the name, logo, colours and pictures of people |
+| `program` | only on a backup server: the program it has downloaded |
 | `key.txt` | the [server key](1-server.md#save-the-server-key) |
 
 Do not copy this directory while the server is running, because the copy may be damaged. A [backup server](5-backup.md) makes a safe one.
@@ -61,6 +62,8 @@ First the server, then the devices. A newer server supports clients from the pro
 gets a clear message. Before changing the layout of the database the server saves a copy of it, `meta.db.layoutN`. An older version of
 the program does not start on a newer database, so after such an update it is not enough to go back to the previous image. Restoring
 the copy of the database also takes back all later changes of files, so this is a last resort.
+
+**From 0.5.6 to 0.5.7:** update the backup server by hand for the last time. From then on it takes the version of the main server by itself.
 
 **From 0.5.2:** update the main server before the backup server. A newer backup server does not connect with an older main one. The name, colours and pictures
 get to the copy only when both are up to date.

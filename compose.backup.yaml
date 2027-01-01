@@ -1,5 +1,6 @@
 # The backup server: a second computer with an always current copy of the main one. It needs no desktop, and nothing
 # connects to it. How to start it and how to use the copy: docs/5-backup.md
+# It takes the version of the main server by itself; "--no-updates" at the end of `command` turns that off.
 services:
   broccolino:
     image: ghcr.io/damiankozuszek/broccolino:0.5

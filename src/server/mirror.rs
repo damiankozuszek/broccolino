@@ -5,6 +5,7 @@
 //! Databases travel as single rows. The server notes which rows changed in temporary tables; after its restart it sends
 //! the databases whole, which is little compared with the files.
 use super::*;
+use crate::client::update;
 use crate::{look, net};
 use crate::proto::MirrorPart as Part;
 use serde::{Deserialize, Serialize};
@@ -53,13 +54,15 @@ pub(super) struct Copying {
     accounts: (u64, u64),
     /// The same for the look.
     look: (u64, u64),
+    /// The version of the copy and its trouble with the update. Empty before 0.5.7.
+    program: (String, String),
 }
 
 impl Copying {
     pub fn load(data: &Path) -> Copying {
         let file = data.join(SEEN);
         let seen = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        Copying { file, seen, online: None, connections: 0, boot: u64::from_le_bytes(util::random()), seq: 0, acked: 0, left: 0, current: false, accounts: (0, 0), look: (0, 0) }
+        Copying { file, seen, online: None, connections: 0, boot: u64::from_le_bytes(util::random()), seq: 0, acked: 0, left: 0, current: false, accounts: (0, 0), look: (0, 0), program: Default::default() }
     }
 
     fn save(&self) {
@@ -128,6 +131,7 @@ impl Shared {
             g.connections += 1;
             g.online = Some(g.connections);
             (g.acked, g.current, g.left) = (at.filter(|a| a.0 == g.boot).map_or(0, |a| a.1), false, 0);
+            g.program = Default::default();
             g.connections
         };
         let r = self.mirror_loop(c, mine, format);
@@ -209,6 +213,7 @@ impl Shared {
                         c.flush()?;
                     }
                     Req::Copied(n) if n == seq => break,
+                    Req::Program { version, trouble } => self.copying.lock().unwrap().program = (version, trouble),
                     _ => bail!("unexpected answer"),
                 }
             }
@@ -232,6 +237,7 @@ impl Shared {
     pub(super) fn copy_state(&self, lang: &str) -> serde_json::Value {
         let mut g = self.copying.lock().unwrap();
         let (online, mut current, left) = (g.online.is_some(), g.current, g.left);
+        let (version, trouble) = g.program.clone();
         let Some(s) = &mut g.seen else { return serde_json::Value::Null };
         let last = s.last;
         current &= accounts::now() - last < 60; // a computer that lost power does not say goodbye
@@ -239,7 +245,7 @@ impl Shared {
             s.lang = lang.into(); // for the message about trouble
             g.save();
         }
-        serde_json::json!({ "online": online, "current": current, "left": left, "last": last })
+        serde_json::json!({ "online": online, "current": current, "left": left, "last": last, "version": version, "trouble": crate::i18n::Lang::from_code(lang).unwrap_or_default().tr(&trouble) })
     }
 
     /// The copy is not used any more.
@@ -295,6 +301,9 @@ impl Shared {
 struct Mark {
     id: [u8; 16],
     at: Option<(u64, u64)>,
+    /// `FORMAT` of the program that wrote the copy.
+    #[serde(default)]
+    format: u32,
 }
 
 impl Mark {
@@ -317,6 +326,9 @@ pub(super) fn take_over(data: &Path) -> Result<()> {
     if m.at.is_none() {
         bail!("this copy of the main server was never finished; it cannot take its place");
     }
+    if m.format > FORMAT {
+        bail!("this copy was made by a newer version; update Broccolino on this computer first");
+    }
     // The copy may be a moment behind. Devices recognize by this that they have to compare everything.
     for n in spaces(data)? {
         let meta = Meta::open(&data.join(db_of(&n)))?;
@@ -324,6 +336,7 @@ pub(super) fn take_over(data: &Path) -> Result<()> {
         meta.close()?;
     }
     std::fs::remove_file(data.join(MARK))?;
+    let _ = std::fs::remove_dir_all(data.join("program"));
     println!("this copy now takes the place of the main server");
     Ok(())
 }
@@ -337,6 +350,7 @@ pub struct Copy {
     store: Store,
     cleaned: Instant,
     clean_every: Duration,
+    renewal: renew::Renewal,
     _lock: File,
 }
 
@@ -345,19 +359,21 @@ impl Copy {
     pub fn open(data: &Path, server: &str, keep: Keep) -> Result<Copy> {
         std::fs::create_dir_all(data)?;
         let lock = File::create(data.join("lock"))?;
-        lock.try_lock().ok().context("the data directory is used by another server process")?;
+        // The previous program may still be closing.
+        (0..40).any(|n| lock.try_lock().is_ok() || { std::thread::sleep(Duration::from_millis(n * 10)); false }).then_some(()).context("the data directory is used by another server process")?;
         let key = std::fs::read_to_string(data.join("key.txt")).ok().context("the key of the main server is missing; copy its file key.txt into the data directory of the backup server")?;
         let mark = match Mark::read(data)? {
-            Some(m) => m,
+            Some(m) if m.format > FORMAT => bail!("this copy was made by a newer version; update Broccolino on this computer first"),
+            Some(m) => Mark { format: FORMAT, ..m },
             None if data.join("meta.db").exists() || data.join("accounts.db").exists() => bail!("this data directory belongs to an ordinary server; a backup server needs an empty one"),
             None => {
-                let m = Mark { id: util::random(), at: None };
+                let m = Mark { id: util::random(), at: None, format: FORMAT };
                 m.save(data)?;
                 m
             }
         };
         let store = Store::open_sized(&data.join("packs"), keep.pack_size)?;
-        Ok(Copy { data: data.into(), server: server.into(), key: util::parse_key(&key)?, mark, store, cleaned: Instant::now(), clean_every: keep.interval, _lock: lock })
+        Ok(Copy { data: data.into(), server: server.into(), key: util::parse_key(&key)?, mark, store, cleaned: Instant::now(), clean_every: keep.interval, renewal: renew::Renewal::new(data), _lock: lock })
     }
 
     /// Follows the main server for ever.
@@ -368,6 +384,7 @@ impl Copy {
                 Ok(()) => continue,
                 Err(e) => format!("{e:#}"),
             };
+            self.renewal.pass_on();
             if e != said {
                 eprintln!("{e}");
                 said = e;
@@ -381,6 +398,12 @@ impl Copy {
         let hello = Req::Hello { proto: PROTO, folder: "/".into(), device: "backup server".into(), since: None };
         let (mut c, _) = Conn::client(|| net::open(&server), &self.key.into(), &hello)?;
         c.set_read_timeout(Duration::from_secs(600))?;
+        // Asked before the copying starts, because an old program may not be able to copy any more.
+        c.msg(&Req::Look)?;
+        c.flush()?;
+        let Resp::Look { version: main, .. } = c.resp()? else { bail!("unexpected answer") };
+        self.renewal.want(&main);
+        let (listens, mut told) = (update::numbers(&main) >= Some([0, 5, 7]), None);
         c.msg(&Req::Mirror { format: FORMAT, id: self.mark.id, at: self.mark.at })?;
         c.flush()?;
         let tmp = self.data.join("tmp");
@@ -413,8 +436,15 @@ impl Copy {
             }
             self.mark.at = Some((boot, seq));
             self.mark.save(&self.data)?;
+            self.renewal.want(&main);
+            let report = self.renewal.report();
+            if listens && told.as_ref() != Some(&report) {
+                c.msg(&Req::Program { version: report.0.clone(), trouble: report.1.clone() })?;
+                told = Some(report);
+            }
             c.msg(&Req::Copied(seq))?;
             c.flush()?;
+            self.renewal.pass_on();
             if !std::mem::take(said).eq("ok") {
                 println!("the copy of {server} is up to date");
             }

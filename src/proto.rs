@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 /// on, but programs on computers may update themselves earlier, so a client that must talk to an older server has to
 /// lower the number it sends. Add new variants of `Req` and `Resp` only at the end and do not change the existing ones. A client must
 /// not receive a variant it does not know. When compatibility cannot be kept, raise `MIN_PROTO` too.
+/// A backup server learns from `Hello` and `Look` which version to take, so these two have to work for the oldest one in use.
 pub const PROTO: u32 = 5;
 pub const MIN_PROTO: u32 = 3;
 
@@ -109,6 +110,8 @@ pub enum Req {
     Look,
     /// A picture named in `Look` or `Me`, as PNG.
     Picture(String),
+    /// Only from the backup server: its version, and why it could not take that of the main one. Since 0.5.7.
+    Program { version: String, trouble: String },
 }
 
 /// A value from a database.
