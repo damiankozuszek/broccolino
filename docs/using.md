@@ -27,7 +27,9 @@ files: the arrow expands a folder in place, and its name opens it.
   the same encoding. Markdown also has a preview, also next to the text. Ctrl+S saves. If somebody changed the same file in
   the meantime, the panel says so and overwrites nothing.
 - **PDF, Word, Excel and PowerPoint** open on the page, read-only, and are not sent to any outside service. PDF has search,
-  links and going to a page, and only the viewed parts of a big file are downloaded. Sheets show the saved results, also from
+  links and going to a page, and only the viewed parts of a big file are downloaded. Icons next to the zoom choose the
+  layout (all pages in a strip or one at a time), what the left mouse button does (moves the page or selects text) and what the wheel does (scrolls or
+  zooms). The browser remembers the choice. Ctrl with the wheel always zooms, and Shift with the left button always selects. Sheets show the saved results, also from
   `.ods` files. Documents open at 100%, and smaller only
   when the window is narrower than the page. Charts in sheets and presentations are not shown, and the layout may differ slightly from Office. Files from
   before 2007 (`.doc`, `.xls`, `.ppt`) and Office documents with a password have to be downloaded.

@@ -127,6 +127,21 @@ fn on_disk(p: &Path) -> bool {
     }
     !online(p)
 }
+/// Reads until the content stays on the disk. When a program closes a file the moment it has the data, a busy Windows
+/// sometimes gives up storing it, and the file is downloaded again the next time.
+fn read_and_keep(p: &Path) -> Vec<u8> {
+    for _ in 0..20 {
+        let b = other("read:", p).unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            if !online(p) {
+                return b;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    panic!("{} does not stay on the disk", p.display());
+}
 fn attrib(arg: &str, p: &Path) {
     assert!(Command::new("attrib").arg(arg).arg(p).status().unwrap().success());
 }
@@ -419,7 +434,7 @@ fn restart_offline_and_leaving() {
     fs::write(ra.join("d/b.txt"), "bbb").unwrap();
     a.sync().unwrap();
     b.sync().unwrap();
-    assert_eq!(other("read:", &rb.join("d/a.txt")).unwrap(), b"aaa");
+    assert_eq!(read_and_keep(&rb.join("d/a.txt")), b"aaa");
     drop(b);
     // The program is not running: a downloaded file opens, and another reports an error instead of hanging.
     assert_eq!(other("read:", &rb.join("d/a.txt")).unwrap(), b"aaa");
@@ -429,7 +444,7 @@ fn restart_offline_and_leaving() {
     fs::rename(rb.join("d/b.txt"), rb.join("b2.txt")).unwrap();
     let mut b = Client::open(&rb).unwrap();
     assert_eq!(b.sync().unwrap().bytes_up, 0);
-    assert_eq!(other("read:", &rb.join("b2.txt")).unwrap(), b"bbb");
+    assert_eq!(read_and_keep(&rb.join("b2.txt")), b"bbb");
     fs::write(ra.join("c.txt"), "ccc").unwrap();
     a.sync().unwrap();
     b.sync().unwrap();

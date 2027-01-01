@@ -446,6 +446,10 @@ fn updating() {
         }
         assert!(matches!(check(on("98.0.0", false).as_ref()).unwrap(), Some(News::Program(r)) if r.version == "98.0.0"));
         assert_eq!(check(on("99.1.0", false).as_ref()).unwrap().map(|n| matches!(n, News::Program(_))), Some(true));
+        // Once the server is up to date, there is nothing more to say about it. Servers 0.5.3 and 0.5.4 put a "v" before the number.
+        assert_eq!(check(on("v99.1.0", true).as_ref()).unwrap().map(|n| matches!(n, News::Program(r) if r.version == "99.1.0")), Some(true));
+        assert_eq!(check(on(crate::VERSION, true).as_ref()).unwrap(), Some(News::Server("99.1.0".into())));
+        assert!(crate::VERSION.split('.').all(|n| n.parse::<u32>().is_ok()), "{}", crate::VERSION);
         let with = |host| {
             let mut u = Update::new();
             u.host = host;

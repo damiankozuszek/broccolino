@@ -19,21 +19,28 @@ function script(src) {
   return scripts.get(src);
 }
 
-/** A strip with the zoom and a scrolled field; `scaled(z)` sets the zoom, `fit()` gives the first one: 100%, or less when the document is wider than the window. */
-function viewer(line, { scaled, fit, tools = [], kind = "" }) {
+/** A strip with the zoom and a scrolled field; `scaled(z)` sets the zoom, `fit()` gives the first one: 100%, or less when the document is wider than the window.
+ * `wheel()` says whether the mouse wheel zooms also without Ctrl. */
+function viewer(line, { scaled, fit, tools = [], kind = "", wheel = () => false }) {
   const box = el("div", { class: "doc " + kind, tabindex: "0" }), much = el("button", { type: "button", class: "tool", title: T("Original size"), onclick: () => set(null) });
   let z = 1, auto = true;
-  const set = to => {
+  const set = (to, at) => {
     auto = to === null;
+    // The place under the pointer stays there. Pages are measured one by one, because the gaps between them do not grow.
+    const middle = box.getBoundingClientRect().left + box.clientWidth / 2;
+    const held = at && ([0, 10, -10].map(d => document.elementFromPoint(middle, at.clientY + d)?.closest(".sheet")).find(Boolean) || box.firstElementChild), was = held?.getBoundingClientRect();
     // We stay in the same place of the document: when zooming the middle counts, when going back to the first zoom the top.
     const part = auto ? 0 : box.clientHeight / 2, spot = (box.scrollTop + part) / (box.scrollHeight || 1);
     z = Math.min(5, Math.max(0.1, auto ? fit() : to));
     much.textContent = Math.round(z * 100) + "%";
     scaled(z);
-    box.scrollTop = spot * box.scrollHeight - part;
+    if (!was?.width || !was.height) return void (box.scrollTop = spot * box.scrollHeight - part);
+    const is = held.getBoundingClientRect();
+    box.scrollLeft += is.left + (at.clientX - was.left) / was.width * is.width - at.clientX;
+    box.scrollTop += is.top + (at.clientY - was.top) / was.height * is.height - at.clientY;
   };
   const by = (label, title, k) => el("button", { type: "button", class: "tool", title, "aria-label": title, onclick: () => set(z * k) }, label);
-  box.addEventListener("wheel", e => { if (e.ctrlKey) { e.preventDefault(); set(z * Math.exp(-e.deltaY / 400)); } }, { passive: false });
+  box.addEventListener("wheel", e => { if (e.ctrlKey || wheel()) { e.preventDefault(); set(z * Math.exp(-Math.max(-200, Math.min(200, e.deltaY)) / 500), e); } }, { passive: false });
   let width = 0;
   const watch = new ResizeObserver(() => { if (auto && box.clientWidth && Math.abs(box.clientWidth - width) > 1) { width = box.clientWidth; set(null); } });
   const view = [line(), el("div", { class: "editor paper" }, el("div", { class: "strip" }, by("−", T("Zoom out"), 1 / 1.2), much, by("+", T("Zoom in"), 1.2), ...tools), box)];
@@ -42,6 +49,58 @@ function viewer(line, { scaled, fit, tools = [], kind = "" }) {
   view.unwatch = () => watch.disconnect();
   view.fit = () => set(null);
   return view;
+}
+
+/** Buttons with icons, of which one is pressed; `list`: value, icon and description of each. The first is the default. */
+function choice(key, list, changed) {
+  let saved = null;
+  try { saved = localStorage.getItem(key); } catch { /* the browser keeps nothing */ }
+  const c = { value: list.some(x => x[0] === saved) ? saved : list[0][0] };
+  const mark = () => [...c.box.children].forEach((b, i) => b.setAttribute("aria-pressed", String(list[i][0] === c.value)));
+  c.box = el("span", { class: "modes m-" + key, role: "group" }, ...list.map(([value, name, title]) => el("button", { type: "button", class: "tool", title, "aria-label": title, onclick: () => {
+    if (c.value === value) return;
+    c.value = value;
+    try { localStorage.setItem(key, value); } catch { /* the choice works until the document is closed */ }
+    mark();
+    changed?.();
+  } }, icon(name))));
+  mark();
+  return c;
+}
+
+/** The left mouse button moves the document like a hand moves paper. With Shift it selects text as usual.
+ * `on()` says whether it works now. */
+function hand(box, on) {
+  let from = null, moved = false;
+  box.addEventListener("pointerdown", e => {
+    const r = box.getBoundingClientRect();
+    moved = false;
+    if (!on() || e.pointerType !== "mouse" || e.button || e.shiftKey || e.clientX - r.left > box.clientWidth || e.clientY - r.top > box.clientHeight) return;
+    from = { x: e.clientX, y: e.clientY, left: box.scrollLeft, top: box.scrollTop };
+  });
+  box.addEventListener("mousedown", e => {
+    if (on() && !from && e.shiftKey && !e.button) {
+      // Shift alone would select from the previous place, so the selection has to begin here.
+      const at = document.caretPositionFromPoint?.(e.clientX, e.clientY), r = !at && document.caretRangeFromPoint?.(e.clientX, e.clientY);
+      if (at?.offsetNode) getSelection().collapse(at.offsetNode, at.offset); else if (r) getSelection().collapse(r.startContainer, r.startOffset);
+    }
+    if (!from) return;
+    e.preventDefault(); // no selecting of text and no dragging of links
+    getSelection().removeAllRanges();
+    box.focus({ preventScroll: true });
+  });
+  box.addEventListener("pointermove", e => {
+    if (!from) return;
+    const x = e.clientX - from.x, y = e.clientY - from.y;
+    // A small movement is still a click, for example on a link.
+    if (!moved && Math.hypot(x, y) < 5) return;
+    if (!moved) { moved = true; box.setPointerCapture(e.pointerId); box.classList.add("held"); }
+    box.scrollTo(from.left - x, from.top - y);
+  });
+  const drop = () => { from = null; box.classList.remove("held"); };
+  box.addEventListener("pointerup", drop);
+  box.addEventListener("pointercancel", drop);
+  box.addEventListener("click", e => { if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; } }, true);
 }
 
 /** A link from a document: only to pages and mail, always in a new tab. */
@@ -72,20 +131,80 @@ async function pdfView(file, head, line) {
   let pdf;
   try { pdf = await task.promise; } catch (e) { task.destroy(); throw new Error(e.name === "InvalidPDFException" ? T("This PDF file is damaged.") : T("This PDF could not be opened. {}", e.message)); }
   const first = (await pdf.getPage(1)).getViewport({ scale: 1 }), PX = 96 / 72;
-  let zoom = 1, now = 1, query = "";
+  let zoom = 1, now = 1, query = "", later = 0;
+  // Three separate choices, remembered in this browser: the layout of pages, the left mouse button and the wheel.
+  const layout = choice("pages", [["strip", "pages", T("All pages in a strip")], ["single", "page", T("One page at a time")]], () => arrange());
+  const button = choice("drag", [["pan", "hand", T("The left mouse button moves the document")], ["select", "cursor", T("The left mouse button selects text")]], () => box.classList.toggle("pan", button.value === "pan"));
+  const roll = choice("wheel", [["scroll", "scroll", T("The mouse wheel scrolls")], ["zoom", "zoom", T("The mouse wheel zooms")]]);
   const count = el("input", { class: "page-no", inputmode: "numeric", "aria-label": T("Page number"), value: 1, onchange: () => go(Number(count.value) || now) });
   const find = el("input", { type: "search", placeholder: T("search in the document"), "aria-label": T("Search in the document"), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); search(e.shiftKey ? -1 : 1).catch(failed); } } });
   const pages = Array.from({ length: pdf.numPages }, (_, i) => ({ n: i + 1, w: first.width, h: first.height, el: el("div", { class: "sheet", "data-n": i + 1 }) }));
   const size1 = p => { p.el.style.width = p.w * PX * zoom + "px"; p.el.style.height = p.h * PX * zoom + "px"; };
   const view = viewer(line, {
     kind: "pdf",
-    tools: [el("span", { class: "soft small count" }, count, " / " + pdf.numPages), find],
+    wheel: () => roll.value === "zoom",
+    tools: [layout.box, button.box, roll.box, el("span", { class: "soft small count" }, count, " / " + pdf.numPages), find],
     fit: () => Math.min(1, (view.box.clientWidth - 24) / (Math.max(...pages.map(p => p.w)) * PX)),
-    scaled: z => { zoom = z; pages.forEach(p => { size1(p); if (p.on) draw(p); }); },
+    // The pages grow at once, and are drawn sharp when the wheel stops.
+    scaled: z => { zoom = z; pages.forEach(size1); clearTimeout(later); later = setTimeout(() => pages.forEach(p => { if (p.on) show(p); }), 120); },
   });
   const box = view.box;
   box.append(...pages.map(p => p.el));
-  const go = n => { const p = pages[Math.min(pages.length, Math.max(1, n)) - 1]; box.scrollTop = p.el.offsetTop - 8; };
+  const show = p => draw(p).catch(e => { if (closeDoc) failed(e); });
+  const hide = p => { p.on = false; p.job?.cancel(); p.el.replaceChildren(); };
+  function go(n, end) {
+    const p = pages[Math.min(pages.length, Math.max(1, n)) - 1];
+    if (layout.value !== "single") return void (box.scrollTop = p.el.offsetTop - 8);
+    now = p.n;
+    if (document.activeElement !== count) count.value = now;
+    for (const q of pages) {
+      q.el.classList.toggle("now", q === p);
+      // The neighbours are drawn in advance, so turning a page does not blink.
+      const on = Math.abs(q.n - now) < 2;
+      if (on && !q.on) { q.on = true; show(q); } else if (!on && q.on) hide(q);
+    }
+    box.scrollTop = end ? box.scrollHeight : 0;
+  }
+  /** Puts the pages in order for the chosen way of viewing, at the page seen now. */
+  function arrange() {
+    const n = now;
+    near.disconnect();
+    pages.forEach(p => { if (p.on) hide(p); });
+    box.classList.toggle("single", layout.value === "single");
+    go(n);
+    if (layout.value !== "single") { now = n; count.value = n; pages.forEach(p => near.observe(p.el)); }
+  }
+  /** With one page at a time: turns the page when there is nothing more to scroll in this direction. */
+  const edge = by => by > 0 ? box.scrollTop + box.clientHeight >= box.scrollHeight - 2 : box.scrollTop <= 1;
+  const turn = by => now + by >= 1 && now + by <= pages.length && (go(now + by, by < 0), true);
+  let pushed = 0, turned = 0;
+  box.addEventListener("wheel", e => {
+    if (layout.value !== "single" || roll.value === "zoom" || e.ctrlKey || e.shiftKey || !e.deltaY) return;
+    const by = Math.sign(e.deltaY);
+    if (!edge(by)) { pushed = 0; return; }
+    e.preventDefault();
+    pushed = Math.sign(pushed) === by ? pushed + e.deltaY : e.deltaY;
+    if (Math.abs(pushed) < 40 || e.timeStamp - turned < 150) return;
+    pushed = 0;
+    if (turn(by)) turned = e.timeStamp;
+  }, { passive: false });
+  box.addEventListener("keydown", e => {
+    if (layout.value !== "single" || e.target !== box || e.ctrlKey || e.altKey || e.metaKey) return;
+    const by = { ArrowDown: 1, PageDown: 1, " ": e.shiftKey ? -1 : 1, ArrowUp: -1, PageUp: -1, ArrowRight: 2, ArrowLeft: -2 }[e.key];
+    // The arrows to the sides move a page wider than the window first.
+    if (!by || (Math.abs(by) === 2 ? box.scrollWidth > box.clientWidth + 1 : !edge(by))) return;
+    e.preventDefault();
+    if (Math.abs(by) === 2) go(now + by / 2); else turn(by);
+  });
+  let finger = null;
+  box.addEventListener("touchstart", e => { finger = layout.value === "single" && e.touches.length === 1 ? { y: e.touches[0].clientY, up: edge(-1), down: edge(1) } : null; }, { passive: true });
+  box.addEventListener("touchend", e => {
+    const d = finger ? finger.y - e.changedTouches[0].clientY : 0;
+    if (d > 60 && finger.down) turn(1); else if (d < -60 && finger.up) turn(-1);
+    finger = null;
+  }, { passive: true });
+  box.classList.toggle("pan", button.value === "pan");
+  hand(box, () => button.value === "pan");
 
   async function draw(p) {
     const mine = p.turn = (p.turn || 0) + 1, stale = () => p.turn !== mine || !p.on;
@@ -140,21 +259,21 @@ async function pdfView(file, head, line) {
   const near = new IntersectionObserver(list => {
     for (const x of list) {
       const p = pages[x.target.dataset.n - 1];
-      p.on = x.isIntersecting;
-      if (p.on) draw(p).catch(e => { if (closeDoc) failed(e); }); else { p.job?.cancel(); p.el.replaceChildren(); }
+      if (x.isIntersecting) { p.on = true; show(p); } else hide(p);
     }
   }, { root: box, rootMargin: "900px 0px" });
   box.addEventListener("scroll", () => {
+    if (layout.value === "single") return;
     const at = box.scrollTop + box.clientHeight / 3;
     let i = pages.findIndex(p => p.el.offsetTop + p.el.offsetHeight > at);
     if (i < 0) i = pages.length - 1;
     if (i + 1 !== now) { now = i + 1; if (document.activeElement !== count) count.value = now; }
   }, { passive: true });
   view.ready = () => {
-    closeDoc = () => { near.disconnect(); view.unwatch(); task.destroy(); };
+    closeDoc = () => { near.disconnect(); clearTimeout(later); view.unwatch(); task.destroy(); };
     view.watch();
     view.fit();
-    pages.forEach(p => near.observe(p.el));
+    arrange();
     box.focus({ preventScroll: true });
   };
   return view;

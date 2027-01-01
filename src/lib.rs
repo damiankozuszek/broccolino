@@ -17,8 +17,5 @@ pub mod state;
 pub mod store;
 pub mod util;
 
-/// The program version, or the release tag when a release is being built.
-pub const VERSION: &str = match option_env!("BROC_BUILD") {
-    Some(v) if !v.is_empty() => v,
-    _ => env!("CARGO_PKG_VERSION"),
-};
+/// Programs and servers compare it, so it is the bare number, without the "v" of the release tag.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

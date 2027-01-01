@@ -11,6 +11,8 @@ use std::sync::Mutex;
 
 const FIRST: Duration = Duration::from_secs(60);
 const AGAIN: Duration = Duration::from_secs(3600);
+/// When the server is waiting for an update, it is asked more often: after the update the reminder has to go away.
+const SOON: Duration = Duration::from_secs(300);
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 
 static FOUND: Mutex<Option<News>> = Mutex::new(None);
@@ -64,7 +66,8 @@ pub fn look_out() {
                     }
                 }
             }
-            std::thread::sleep(AGAIN);
+            let waiting = matches!(*FOUND.lock().unwrap(), Some(News::Server(_)));
+            std::thread::sleep(if waiting { SOON } else { AGAIN });
         }
     });
 }

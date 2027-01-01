@@ -392,7 +392,7 @@ function editorView({ path, name, bytes, charset, rev, readOnly, why, line }) {
   listCharsets();
   const ends = el("select", { "aria-label": T("Line endings"), title: T("Line endings"), disabled: readOnly, onchange: () => { crlf = ends.value === "crlf"; touch(); } }, option("lf", "LF", !crlf), option("crlf", "CRLF", crlf));
   let wrap = localStorage.getItem("wrap") !== "0";
-  const wraps = el("button", { type: "button", class: "tool", title: T("Wrap long lines"), "aria-pressed": wrap, onclick: () => { wrap = !wrap; localStorage.setItem("wrap", wrap ? "1" : "0"); wraps.setAttribute("aria-pressed", wrap); editor.wrap(wrap); } }, T("wrap"));
+  const wraps = el("button", { type: "button", class: "tool", title: T("Wrap long lines"), "aria-pressed": String(wrap), onclick: () => { wrap = !wrap; localStorage.setItem("wrap", wrap ? "1" : "0"); wraps.setAttribute("aria-pressed", wrap); editor.wrap(wrap); } }, T("wrap"));
   const foot = el("div", { class: "strip foot-strip" }, place, kinds, charsets, ends, wraps);
   const out = [line(state, !readOnly && saveButton), el("div", { class: "editor card" }, el("div", { class: "strip" }, tools, tabs), work, foot)];
   function start() {

@@ -8,10 +8,9 @@ RUN mkdir -p src/bin && touch src/lib.rs \
  && echo 'fn main() {}' | tee src/bin/server.rs src/bin/tray.rs > src/bin/client.rs \
  && cargo build --release --locked --no-default-features --bins
 COPY src src
-ARG VERSION=
 # The real files are older than the stand-ins above; without `touch` cargo would take them for built.
 RUN find src -name '*.rs' -exec touch {} + \
- && BROC_BUILD="$VERSION" cargo build --release --locked --no-default-features --bins
+ && cargo build --release --locked --no-default-features --bins
 
 FROM debian:trixie-slim AS server
 LABEL org.opencontainers.image.source=https://github.com/damiankozuszek/broccolino

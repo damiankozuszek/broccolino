@@ -15,7 +15,6 @@ concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 env:
-  BROC_BUILD: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
   RELEASE: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
 
 jobs:
@@ -154,7 +153,6 @@ jobs:
           context: .
           load: true
           tags: broccolino:test
-          build-args: VERSION=${{ env.BROC_BUILD }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Start with the real compose.yaml, send a file and read it after a restart

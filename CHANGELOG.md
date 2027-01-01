@@ -3,6 +3,14 @@
 How to update: [step 6 of the guide](https://github.com/damiankozuszek/broccolino/blob/main/docs/6-updates.md). The server goes first, then the
 backup server. The programs on computers offer their own update afterwards.
 
+## 0.5.5
+
+- In a PDF file you choose the layout (all pages in a strip or one at a time), what the left mouse button does (moves the page or selects text) and what
+  the wheel does (scrolls or zooms).
+- The program no longer reminds about a new version of the server after the server was updated, and offers its own update again. Programs 0.5.3 and
+  0.5.4 offer this version as soon as the server has it.
+- After an update the reminder disappears within a few minutes instead of an hour.
+
 ## 0.5.4
 
 - Documents and sheets open at 100% instead of being enlarged to the width of the window. A page wider than the window is still made smaller to fit.

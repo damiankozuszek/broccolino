@@ -49,8 +49,13 @@ pub enum News {
     Server(String),
 }
 
+/// Servers 0.5.3 and 0.5.4 tell their version with the "v" of the release tag.
+fn bare(v: &str) -> &str {
+    v.trim_start_matches('v')
+}
+
 fn numbers(v: &str) -> Option<[u32; 3]> {
-    let v: Vec<u32> = v.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    let v: Vec<u32> = bare(v).split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
     v.try_into().ok()
 }
 
@@ -108,7 +113,7 @@ fn get(url: &str, limit: u64, out: &mut impl Write, mut step: impl FnMut(u64) ->
 
 fn parse(json: &[u8]) -> Result<Release> {
     let v: serde_json::Value = serde_json::from_slice(json)?;
-    let version = v["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
+    let version = bare(v["tag_name"].as_str().unwrap_or("")).to_string();
     numbers(&version).context("unexpected answer")?;
     let name = if cfg!(windows) {
         format!("Broccolino-client-{version}.exe")
@@ -127,7 +132,7 @@ fn parse(json: &[u8]) -> Result<Release> {
 fn release(version: Option<&str>) -> Result<Release> {
     let mut url = other_place().unwrap_or(LATEST.into());
     if let Some(v) = version {
-        url = format!("{}tags/v{v}", url.strip_suffix("latest").unwrap_or(&url));
+        url = format!("{}tags/v{}", url.strip_suffix("latest").unwrap_or(&url), bare(v));
     }
     let mut b = Vec::new();
     get(&url, 4 << 20, &mut b, |_| true)?;
